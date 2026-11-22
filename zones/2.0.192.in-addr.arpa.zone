@@ -1,0 +1,6 @@
+$TTL 3600
+@   IN SOA ns1.example.com. hostmaster.example.com. 2026112101 3600 600 1209600 300
+    IN NS  ns1.example.com.
+1   IN PTR ns1.example.com.
+10  IN PTR www.example.com.
+25  IN PTR mail.example.com.

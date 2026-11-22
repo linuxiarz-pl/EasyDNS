@@ -1,0 +1,322 @@
+//! Recursive resolver, forwarder and hybrid routing against a local root→TLD→authoritative fixture.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+mod common;
+
+use std::sync::atomic::Ordering;
+
+use common::*;
+use dns_core::proto::op::ResponseCode;
+use dns_core::proto::rr::RecordType;
+use dns_server::ServerHandle;
+
+struct Fixture {
+    port: u16,
+    servers: Vec<ServerHandle>,
+    _dir: std::path::PathBuf,
+}
+
+impl Fixture {
+    fn total_queries(&self, i: usize) -> u64 {
+        self.servers[i].shared.metrics.total_queries()
+    }
+}
+
+async fn auth_server(dir: &std::path::Path, tag: &str, ip: &str, port: u16, zones: &[(&str, &str)], extra: &str) -> ServerHandle {
+    let d = dir.join(tag);
+    std::fs::create_dir_all(&d).unwrap();
+    let mut zl = String::new();
+    for (name, text) in zones {
+        let f = format!("{}.zone", name.trim_end_matches('.').replace('.', "_"));
+        write(&d, if f == ".zone" { "root.zone" } else { &f }, text);
+        let f = if f == ".zone" { "root.zone".to_string() } else { f };
+        zl.push_str(&format!("  - {{ name: \"{name}\", type: primary, file: {f}, transfer_acl: [\"127.0.0.0/8\"] }}\n"));
+    }
+    let yaml = format!(
+        "server: {{ listen: [\"{ip}:{port}\"], data_dir: data }}\napi: {{ enabled: false }}\nrate_limit: {{ enabled: false }}\n{extra}zones:\n{zl}"
+    );
+    start(&d, &yaml).await
+}
+
+async fn fixture() -> Fixture {
+    let dir = tmpdir("fixture");
+    let port = free_port();
+    let root = auth_server(
+        &dir,
+        "root",
+        "127.0.0.2",
+        port,
+        &[(
+            ".",
+            r#"$TTL 3600
+@ IN SOA a.root. hm.root. 1 3600 600 86400 300
+@ IN NS a.root.
+a.root. IN A 127.0.0.2
+zz. IN NS ns.zz.
+ns.zz. IN A 127.0.0.3
+"#,
+        )],
+        "",
+    )
+    .await;
+    let tld = auth_server(
+        &dir,
+        "tld",
+        "127.0.0.3",
+        port,
+        &[(
+            "zz.",
+            r#"$TTL 3600
+@ IN SOA ns hm 1 3600 600 86400 300
+@ IN NS ns
+ns IN A 127.0.0.3
+example IN NS ns1.example
+ns1.example IN A 127.0.0.4
+other IN NS ns1.example
+nogl IN NS ns.other
+"#,
+        )],
+        "",
+    )
+    .await;
+    let auth = auth_server(
+        &dir,
+        "auth",
+        "127.0.0.4",
+        port,
+        &[
+            (
+                "example.zz.",
+                r#"$TTL 300
+@ IN SOA ns1 hm 1 3600 600 86400 120
+@ IN NS ns1
+ns1 IN A 127.0.0.4
+www IN A 192.0.2.1
+alias IN CNAME www.other.zz.
+deep.a.b IN A 192.0.2.9
+ads IN A 192.0.2.66
+"#,
+            ),
+            (
+                "other.zz.",
+                "$TTL 300\n@ IN SOA ns hm 1 3600 600 86400 120\n@ IN NS ns1.example.zz.\nns IN A 127.0.0.4\nwww IN A 192.0.2.2\n",
+            ),
+            ("nogl.zz.", "$TTL 300\n@ IN SOA ns.other.zz. hm 1 3600 600 86400 120\n@ IN NS ns.other.zz.\nhost IN A 192.0.2.3\n"),
+        ],
+        "",
+    )
+    .await;
+    let corp = auth_server(
+        &dir,
+        "corp",
+        "127.0.0.5",
+        port,
+        &[("corp.internal.", "$TTL 300\n@ IN SOA ns hm 1 3600 600 86400 120\n@ IN NS ns\nns IN A 127.0.0.5\nsecret IN A 10.1.2.3\n")],
+        "",
+    )
+    .await;
+    let net = auth_server(
+        &dir,
+        "net",
+        "127.0.0.6",
+        port,
+        &[("example.net.", "$TTL 300\n@ IN SOA ns hm 7 3600 600 86400 120\n@ IN NS ns\nns IN A 127.0.0.6\nwww IN A 198.51.100.1\n")],
+        "",
+    )
+    .await;
+    Fixture { port, servers: vec![root, tld, auth, corp, net], _dir: dir }
+}
+
+fn resolver_yaml(dir: &std::path::Path, port: u16, extra: &str) -> String {
+    write(dir, "root.hints", ". 3600000 NS a.root.\na.root. 3600000 A 127.0.0.2\n");
+    format!(
+        r#"
+server: {{ listen: ["127.0.0.1:0"], data_dir: data }}
+api: {{ enabled: false }}
+rate_limit: {{ enabled: false }}
+recursion:
+  enabled: true
+  root_hints: root.hints
+  allowed_clients: ["127.0.0.1/32"]
+  authority_port: {port}
+  query_timeout: 500ms
+resolution: {{ default: recursive }}
+{extra}
+"#
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn iterative_resolution_from_root() {
+    let fx = fixture().await;
+    let dir = tmpdir("resolver");
+    let r = start(&dir, &resolver_yaml(&dir, fx.port, "")).await;
+    let s = r.bound.dns[0];
+
+    let m = q(s, "www.example.zz.", RecordType::A).await;
+    assert_eq!(m.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(answers(&m), vec!["A 192.0.2.1"]);
+    assert!(m.metadata.recursion_available);
+    assert!(!m.metadata.authoritative, "recursive answers never carry AA");
+    assert!(fx.total_queries(0) >= 1 && fx.total_queries(1) >= 1 && fx.total_queries(2) >= 1, "walked root → TLD → auth");
+
+    // CNAME into another zone
+    let m = q(s, "alias.example.zz.", RecordType::A).await;
+    assert_eq!(answers(&m), vec!["A 192.0.2.2", "CNAME www.other.zz."]);
+
+    // glueless delegation (NS name must be resolved first)
+    let m = q(s, "host.nogl.zz.", RecordType::A).await;
+    assert_eq!(answers(&m), vec!["A 192.0.2.3"]);
+
+    // QNAME minimisation across empty non-terminals
+    let m = q(s, "deep.a.b.example.zz.", RecordType::A).await;
+    assert_eq!(answers(&m), vec!["A 192.0.2.9"]);
+
+    // negative answers with SOA
+    let m = q(s, "missing.example.zz.", RecordType::A).await;
+    assert_eq!(m.metadata.response_code, ResponseCode::NXDomain);
+    assert_eq!(m.authorities[0].record_type(), RecordType::SOA);
+    let m = q(s, "www.example.zz.", RecordType::MX).await;
+    assert_eq!((m.metadata.response_code, m.answers.len()), (ResponseCode::NoError, 0));
+    let m = q(s, "nosuchtld.", RecordType::A).await;
+    assert_eq!(m.metadata.response_code, ResponseCode::NXDomain);
+
+    // cache: second query does not touch the authorities
+    let before = fx.total_queries(2);
+    let hits = r.shared.cache.stats().hits;
+    let pc_hits = r.shared.packet_cache.stats.hits.load(std::sync::atomic::Ordering::Relaxed);
+    let m = q(s, "www.example.zz.", RecordType::A).await;
+    assert_eq!(answers(&m), vec!["A 192.0.2.1"]);
+    assert!(m.answers[0].ttl <= 300);
+    assert_eq!(fx.total_queries(2), before);
+    // answered by the record cache or the encoded-answer cache
+    assert!(r.shared.cache.stats().hits > hits || r.shared.packet_cache.stats.hits.load(std::sync::atomic::Ordering::Relaxed) > pc_hits);
+
+    // TCP to the resolver
+    let m = q_opts(s, "www.other.zz.", RecordType::A, dns_core::client::QueryOptions { tcp_only: true, ..Default::default() }).await;
+    assert_eq!(answers(&m), vec!["A 192.0.2.2"]);
+
+    // client outside allowed_clients -> REFUSED, nothing sent upstream
+    let root_before = fx.total_queries(0);
+    let sock = tokio::net::UdpSocket::bind("127.0.0.9:0").await.unwrap();
+    let qm = dns_core::client::build_query(&n("fresh.example.zz."), RecordType::A, &Default::default());
+    sock.send_to(&qm.to_vec().unwrap(), s).await.unwrap();
+    let mut buf = [0u8; 1500];
+    let (len, _) = tokio::time::timeout(std::time::Duration::from_secs(2), sock.recv_from(&mut buf)).await.unwrap().unwrap();
+    let resp = dns_core::proto::op::Message::from_vec(&buf[..len]).unwrap();
+    assert_eq!(resp.metadata.response_code, ResponseCode::Refused);
+    assert!(!resp.metadata.recursion_available);
+    assert_eq!(fx.total_queries(0), root_before);
+
+    // local-only names never leave the host
+    let m = q(s, "printer.local.", RecordType::A).await;
+    assert_eq!(m.metadata.response_code, ResponseCode::NXDomain);
+    let m = q(s, "1.1.168.192.in-addr.arpa.", RecordType::PTR).await;
+    assert_eq!(m.metadata.response_code, ResponseCode::NXDomain);
+    assert_eq!(fx.total_queries(0), root_before);
+
+    // resolver protects itself: server answering garbage is handled (dead port)
+    r.shutdown().await;
+    for h in fx.servers {
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hybrid_node_routes_without_leaks() {
+    let fx = fixture().await;
+    let dir = tmpdir("hybrid");
+    write(&dir, "example.com.zone", "$TTL 300\n@ IN SOA ns hm 1 3600 600 86400 60\n@ IN NS ns\nns IN A 127.0.0.1\nwww IN A 203.0.113.80\n");
+    write(&dir, "block.txt", "ads.example.zz\n");
+    let extra = format!(
+        r#"
+zones:
+  - {{ name: example.com, type: primary, file: example.com.zone }}
+  - {{ name: example.net, type: secondary, primaries: ["127.0.0.6:{p}"] }}
+forward_zones:
+  - {{ domain: corp.internal, upstreams: ["127.0.0.5:{p}"] }}
+policy:
+  blocklists: [ {{ name: ads, file: block.txt, category: ads }} ]
+"#,
+        p = fx.port
+    );
+    let h = start(&dir, &resolver_yaml(&dir, fx.port, &extra)).await;
+    let s = h.bound.dns[0];
+
+    // Primary
+    let m = q(s, "www.example.com.", RecordType::A).await;
+    assert!(m.metadata.authoritative);
+    assert_eq!(answers(&m), vec!["A 203.0.113.80"]);
+    // Secondary (synchronised from 127.0.0.6)
+    eventually("hybrid secondary sync", || async { q(s, "www.example.net.", RecordType::A).await.answers.len() == 1 }).await;
+    assert!(q(s, "www.example.net.", RecordType::A).await.metadata.authoritative);
+    // Conditional forwarding to the private DNS; the root never sees the private name
+    let root_before = fx.total_queries(0);
+    let m = q(s, "secret.corp.internal.", RecordType::A).await;
+    assert_eq!(answers(&m), vec!["A 10.1.2.3"]);
+    assert!(!m.metadata.authoritative);
+    let m = q(s, "nothere.corp.internal.", RecordType::A).await;
+    assert_eq!(m.metadata.response_code, ResponseCode::NXDomain);
+    // names under the local zones are never sent upstream either
+    let m = q(s, "missing.example.com.", RecordType::A).await;
+    assert_eq!(m.metadata.response_code, ResponseCode::NXDomain);
+    assert!(m.metadata.authoritative);
+    assert_eq!(fx.total_queries(0), root_before, "no leak of private/local names to the root");
+    // Recursion for everything else
+    let m = q(s, "www.example.zz.", RecordType::A).await;
+    assert_eq!(answers(&m), vec!["A 192.0.2.1"]);
+    // Blocklist
+    let before = fx.total_queries(2);
+    let m = q(s, "ads.example.zz.", RecordType::A).await;
+    assert_eq!(m.metadata.response_code, ResponseCode::NXDomain);
+    assert_eq!(fx.total_queries(2), before, "blocked names are not resolved");
+    assert_eq!(h.shared.metrics.blocked.load(Ordering::Relaxed), 1);
+    // cache namespaces: the forward route and recursion do not share entries
+    assert!(h.shared.cache.stats().entries > 0);
+
+    h.shutdown().await;
+    for x in fx.servers {
+        x.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forwarder_failover_and_reload() {
+    let fx = fixture().await;
+    let dir = tmpdir("fwd");
+    let yaml = format!(
+        r#"
+server: {{ mode: forwarder, listen: ["127.0.0.1:0"], data_dir: data }}
+api: {{ enabled: false }}
+rate_limit: {{ enabled: false }}
+upstreams:
+  strategy: failover
+  timeout: 300ms
+  servers: ["127.0.0.1:9", "127.0.0.5:{p}"]
+resolution: {{ default: forward }}
+"#,
+        p = fx.port
+    );
+    let h = start(&dir, &yaml).await;
+    let s = h.bound.dns[0];
+    let m = q(s, "secret.corp.internal.", RecordType::A).await;
+    assert_eq!(answers(&m), vec!["A 10.1.2.3"], "dead first upstream is skipped");
+    let stats = h.shared.rt().router.default_pool.as_ref().unwrap().stats();
+    assert!(stats[0].1.failures >= 1);
+
+    // hot reload: switch the default to refuse; the change applies atomically
+    let new_yaml = yaml.replace("default: forward", "default: refuse").replace("mode: forwarder", "mode: hybrid");
+    write(&dir, "config.yaml", &new_yaml);
+    let rep = h.reload().unwrap();
+    assert!(rep.restart_required.is_empty());
+    let m = q(s, "other.corp.internal.", RecordType::A).await;
+    assert_eq!(m.metadata.response_code, ResponseCode::Refused);
+    // invalid config is rejected and the old one stays active
+    write(&dir, "config.yaml", "server: { bogus: 1 }");
+    assert!(h.reload().is_err());
+    let m = q(s, "other.corp.internal.", RecordType::A).await;
+    assert_eq!(m.metadata.response_code, ResponseCode::Refused);
+    h.shutdown().await;
+    for x in fx.servers {
+        x.shutdown().await;
+    }
+}

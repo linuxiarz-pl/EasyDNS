@@ -1,0 +1,23 @@
+; Example primary zone (test addresses from RFC 5737 / RFC 3849)
+$TTL 3600
+$ORIGIN example.com.
+@       IN SOA  ns1.example.com. hostmaster.example.com. (
+                2026112101 ; serial
+                3600       ; refresh
+                600        ; retry
+                1209600    ; expire
+                300 )      ; negative TTL
+        IN NS   ns1
+        IN NS   ns2
+        IN MX   10 mail
+        IN TXT  "v=spf1 mx -all"
+        IN CAA  0 issue "letsencrypt.org"
+ns1     IN A    192.0.2.1
+ns2     IN A    192.0.2.2
+mail    IN A    192.0.2.25
+www     IN A    192.0.2.10
+www     IN AAAA 2001:db8::10
+api     IN CNAME www
+_sip._tcp IN SRV 10 60 5060 sip
+sip     IN A    192.0.2.50
+*.apps  IN A    192.0.2.80

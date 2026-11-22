@@ -1,0 +1,224 @@
+//! Server lifecycle: start, hot reload, graceful shutdown.
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use dns_authoritative::{ZoneEntry, ZoneKind};
+use dns_cache::Cache;
+use dns_config::{Config, Overrides};
+use dns_metrics::Metrics;
+use serde::Serialize;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use crate::runtime::{Runtime, Shared};
+
+/// Entry point.
+pub struct Server;
+
+/// Bound addresses (useful when binding port 0 in tests).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Bound {
+    pub dns: Vec<SocketAddr>,
+    pub dot: Vec<SocketAddr>,
+    pub doh: Vec<SocketAddr>,
+}
+
+/// Running server.
+pub struct ServerHandle {
+    pub shared: Arc<Shared>,
+    pub bound: Bound,
+    shutdown_tx: watch::Sender<bool>,
+    tasks: std::sync::Mutex<Vec<JoinHandle<()>>>,
+}
+
+/// What a reload changed.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ReloadReport {
+    pub zones: usize,
+    pub new_zones: Vec<String>,
+    pub restart_required: Vec<String>,
+}
+
+fn spawn_secondary(e: Arc<ZoneEntry>) {
+    if e.kind == ZoneKind::Secondary {
+        tokio::spawn(dns_authoritative::secondary::run(e, |z| z.send_notifies()));
+    }
+}
+
+impl Server {
+    /// Validate, build and start all listeners and background tasks.
+    pub async fn start(cfg: Config, config_path: Option<PathBuf>, overrides: Overrides) -> Result<ServerHandle, String> {
+        let cache = Arc::new(Cache::new(&cfg.cache));
+        let metrics = Arc::new(Metrics::default());
+        let (rt, fresh) = Runtime::build(cfg, Arc::clone(&cache), None)?;
+        let cfg = rt.cfg.clone();
+        let shared = Arc::new(Shared::new(rt, cache, metrics, config_path, overrides));
+        let (tx, rx) = watch::channel(false);
+        let mut tasks = Vec::new();
+        let mut bound = Bound::default();
+
+        let udp_sockets = crate::listener::udp_socket_count(cfg.server.udp_sockets);
+        let udp_inflight = Arc::new(tokio::sync::Semaphore::new(cfg.server.max_inflight));
+        tracing::info!(udp_sockets, "UDP sockets per listen address");
+        for addr in &cfg.server.listen {
+            let mut port_addr = *addr;
+            if cfg.server.udp {
+                let socks = crate::listener::bind_udp_group(*addr, udp_sockets).map_err(|e| format!("bind UDP {addr}: {e}"))?;
+                for sock in socks {
+                    port_addr = sock.local_addr().map_err(|e| e.to_string())?;
+                    let (sh, inf) = (Arc::clone(&shared), Arc::clone(&udp_inflight));
+                    tasks.push(tokio::spawn(crate::listener::serve_udp(sh, Arc::new(sock), inf, rx.clone())));
+                }
+            }
+            if cfg.server.tcp {
+                let l = crate::listener::bind_tcp(port_addr).map_err(|e| format!("bind TCP {port_addr}: {e}"))?;
+                port_addr = l.local_addr().map_err(|e| e.to_string())?;
+                tasks.push(tokio::spawn(crate::listener::serve_tcp(Arc::clone(&shared), l, rx.clone())));
+            }
+            bound.dns.push(port_addr);
+            tracing::info!(%port_addr, "DNS listener started");
+        }
+        if !cfg.tls.dot_listen.is_empty() || (!cfg.tls.doh_listen.is_empty() && !cfg.tls.doh_plaintext_behind_proxy) {
+            let (Some(c), Some(k)) = (&cfg.tls.cert_file, &cfg.tls.key_file) else {
+                return Err("tls.cert_file and tls.key_file are required for DoT/DoH".into());
+            };
+            let (c, k) = (cfg.resolve_path(c), cfg.resolve_path(k));
+            let certs = crate::tls::CertStore::load(&c, &k)?;
+            tasks.push(tokio::spawn(Arc::clone(&certs).watch(Duration::from_secs(60), rx.clone())));
+            for addr in &cfg.tls.dot_listen {
+                let tls = crate::tls::server_config_with(Arc::clone(&certs), &[b"dot"])?;
+                let l = crate::listener::bind_tcp(*addr).map_err(|e| format!("bind DoT {addr}: {e}"))?;
+                bound.dot.push(l.local_addr().map_err(|e| e.to_string())?);
+                tasks.push(tokio::spawn(crate::tls::serve_dot(Arc::clone(&shared), l, tls, rx.clone())));
+            }
+            for addr in &cfg.tls.doh_listen {
+                let tls = crate::tls::server_config_with(Arc::clone(&certs), crate::tls::DOH_ALPN)?;
+                let l = crate::listener::bind_tcp(*addr).map_err(|e| format!("bind DoH {addr}: {e}"))?;
+                bound.doh.push(l.local_addr().map_err(|e| e.to_string())?);
+                tasks.push(tokio::spawn(crate::tls::serve_doh(Arc::clone(&shared), l, Some(tls), rx.clone())));
+            }
+        } else {
+            for addr in &cfg.tls.doh_listen {
+                let l = crate::listener::bind_tcp(*addr).map_err(|e| format!("bind DoH {addr}: {e}"))?;
+                bound.doh.push(l.local_addr().map_err(|e| e.to_string())?);
+                tracing::warn!(%addr, "DoH served WITHOUT TLS (doh_plaintext_behind_proxy)");
+                tasks.push(tokio::spawn(crate::tls::serve_doh(Arc::clone(&shared), l, None, rx.clone())));
+            }
+        }
+        for e in fresh {
+            spawn_secondary(e);
+        }
+        // DNSSEC re-signing (hourly check).
+        {
+            let shared = Arc::clone(&shared);
+            let mut rx = rx.clone();
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(3600)) => {}
+                        _ = rx.changed() => return,
+                    }
+                    for z in shared.rt().zones.all() {
+                        match z.resign_if_needed() {
+                            Ok(true) => z.send_notifies(),
+                            Ok(false) => {}
+                            Err(e) => tracing::error!(zone = %z.name, error = %e, "re-signing failed"),
+                        }
+                    }
+                }
+            }));
+        }
+        // Upstream health checks.
+        {
+            let shared = Arc::clone(&shared);
+            let mut rx = rx.clone();
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    let interval = shared.rt().cfg.upstreams.health_check_interval.unwrap_or(Duration::from_secs(30));
+                    tokio::select! {
+                        _ = tokio::time::sleep(interval) => {}
+                        _ = rx.changed() => return,
+                    }
+                    let rt = shared.rt();
+                    if let Some(p) = &rt.router.default_pool {
+                        p.health_check().await;
+                    }
+                    for r in &rt.router.rules {
+                        r.pool.health_check().await;
+                    }
+                }
+            }));
+        }
+        Ok(ServerHandle { shared, bound, shutdown_tx: tx, tasks: std::sync::Mutex::new(tasks) })
+    }
+}
+
+impl ServerHandle {
+    /// Re-read the configuration file and atomically switch to it. On error the
+    /// running configuration stays active (rollback).
+    pub fn reload(&self) -> Result<ReloadReport, String> {
+        let path = self.shared.config_path.clone().ok_or("server was started without a config file")?;
+        let cfg = Config::load_with(&path, &self.shared.overrides).map_err(|e| e.to_string())?;
+        self.reload_with(cfg)
+    }
+
+    /// Apply an already-loaded configuration.
+    pub fn reload_with(&self, cfg: Config) -> Result<ReloadReport, String> {
+        let old = self.shared.rt();
+        let mut report = ReloadReport::default();
+        if cfg.server.listen != old.cfg.server.listen || cfg.server.udp != old.cfg.server.udp || cfg.server.tcp != old.cfg.server.tcp {
+            report.restart_required.push("server.listen/udp/tcp".into());
+        }
+        if cfg.server.udp_sockets != old.cfg.server.udp_sockets || cfg.server.max_inflight != old.cfg.server.max_inflight {
+            report.restart_required.push("server.udp_sockets/max_inflight".into());
+        }
+        if serde_json::to_string(&cfg.tls).ok() != serde_json::to_string(&old.cfg.tls).ok() {
+            report.restart_required.push("tls".into());
+        }
+        if cfg.api.listen != old.cfg.api.listen || cfg.metrics.listen != old.cfg.metrics.listen {
+            report.restart_required.push("api.listen/metrics.listen".into());
+        }
+        if cfg.cache.max_entries != old.cfg.cache.max_entries
+            || cfg.cache.answer_entries != old.cfg.cache.answer_entries
+            || cfg.cache.answer_max_age != old.cfg.cache.answer_max_age
+        {
+            report.restart_required.push("cache.max_entries/answer_entries/answer_max_age".into());
+        }
+        let (rt, fresh) = Runtime::build(cfg, Arc::clone(&self.shared.cache), Some(&old))?;
+        report.zones = rt.zones.all().len();
+        report.new_zones = fresh.iter().map(|e| e.name.to_string()).collect();
+        for e in fresh {
+            spawn_secondary(e);
+        }
+        self.shared.swap(rt);
+        for r in &report.restart_required {
+            tracing::warn!(setting = %r, "changed setting requires a restart to take effect");
+        }
+        tracing::info!(zones = report.zones, "configuration reloaded");
+        Ok(report)
+    }
+
+    /// Stop listeners, wait for in-flight work (bounded), stop secondary tasks.
+    pub async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        for z in self.shared.rt().zones.all() {
+            z.shutdown.store(true, std::sync::atomic::Ordering::Release);
+            z.refresh_trigger.notify_one();
+        }
+        let tasks: Vec<JoinHandle<()>> = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|e| e.into_inner()));
+        for t in tasks {
+            let _ = tokio::time::timeout(Duration::from_secs(5), t).await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while self.shared.metrics.inflight.load(std::sync::atomic::Ordering::Relaxed) > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Shutdown signal receiver (for auxiliary services such as the API).
+    pub fn shutdown_signal(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+}

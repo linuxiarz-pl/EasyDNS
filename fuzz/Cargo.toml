@@ -1,0 +1,40 @@
+# cargo-fuzz targets (nightly): `cargo +nightly fuzz run message`
+[package]
+name = "easydns-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+dns-core = { path = "../crates/dns-core" }
+dns-config = { path = "../crates/dns-config" }
+
+[[bin]]
+name = "message"
+path = "fuzz_targets/message.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "zonefile"
+path = "fuzz_targets/zonefile.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "transfer"
+path = "fuzz_targets/transfer.rs"
+test = false
+doc = false
+
+[workspace]

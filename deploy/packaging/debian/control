@@ -1,0 +1,17 @@
+Package: easydns
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: EasyDNS maintainers <maintainers@example.invalid>
+Installed-Size: @SIZE@
+Depends: libc6 (>= 2.34), ca-certificates, adduser
+Section: net
+Priority: optional
+Homepage: https://example.invalid/easydns
+Description: DNS server: primary, secondary, recursive, forwarder, hybrid
+ EasyDNS is an authoritative (primary/secondary with AXFR/IXFR, NOTIFY, TSIG,
+ DNSSEC signing), recursive (iterative, DNSSEC-validating), forwarding and hybrid
+ DNS server with DoT/DoH, REST API and Prometheus metrics.
+ .
+ Includes the EasyDNS Tools: easydig, easyhost, easynslookup, easytrace,
+ easydnssec, easyptr, easyzone, easyconf, easybench, easywhois, easydoh,
+ easydot and easydiff (short names ed, eh, ... are created when free).

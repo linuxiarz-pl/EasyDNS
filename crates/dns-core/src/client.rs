@@ -1,0 +1,369 @@
+//! Async DNS client: UDP with TCP fallback, TCP streams and zone transfers.
+//!
+//! Anti-spoofing measures: random 16-bit IDs, a fresh ephemeral UDP socket
+//! (random source port) per exchange, `connect()`ed sockets so only the server
+//! address is accepted, and question matching on every response.
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
+
+use crate::tsig::{ResponseVerifier, TsigKey};
+use crate::wire::{DEFAULT_EDNS_PAYLOAD, response_matches};
+use crate::{CoreError, CoreResult};
+
+/// Transport actually used for an exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    Udp,
+    Tcp,
+}
+
+/// Options for a single query.
+#[derive(Debug, Clone)]
+pub struct QueryOptions {
+    pub timeout: Duration,
+    pub retries: u32,
+    pub tcp_only: bool,
+    /// Do not retry over TCP when the UDP answer is truncated.
+    pub ignore_tc: bool,
+    pub edns: bool,
+    pub edns_payload: u16,
+    pub dnssec_ok: bool,
+    pub recursion_desired: bool,
+    pub checking_disabled: bool,
+    pub tsig: Option<TsigKey>,
+}
+
+impl Default for QueryOptions {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(2),
+            retries: 2,
+            tcp_only: false,
+            ignore_tc: false,
+            edns: true,
+            edns_payload: DEFAULT_EDNS_PAYLOAD,
+            dnssec_ok: false,
+            recursion_desired: true,
+            checking_disabled: false,
+            tsig: None,
+        }
+    }
+}
+
+/// A completed exchange.
+#[derive(Debug, Clone)]
+pub struct Exchange {
+    pub server: SocketAddr,
+    pub message: Message,
+    pub transport: Transport,
+    pub elapsed: Duration,
+    pub size: usize,
+    pub tsig_verified: bool,
+}
+
+/// Build a query message with a random ID.
+pub fn build_query(name: &Name, rtype: RecordType, opts: &QueryOptions) -> Message {
+    let mut m = Message::new(rand::random::<u16>(), MessageType::Query, OpCode::Query);
+    m.metadata.recursion_desired = opts.recursion_desired;
+    m.metadata.checking_disabled = opts.checking_disabled;
+    let mut q = Query::query(name.clone(), rtype);
+    q.set_query_class(DNSClass::IN);
+    m.add_query(q);
+    if opts.edns {
+        let mut e = Edns::new();
+        e.set_max_payload(opts.edns_payload.max(512));
+        e.set_dnssec_ok(opts.dnssec_ok);
+        m.set_edns(e);
+    }
+    m
+}
+
+/// Query `server` for `name`/`rtype`.
+pub async fn query(server: SocketAddr, name: &Name, rtype: RecordType, opts: &QueryOptions) -> CoreResult<Exchange> {
+    let msg = build_query(name, rtype, opts);
+    exchange(server, msg, opts).await
+}
+
+/// Send a prepared message (signing it with TSIG if configured), with retries and
+/// automatic UDP→TCP fallback on truncation.
+pub async fn exchange(server: SocketAddr, mut msg: Message, opts: &QueryOptions) -> CoreResult<Exchange> {
+    let req_mac = match &opts.tsig {
+        Some(k) => Some(k.sign_request(&mut msg)?),
+        None => None,
+    };
+    let bytes = msg.to_vec()?;
+    let start = Instant::now();
+    let mut last_err = CoreError::Timeout(opts.timeout);
+    let attempts = opts.retries + 1;
+    for _ in 0..attempts {
+        let res = if opts.tcp_only {
+            tcp_exchange(server, &bytes, &msg, opts.timeout).await.map(|r| (r, Transport::Tcp))
+        } else {
+            match udp_exchange(server, &bytes, &msg, opts.timeout).await {
+                Ok((_, m)) if m.metadata.truncation && !opts.ignore_tc => {
+                    tcp_exchange(server, &bytes, &msg, opts.timeout).await.map(|r| (r, Transport::Tcp))
+                }
+                Ok(r) => Ok((r, Transport::Udp)),
+                Err(e) => Err(e),
+            }
+        };
+        match res {
+            Ok(((raw, m), transport)) => {
+                let mut verified = false;
+                if let (Some(k), Some(mac)) = (&opts.tsig, &req_mac) {
+                    let mut v = ResponseVerifier::new(k.clone(), mac.clone());
+                    verified = v.verify(&raw, &m)?;
+                    if !verified {
+                        return Err(CoreError::Tsig("response is not signed".into()));
+                    }
+                }
+                return Ok(Exchange { server, size: raw.len(), message: m, transport, elapsed: start.elapsed(), tsig_verified: verified });
+            }
+            Err(e @ CoreError::Tsig(_)) => return Err(e),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+async fn udp_exchange(server: SocketAddr, bytes: &[u8], query: &Message, timeout: Duration) -> CoreResult<(Vec<u8>, Message)> {
+    let bind: SocketAddr = if server.is_ipv4() {
+        "0.0.0.0:0".parse().map_err(|_| CoreError::Invalid("bind".into()))?
+    } else {
+        "[::]:0".parse().map_err(|_| CoreError::Invalid("bind".into()))?
+    };
+    let sock = UdpSocket::bind(bind).await?;
+    sock.connect(server).await?;
+    sock.send(bytes).await?;
+    let deadline = Instant::now() + timeout;
+    let mut buf = vec![0u8; 65_535];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(CoreError::Timeout(timeout));
+        }
+        let n = match tokio::time::timeout(remaining, sock.recv(&mut buf)).await {
+            Ok(r) => r?,
+            Err(_) => return Err(CoreError::Timeout(timeout)),
+        };
+        let raw = &buf[..n];
+        let Ok(m) = Message::from_vec(raw) else { continue };
+        if response_matches(query, &m) {
+            return Ok((raw.to_vec(), m));
+        }
+        // Mismatched ID/question: ignore (possible spoofing attempt) and keep waiting.
+        tracing::debug!(%server, "ignoring mismatched UDP response");
+    }
+}
+
+async fn tcp_exchange(server: SocketAddr, bytes: &[u8], query: &Message, timeout: Duration) -> CoreResult<(Vec<u8>, Message)> {
+    let fut = async {
+        let mut s = TcpStream::connect(server).await?;
+        s.set_nodelay(true)?;
+        write_tcp_msg(&mut s, bytes).await?;
+        let raw = read_tcp_msg(&mut s).await?;
+        let m = Message::from_vec(&raw).map_err(|e| CoreError::Proto(e.to_string()))?;
+        if !response_matches(query, &m) {
+            return Err(CoreError::Mismatch("TCP response does not match query".into()));
+        }
+        Ok((raw, m))
+    };
+    tokio::time::timeout(timeout, fut).await.map_err(|_| CoreError::Timeout(timeout))?
+}
+
+/// Write a 2-byte length-prefixed DNS message.
+pub async fn write_tcp_msg<W: AsyncWriteExt + Unpin>(w: &mut W, bytes: &[u8]) -> CoreResult<()> {
+    if bytes.len() > u16::MAX as usize {
+        return Err(CoreError::Invalid("message too large for TCP".into()));
+    }
+    let mut buf = Vec::with_capacity(bytes.len() + 2);
+    buf.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    buf.extend_from_slice(bytes);
+    w.write_all(&buf).await?;
+    w.flush().await?;
+    Ok(())
+}
+
+/// Read a 2-byte length-prefixed DNS message.
+pub async fn read_tcp_msg<R: AsyncReadExt + Unpin>(r: &mut R) -> CoreResult<Vec<u8>> {
+    let mut len = [0u8; 2];
+    r.read_exact(&mut len).await?;
+    let len = u16::from_be_bytes(len) as usize;
+    if len < 12 {
+        return Err(CoreError::Proto("TCP message shorter than DNS header".into()));
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf).await?;
+    Ok(buf)
+}
+
+/// Kind of zone transfer.
+#[derive(Debug, Clone)]
+pub enum TransferKind {
+    Axfr,
+    /// IXFR from the given client SOA (RFC 1995: SOA goes in the authority section).
+    Ixfr {
+        current_soa: Box<Record>,
+    },
+}
+
+/// Result of a zone transfer: the flat record stream as received.
+#[derive(Debug, Clone)]
+pub struct TransferStream {
+    pub records: Vec<Record>,
+    pub messages: usize,
+    pub bytes: usize,
+    pub tsig_verified: bool,
+    pub elapsed: Duration,
+}
+
+/// Limits applied to an incoming transfer.
+#[derive(Debug, Clone, Copy)]
+pub struct TransferLimits {
+    pub timeout: Duration,
+    pub max_records: usize,
+    pub max_bytes: usize,
+}
+
+impl Default for TransferLimits {
+    fn default() -> Self {
+        Self { timeout: Duration::from_secs(120), max_records: 2_000_000, max_bytes: 512 * 1024 * 1024 }
+    }
+}
+
+fn soa_serial(r: &Record) -> Option<u32> {
+    match &r.data {
+        RData::SOA(s) => Some(s.serial),
+        _ => None,
+    }
+}
+
+/// Perform an AXFR/IXFR over TCP and return the record stream. The stream is
+/// complete (terminating SOA seen) when this returns `Ok`.
+pub async fn transfer(
+    server: SocketAddr,
+    zone: &Name,
+    kind: &TransferKind,
+    tsig: Option<&TsigKey>,
+    limits: TransferLimits,
+) -> CoreResult<TransferStream> {
+    let start = Instant::now();
+    let rtype = match kind {
+        TransferKind::Axfr => RecordType::AXFR,
+        TransferKind::Ixfr { .. } => RecordType::IXFR,
+    };
+    let mut msg = Message::new(rand::random::<u16>(), MessageType::Query, OpCode::Query);
+    msg.add_query(Query::query(zone.clone(), rtype));
+    let client_serial = if let TransferKind::Ixfr { current_soa } = kind {
+        let soa: &Record = current_soa;
+        msg.add_authority(soa.clone());
+        soa_serial(current_soa)
+    } else {
+        None
+    };
+    let req_mac = match tsig {
+        Some(k) => Some(k.sign_request(&mut msg)?),
+        None => None,
+    };
+    let bytes = msg.to_vec()?;
+    let mut verifier = match (tsig, req_mac) {
+        (Some(k), Some(mac)) => Some(ResponseVerifier::new(k.clone(), mac)),
+        _ => None,
+    };
+
+    let fut = async {
+        let mut s = TcpStream::connect(server).await?;
+        s.set_nodelay(true)?;
+        write_tcp_msg(&mut s, &bytes).await?;
+        let mut records: Vec<Record> = Vec::new();
+        let mut messages = 0usize;
+        let mut total = 0usize;
+        let mut final_serial: Option<u32> = None;
+        let mut incremental: Option<bool> = None;
+        let mut final_soa_seen = 0usize;
+        loop {
+            let raw = read_tcp_msg(&mut s).await?;
+            total += raw.len();
+            if total > limits.max_bytes {
+                return Err(CoreError::Transfer("transfer exceeds byte limit".into()));
+            }
+            let m = Message::from_vec(&raw).map_err(|e| CoreError::Proto(e.to_string()))?;
+            if m.metadata.id != msg.metadata.id || m.metadata.message_type != MessageType::Response {
+                return Err(CoreError::Mismatch("transfer response id mismatch".into()));
+            }
+            if let Some(v) = verifier.as_mut() {
+                v.verify(&raw, &m)?;
+            }
+            if m.metadata.response_code != ResponseCode::NoError {
+                return Err(CoreError::Transfer(format!("server answered {}", m.metadata.response_code)));
+            }
+            messages += 1;
+            for r in m.answers {
+                if records.is_empty() {
+                    let Some(s) = soa_serial(&r) else {
+                        return Err(CoreError::Transfer("first transfer record is not SOA".into()));
+                    };
+                    final_serial = Some(s);
+                    final_soa_seen = 1;
+                } else {
+                    if records.len() == 1 {
+                        incremental = Some(rtype == RecordType::IXFR && r.record_type() == RecordType::SOA);
+                    }
+                    if soa_serial(&r) == final_serial {
+                        final_soa_seen += 1;
+                    }
+                }
+                records.push(r);
+                if records.len() > limits.max_records {
+                    return Err(CoreError::Transfer("transfer exceeds record limit".into()));
+                }
+            }
+            // Termination conditions.
+            let done = match (records.len(), incremental) {
+                (0, _) => false,
+                // Single SOA: IXFR "up to date" reply when serial is not newer.
+                (1, _) => {
+                    rtype == RecordType::IXFR
+                        && match (final_serial, client_serial) {
+                            (Some(f), Some(c)) => !crate::serial::is_newer(f, c),
+                            _ => false,
+                        }
+                }
+                (_, Some(true)) => final_soa_seen >= 3 && records.last().and_then(soa_serial) == final_serial,
+                (_, _) => final_soa_seen >= 2 && records.last().and_then(soa_serial) == final_serial,
+            };
+            if done {
+                if let Some(v) = &verifier {
+                    v.finish()?;
+                }
+                return Ok(TransferStream { records, messages, bytes: total, tsig_verified: verifier.is_some(), elapsed: start.elapsed() });
+            }
+        }
+    };
+    tokio::time::timeout(limits.timeout, fut).await.map_err(|_| CoreError::Timeout(limits.timeout))?
+}
+
+/// Send a NOTIFY for `zone` (optionally carrying the new SOA) and wait for the ack.
+pub async fn notify(
+    server: SocketAddr,
+    zone: &Name,
+    soa: Option<&Record>,
+    tsig: Option<&TsigKey>,
+    timeout: Duration,
+) -> CoreResult<ResponseCode> {
+    let mut m = Message::new(rand::random::<u16>(), MessageType::Query, OpCode::Notify);
+    m.metadata.authoritative = true;
+    m.add_query(Query::query(zone.clone(), RecordType::SOA));
+    if let Some(s) = soa {
+        m.add_answer(s.clone());
+    }
+    let opts = QueryOptions { timeout, retries: 2, edns: false, recursion_desired: false, tsig: tsig.cloned(), ..Default::default() };
+    let ex = exchange(server, m, &opts).await?;
+    Ok(ex.message.metadata.response_code)
+}

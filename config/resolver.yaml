@@ -1,0 +1,8 @@
+# Validating recursive resolver for a LAN (no upstream resolver required)
+server: { mode: recursive, listen: ["0.0.0.0:53", "[::]:53"], data_dir: /etc/easydns/data }
+recursion:
+  enabled: true
+  allowed_clients: ["127.0.0.0/8", "::1/128", "192.168.0.0/16"]
+  qname_minimization: true
+resolution: { default: recursive }
+cache: { max_entries: 200000 }

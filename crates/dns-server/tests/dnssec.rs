@@ -1,0 +1,182 @@
+//! DNSSEC end-to-end: online signing on primaries + validating recursive resolver.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+mod common;
+
+use std::path::Path;
+
+use common::*;
+use dns_core::client::QueryOptions;
+use dns_core::dnssec::{KeyAlgorithm, ZoneKey, key_file_contents};
+use dns_core::proto::op::ResponseCode;
+use dns_core::proto::rr::RecordType;
+use dns_server::ServerHandle;
+
+/// Generate a CSK for `zone` into `dir`; returns (DS line, DNSKEY line).
+fn keygen(dir: &Path, zone: &str) -> (String, String) {
+    let z = n(zone);
+    let (pk, key) = ZoneKey::generate(KeyAlgorithm::Ed25519, true).unwrap();
+    std::fs::create_dir_all(dir).unwrap();
+    let prefix = if zone == "." { "root.".to_string() } else { zone.to_string() };
+    std::fs::write(dir.join(format!("{prefix}{}.csk.key", key.tag)), key_file_contents(KeyAlgorithm::Ed25519, true, &pk)).unwrap();
+    let ds = key.ds_record(&z, 3600).unwrap();
+    let dk = key.dnskey_record(&z, 3600);
+    (format!("{} 3600 IN DS {}", ds.name, ds.data), format!("{} 3600 IN DNSKEY {}", dk.name, dk.data))
+}
+
+async fn server(dir: &Path, tag: &str, ip: &str, port: u16, zones: &[(&str, String, bool)]) -> ServerHandle {
+    let d = dir.join(tag);
+    std::fs::create_dir_all(&d).unwrap();
+    let mut zl = String::new();
+    for (name, text, signed) in zones {
+        let f = format!("{}.zone", if *name == "." { "root" } else { name.trim_end_matches('.') });
+        write(&d, &f, text);
+        let dnssec = if *signed {
+            format!(
+                ", dnssec: {{ keys_dir: \"{}\", auto_generate: false }}",
+                dir.join("keys").join(name.trim_end_matches('.').replace('.', "_")).display()
+            )
+        } else {
+            String::new()
+        };
+        zl.push_str(&format!("  - {{ name: \"{name}\", type: primary, file: \"{f}\"{dnssec} }}\n"));
+    }
+    let yaml = format!(
+        "server: {{ listen: [\"{ip}:{port}\"], data_dir: data }}\napi: {{ enabled: false }}\nrate_limit: {{ enabled: false }}\nzones:\n{zl}"
+    );
+    start(&d, &yaml).await
+}
+
+fn kdir(dir: &Path, zone: &str) -> std::path::PathBuf {
+    dir.join("keys").join(zone.trim_end_matches('.').replace('.', "_"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn validating_resolver_secure_insecure_bogus() {
+    let dir = tmpdir("dnssec");
+    let port = free_port();
+    let (_, root_key) = keygen(&kdir(&dir, "."), ".");
+    let (zz_ds, _) = keygen(&kdir(&dir, "zz."), "zz.");
+    let (ex_ds, _) = keygen(&kdir(&dir, "example.zz."), "example.zz.");
+    // bogus.zz: the parent publishes a DS for a key the child does not use
+    let (bogus_ds, _) = keygen(&dir.join("unused"), "bogus.zz.");
+    let _ = keygen(&kdir(&dir, "bogus.zz."), "bogus.zz.");
+
+    let root = server(&dir, "root", "127.0.0.2", port, &[(".", format!(
+        "$TTL 3600\n@ IN SOA a.root. hm.root. 1 3600 600 86400 300\n@ IN NS a.root.\na.root. IN A 127.0.0.2\nzz. IN NS ns.zz.\nns.zz. IN A 127.0.0.3\n{zz_ds}\n"), true)]).await;
+    let tld = server(&dir, "tld", "127.0.0.3", port, &[("zz.", format!(
+        "$TTL 3600\n@ IN SOA ns hm 1 3600 600 86400 300\n@ IN NS ns\nns IN A 127.0.0.3\nexample IN NS ns1.example\nns1.example IN A 127.0.0.4\n{ex_ds}\ninsecure IN NS ns1.example\nbogus IN NS ns1.example\n{bogus_ds}\n"), true)]).await;
+    let auth = server(&dir, "auth", "127.0.0.4", port, &[
+        ("example.zz.", "$TTL 300\n@ IN SOA ns1 hm 1 3600 600 86400 120\n@ IN NS ns1\nns1 IN A 127.0.0.4\nwww IN A 192.0.2.1\n*.w IN A 192.0.2.7\nalias IN CNAME www\n".into(), true),
+        ("insecure.zz.", "$TTL 300\n@ IN SOA ns1.example.zz. hm 1 3600 600 86400 120\n@ IN NS ns1.example.zz.\nwww IN A 192.0.2.2\n".into(), false),
+        ("bogus.zz.", "$TTL 300\n@ IN SOA ns1.example.zz. hm 1 3600 600 86400 120\n@ IN NS ns1.example.zz.\nwww IN A 192.0.2.3\n".into(), true),
+    ]).await;
+
+    // authoritative side: signed answers and NSEC proofs with DO=1
+    let do_opts = QueryOptions { dnssec_ok: true, recursion_desired: false, ..Default::default() };
+    let m = q_opts(auth.bound.dns[0], "www.example.zz.", RecordType::A, do_opts.clone()).await;
+    assert!(m.answers.iter().any(|r| r.record_type() == RecordType::RRSIG));
+    let m = q_opts(auth.bound.dns[0], "nope.example.zz.", RecordType::A, do_opts.clone()).await;
+    assert_eq!(m.metadata.response_code, ResponseCode::NXDomain);
+    assert!(m.authorities.iter().any(|r| r.record_type() == RecordType::NSEC));
+    let m = q(auth.bound.dns[0], "www.example.zz.", RecordType::A).await;
+    assert!(m.answers.iter().all(|r| r.record_type() != RecordType::RRSIG), "no RRSIG without DO");
+
+    // validating resolver anchored at the fixture root key
+    let rdir = tmpdir("validator");
+    write(&rdir, "root.hints", ". 3600000 NS a.root.\na.root. 3600000 A 127.0.0.2\n");
+    write(&rdir, "anchors", &format!("{root_key}\n"));
+    let yaml = format!(
+        r#"
+server: {{ listen: ["127.0.0.1:0"], data_dir: data }}
+api: {{ enabled: false }}
+rate_limit: {{ enabled: false }}
+recursion: {{ enabled: true, root_hints: root.hints, trust_anchors: anchors, dnssec_validation: true, allowed_clients: ["127.0.0.1/32"], authority_port: {port}, query_timeout: 800ms }}
+resolution: {{ default: recursive }}
+"#
+    );
+    let r = start(&rdir, &yaml).await;
+    let s = r.bound.dns[0];
+    let ad = QueryOptions { dnssec_ok: true, ..Default::default() };
+
+    let m = q_opts(s, "www.example.zz.", RecordType::A, ad.clone()).await;
+    assert_eq!(m.metadata.response_code, ResponseCode::NoError, "{m:?}");
+    assert!(m.metadata.authentic_data, "secure answer must have AD");
+    assert_eq!(answers(&m).iter().filter(|a| a.starts_with("A ")).count(), 1);
+
+    let m = q_opts(s, "alias.example.zz.", RecordType::A, ad.clone()).await;
+    assert!(m.metadata.authentic_data, "secure CNAME chain");
+
+    let m = q_opts(s, "nope.example.zz.", RecordType::A, ad.clone()).await;
+    assert_eq!(m.metadata.response_code, ResponseCode::NXDomain);
+    assert!(m.metadata.authentic_data, "validated NXDOMAIN");
+
+    let m = q_opts(s, "www.example.zz.", RecordType::MX, ad.clone()).await;
+    assert_eq!((m.metadata.response_code, m.answers.len()), (ResponseCode::NoError, 0));
+    assert!(m.metadata.authentic_data, "validated NODATA");
+
+    let m = q_opts(s, "x.w.example.zz.", RecordType::A, ad.clone()).await;
+    assert!(m.metadata.authentic_data, "validated wildcard expansion");
+
+    let m = q_opts(s, "www.insecure.zz.", RecordType::A, ad.clone()).await;
+    assert_eq!(m.metadata.response_code, ResponseCode::NoError);
+    assert!(!m.metadata.authentic_data, "provably insecure delegation: no AD");
+    assert_eq!(answers(&m), vec!["A 192.0.2.2"]);
+
+    let m = q_opts(s, "www.bogus.zz.", RecordType::A, ad.clone()).await;
+    assert_eq!(m.metadata.response_code, ResponseCode::ServFail, "bogus data is not returned");
+    assert!(m.answers.is_empty());
+    let cd = QueryOptions { dnssec_ok: true, checking_disabled: true, ..Default::default() };
+    let m = q_opts(s, "www.bogus.zz.", RecordType::A, cd).await;
+    assert_eq!(m.metadata.response_code, ResponseCode::NoError, "CD=1 returns unvalidated data");
+    assert!(!m.metadata.authentic_data);
+
+    // clients without DO still get validated (AD only when requested)
+    let m = q(s, "www.example.zz.", RecordType::A).await;
+    assert!(m.answers.iter().all(|r| r.record_type() != RecordType::RRSIG));
+    assert!(r.shared.metrics.dnssec_bogus.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+
+    for h in [r, root, tld, auth] {
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_zone_changes_are_resigned_and_persisted() {
+    let dir = tmpdir("sign-persist");
+    keygen(&kdir(&dir, "example.com."), "example.com.");
+    let port = free_port();
+    let zone = "$TTL 300\n@ IN SOA ns hm 10 3600 600 86400 60\n@ IN NS ns\nns IN A 127.0.0.1\nwww IN A 192.0.2.1\n".to_string();
+    let h = server(&dir, "p", "127.0.0.2", port, &[("example.com.", zone.clone(), true)]).await;
+    let e = h.shared.rt().zones.get(&n("example.com.")).unwrap();
+    let s1 = e.current().unwrap().serial();
+    assert_eq!(s1, 10);
+    let rec = dns_core::proto::rr::Record::from_rdata(
+        n("new.example.com."),
+        300,
+        dns_core::proto::rr::RData::A(dns_core::proto::rr::rdata::A::new(192, 0, 2, 9)),
+    );
+    let s2 = e.modify(&[], &[rec]).unwrap();
+    assert!(dns_core::serial::is_newer(s2, s1));
+    let z = e.current().unwrap();
+    assert!(z.all_records().iter().any(|r| r.name == n("new.example.com.") && r.record_type() == RecordType::RRSIG));
+    assert!(z.all_records().iter().any(|r| r.name == n("new.example.com.") && r.record_type() == RecordType::NSEC));
+    // the source file stays unsigned
+    let src = std::fs::read_to_string(dir.join("p").join("example.com.zone")).unwrap();
+    assert!(!src.contains("RRSIG") && src.contains("192.0.2.9"));
+    let sigs_before: Vec<String> =
+        z.all_records().iter().filter(|r| r.record_type() == RecordType::RRSIG).map(|r| r.data.to_string()).collect();
+    h.shutdown().await;
+    // restart: the persisted signed zone is reused (same serial, same signatures),
+    // so secondaries never see different signatures under an unchanged serial.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let yaml = std::fs::read_to_string(dir.join("p").join("config.yaml")).unwrap();
+    let h2 = start(&dir.join("p"), &yaml).await;
+    let z2 = h2.shared.rt().zones.get(&n("example.com.")).unwrap().current().unwrap();
+    assert_eq!(z2.serial(), s2);
+    let sigs_after: Vec<String> =
+        z2.all_records().iter().filter(|r| r.record_type() == RecordType::RRSIG).map(|r| r.data.to_string()).collect();
+    assert_eq!(sigs_before, sigs_after);
+    // DS for the parent is available
+    assert_eq!(h2.shared.rt().zones.get(&n("example.com.")).unwrap().ds_records().len(), 1);
+    h2.shutdown().await;
+}

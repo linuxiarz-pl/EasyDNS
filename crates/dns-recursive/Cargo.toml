@@ -1,0 +1,21 @@
+[package]
+name = "dns-recursive"
+description = "EasyDNS iterative recursive resolver (root hints → TLD → authoritative)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dns-core.workspace = true
+dns-config.workspace = true
+dns-cache.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+serde.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+dns-authoritative.workspace = true
+
+[lints]
+workspace = true

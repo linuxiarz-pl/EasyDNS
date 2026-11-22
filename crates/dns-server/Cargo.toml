@@ -1,0 +1,38 @@
+[package]
+name = "dns-server"
+description = "EasyDNS server: listeners (UDP/TCP/DoT/DoH), dispatcher and hybrid routing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dns-core.workspace = true
+dns-config.workspace = true
+dns-authoritative.workspace = true
+dns-cache.workspace = true
+dns-recursive.workspace = true
+dns-forwarder.workspace = true
+dns-policy.workspace = true
+dns-metrics.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+socket2.workspace = true
+lru.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+data-encoding.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.30", default-features = false, features = ["socket", "uio", "net"] }
+
+[dev-dependencies]
+rcgen.workspace = true
+
+[lints]
+workspace = true

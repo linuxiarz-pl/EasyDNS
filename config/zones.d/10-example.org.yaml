@@ -1,0 +1,6 @@
+# Plain list form: one or more zone definitions.
+- name: example.org
+  type: secondary
+  primaries: ["192.0.2.53:53"]
+  allow_notify: ["192.0.2.53/32"]
+  transfer: { prefer: ixfr, fallback_axfr: true }   # IP-only variant (no TSIG)

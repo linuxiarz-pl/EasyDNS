@@ -1,0 +1,212 @@
+//! Persistent IXFR journal (one JSON object per line, records in wire format, base64).
+use std::collections::VecDeque;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use data_encoding::BASE64;
+use dns_core::proto::rr::Record;
+use dns_core::proto::serialize::binary::{BinDecodable, BinEncodable};
+use serde::{Deserialize, Serialize};
+
+/// One zone version change: `from` → `to`.
+#[derive(Debug, Clone)]
+pub struct Diff {
+    pub from_soa: Record,
+    pub to_soa: Record,
+    pub removed: Vec<Record>,
+    pub added: Vec<Record>,
+}
+
+impl Diff {
+    pub fn from_serial(&self) -> u32 {
+        soa_serial(&self.from_soa)
+    }
+    pub fn to_serial(&self) -> u32 {
+        soa_serial(&self.to_soa)
+    }
+}
+
+pub(crate) fn soa_serial(r: &Record) -> u32 {
+    match &r.data {
+        dns_core::proto::rr::RData::SOA(s) => s.serial,
+        _ => 0,
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Line {
+    from: String,
+    to: String,
+    del: Vec<String>,
+    add: Vec<String>,
+}
+
+fn enc(r: &Record) -> Option<String> {
+    r.to_bytes().ok().map(|b| BASE64.encode(&b))
+}
+
+fn dec(s: &str) -> Option<Record> {
+    let b = BASE64.decode(s.as_bytes()).ok()?;
+    Record::from_bytes(&b).ok()
+}
+
+/// Bounded journal of diffs, oldest first.
+#[derive(Debug)]
+pub struct Journal {
+    entries: VecDeque<Diff>,
+    max: usize,
+    path: Option<PathBuf>,
+}
+
+impl Journal {
+    pub fn in_memory(max: usize) -> Self {
+        Self { entries: VecDeque::new(), max: max.max(1), path: None }
+    }
+
+    /// Load a journal; a corrupt or unreadable file is ignored (IXFR then falls back to AXFR).
+    pub fn load(path: &Path, max: usize) -> Self {
+        let mut j = Self { entries: VecDeque::new(), max: max.max(1), path: Some(path.to_path_buf()) };
+        if let Ok(text) = std::fs::read_to_string(path) {
+            for (i, line) in text.lines().enumerate() {
+                match Self::parse_line(line) {
+                    Some(d) => j.entries.push_back(d),
+                    None => {
+                        tracing::warn!(file = %path.display(), line = i + 1, "corrupt journal entry; truncating journal");
+                        j.entries.clear();
+                        break;
+                    }
+                }
+            }
+            while j.entries.len() > j.max {
+                j.entries.pop_front();
+            }
+        }
+        j
+    }
+
+    fn parse_line(line: &str) -> Option<Diff> {
+        let l: Line = serde_json::from_str(line).ok()?;
+        Some(Diff {
+            from_soa: dec(&l.from)?,
+            to_soa: dec(&l.to)?,
+            removed: l.del.iter().map(|s| dec(s)).collect::<Option<_>>()?,
+            added: l.add.iter().map(|s| dec(s)).collect::<Option<_>>()?,
+        })
+    }
+
+    fn line(d: &Diff) -> Option<String> {
+        let l = Line {
+            from: enc(&d.from_soa)?,
+            to: enc(&d.to_soa)?,
+            del: d.removed.iter().map(enc).collect::<Option<_>>()?,
+            add: d.added.iter().map(enc).collect::<Option<_>>()?,
+        };
+        serde_json::to_string(&l).ok()
+    }
+
+    /// Append a diff. If it does not continue the chain, the journal is reset.
+    pub fn push(&mut self, d: Diff) {
+        if let Some(last) = self.entries.back()
+            && last.to_serial() != d.from_serial()
+        {
+            self.entries.clear();
+        }
+        self.entries.push_back(d);
+        let mut compact = false;
+        while self.entries.len() > self.max {
+            self.entries.pop_front();
+            compact = true;
+        }
+        if let Err(e) = self.persist(compact) {
+            tracing::error!(error = %e, "failed to persist IXFR journal");
+        }
+    }
+
+    fn persist(&self, rewrite: bool) -> std::io::Result<()> {
+        let Some(path) = &self.path else { return Ok(()) };
+        if rewrite || self.entries.len() == 1 {
+            let mut s = String::new();
+            for d in &self.entries {
+                if let Some(l) = Self::line(d) {
+                    s.push_str(&l);
+                    s.push('\n');
+                }
+            }
+            dns_core::zonefile::atomic_write(path, s.as_bytes()).map_err(std::io::Error::other)
+        } else if let Some(d) = self.entries.back() {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+            if let Some(l) = Self::line(d) {
+                writeln!(f, "{l}")?;
+            }
+            f.sync_data()
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        let _ = self.persist(true);
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The chain of diffs from `serial` up to the newest version, if available.
+    pub fn since(&self, serial: u32) -> Option<Vec<Diff>> {
+        let start = self.entries.iter().position(|d| d.from_serial() == serial)?;
+        let chain: Vec<Diff> = self.entries.iter().skip(start).cloned().collect();
+        for w in chain.windows(2) {
+            if w[0].to_serial() != w[1].from_serial() {
+                return None;
+            }
+        }
+        Some(chain)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dns_core::proto::rr::{
+        Name, RData,
+        rdata::{A, SOA},
+    };
+
+    fn soa(serial: u32) -> Record {
+        let n = Name::from_ascii("example.com.").unwrap();
+        Record::from_rdata(n.clone(), 3600, RData::SOA(SOA::new(n.clone(), n, serial, 1, 1, 1, 1)))
+    }
+    fn a(last: u8) -> Record {
+        Record::from_rdata(Name::from_ascii("www.example.com.").unwrap(), 60, RData::A(A::new(192, 0, 2, last)))
+    }
+
+    #[test]
+    fn chain_and_persistence() {
+        let dir = std::env::temp_dir().join(format!("edns-jnl-{}", rand::random::<u32>()));
+        let p = dir.join("example.com.jnl");
+        let mut j = Journal::load(&p, 3);
+        for s in 1..=4u32 {
+            j.push(Diff { from_soa: soa(s), to_soa: soa(s + 1), removed: vec![a(s as u8)], added: vec![a(s as u8 + 1)] });
+        }
+        assert_eq!(j.len(), 3);
+        assert!(j.since(1).is_none());
+        assert_eq!(j.since(2).unwrap().len(), 3);
+        assert_eq!(j.since(4).unwrap().len(), 1);
+        let j2 = Journal::load(&p, 3);
+        assert_eq!(j2.len(), 3);
+        assert_eq!(j2.since(3).unwrap()[0].added[0].data, a(4).data);
+        // a gap resets the journal
+        let mut j3 = Journal::load(&p, 3);
+        j3.push(Diff { from_soa: soa(100), to_soa: soa(101), removed: vec![], added: vec![] });
+        assert_eq!(j3.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

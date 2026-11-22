@@ -1,0 +1,148 @@
+//! Process-wide shared state and the hot-reloadable runtime snapshot.
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
+
+use dns_authoritative::{ZoneEntry, ZoneStore};
+use dns_cache::Cache;
+use dns_config::{Config, Overrides};
+use dns_core::tsig::KeyRing;
+use dns_metrics::Metrics;
+use dns_policy::{Acl, BlockPolicy, RateLimiter, SuffixSet, Views};
+
+use crate::audit::AuditLog;
+use crate::router::{RECURSION_NS, Router};
+
+/// Everything derived from one configuration version. Swapped atomically on reload;
+/// in-flight queries keep using the snapshot they started with.
+pub struct Runtime {
+    pub cfg: Arc<Config>,
+    pub zones: Arc<ZoneStore>,
+    pub ring: KeyRing,
+    pub recursion_acl: Acl,
+    pub views: Views,
+    pub ratelimit: RateLimiter,
+    pub policy: BlockPolicy,
+    pub local_only: SuffixSet,
+    pub router: Router,
+    pub resolver: Option<Arc<dns_recursive::Resolver>>,
+}
+
+impl Runtime {
+    /// Build a runtime. Returns it together with newly created zone entries
+    /// (secondary tasks must be spawned for them).
+    pub fn build(cfg: Config, cache: Arc<Cache>, previous: Option<&Runtime>) -> Result<(Self, Vec<Arc<ZoneEntry>>), String> {
+        let errors: Vec<String> = cfg.validate().into_iter().filter(|i| i.is_error()).map(|i| i.to_string()).collect();
+        if !errors.is_empty() {
+            return Err(errors.join("\n"));
+        }
+        let ring = cfg.key_ring()?;
+        let resolver = if cfg.recursion.enabled {
+            let hints = dns_recursive::hints::load(cfg.recursion.root_hints.as_ref().map(|p| cfg.resolve_path(p)).as_deref())?;
+            let mut r = dns_recursive::Resolver::new(
+                dns_recursive::Settings::from_config(&cfg.recursion),
+                hints,
+                Arc::clone(&cache),
+                RECURSION_NS,
+            )?;
+            if let (true, Some(p)) = (cfg.recursion.dnssec_validation, &cfg.recursion.trust_anchors) {
+                let path = cfg.resolve_path(p);
+                let recs =
+                    dns_core::zonefile::parse_file(&path, &dns_core::proto::rr::Name::root()).map_err(|e| format!("trust anchors: {e}"))?;
+                r.set_trust_anchors(&recs)?;
+            }
+            Some(Arc::new(r))
+        } else {
+            None
+        };
+        let mut local = dns_policy::default_local_only();
+        for s in &cfg.recursion.local_only_suffixes {
+            local.push(dns_core::names::parse_lower(s).map_err(|e| e.to_string())?);
+        }
+        // Names served by forward rules are explicitly routed, never "local-only".
+        let fwd: Vec<_> = cfg.forward_zones.iter().filter_map(|f| dns_core::names::parse_lower(&f.domain).ok()).collect();
+        local.retain(|l| !fwd.iter().any(|f| l.zone_of(f) || f.zone_of(l)));
+        let router = Router::build(&cfg, Arc::clone(&cache), resolver.clone())?;
+        let views = Views::from_config(&cfg)?;
+        let ratelimit = RateLimiter::from_config(&cfg)?;
+        let policy = BlockPolicy::from_config(&cfg)?;
+        let recursion_acl = Acl(cfg.expand_acl(&cfg.recursion.allowed_clients)?);
+        // Zones last: building the store has side effects (stopping removed secondaries).
+        let (zones, fresh) = ZoneStore::build(&cfg, &ring, previous.map(|p| p.zones.as_ref()))?;
+        let rt = Runtime {
+            recursion_acl,
+            views,
+            ratelimit,
+            policy,
+            local_only: SuffixSet::new(local),
+            router,
+            resolver,
+            zones: Arc::new(zones),
+            ring,
+            cfg: Arc::new(cfg),
+        };
+        Ok((rt, fresh))
+    }
+}
+
+impl Runtime {
+    /// Everything about a client that can change the answer to the same query:
+    /// view, recursion permission, block-list exemption, client-restricted forward rules
+    /// and stream vs UDP transport. Clients with equal profiles get identical answers.
+    pub fn client_profile(&self, ip: std::net::IpAddr, stream: bool) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let ip = dns_policy::canonical_ip(ip);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.views.classify(ip).hash(&mut h);
+        self.recursion_acl.contains(ip).hash(&mut h);
+        self.policy.exempt.contains(ip).hash(&mut h);
+        for r in self.router.rules.iter().filter(|r| !r.clients.is_empty()) {
+            r.clients.contains(ip).hash(&mut h);
+        }
+        stream.hash(&mut h);
+        h.finish()
+    }
+}
+
+/// State shared for the lifetime of the process.
+pub struct Shared {
+    pub metrics: Arc<Metrics>,
+    pub cache: Arc<Cache>,
+    runtime: RwLock<Arc<Runtime>>,
+    pub config_path: Option<PathBuf>,
+    pub overrides: Overrides,
+    pub started: Instant,
+    pub audit: AuditLog,
+    pub version: &'static str,
+    /// Encoded answers for repeated queries (see `packet_cache`).
+    pub packet_cache: crate::packet_cache::PacketCache,
+}
+
+impl Shared {
+    pub fn new(rt: Runtime, cache: Arc<Cache>, metrics: Arc<Metrics>, config_path: Option<PathBuf>, overrides: Overrides) -> Self {
+        let audit = AuditLog::new(Some(rt.cfg.data_dir().join("audit.log")));
+        let packet_cache = crate::packet_cache::PacketCache::new(rt.cfg.cache.answer_entries, rt.cfg.cache.answer_max_age);
+        Self {
+            packet_cache,
+            metrics,
+            cache,
+            runtime: RwLock::new(Arc::new(rt)),
+            config_path,
+            overrides,
+            started: Instant::now(),
+            audit,
+            version: env!("CARGO_PKG_VERSION"),
+        }
+    }
+
+    /// Current runtime snapshot.
+    pub fn rt(&self) -> Arc<Runtime> {
+        self.runtime.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn swap(&self, rt: Runtime) {
+        *self.runtime.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rt);
+        // policies, views, ACLs or forwarders may have changed
+        self.packet_cache.invalidate();
+    }
+}

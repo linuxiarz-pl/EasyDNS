@@ -1,0 +1,130 @@
+[package]
+name = "dns-tools"
+description = "EasyDNS Tools: ed/easydig, eh/easyhost, ens/easynslookup, etrace, ednssec, eptr, ezone, econf, ebench, ewhois, edoh, edot, ediff"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ed"
+path = "src/bin/ed.rs"
+
+[[bin]]
+name = "easydig"
+path = "src/bin/easydig.rs"
+
+[[bin]]
+name = "eh"
+path = "src/bin/eh.rs"
+
+[[bin]]
+name = "easyhost"
+path = "src/bin/easyhost.rs"
+
+[[bin]]
+name = "ens"
+path = "src/bin/ens.rs"
+
+[[bin]]
+name = "easynslookup"
+path = "src/bin/easynslookup.rs"
+
+[[bin]]
+name = "etrace"
+path = "src/bin/etrace.rs"
+
+[[bin]]
+name = "easytrace"
+path = "src/bin/easytrace.rs"
+
+[[bin]]
+name = "ednssec"
+path = "src/bin/ednssec.rs"
+
+[[bin]]
+name = "easydnssec"
+path = "src/bin/easydnssec.rs"
+
+[[bin]]
+name = "eptr"
+path = "src/bin/eptr.rs"
+
+[[bin]]
+name = "easyptr"
+path = "src/bin/easyptr.rs"
+
+[[bin]]
+name = "ezone"
+path = "src/bin/ezone.rs"
+
+[[bin]]
+name = "easyzone"
+path = "src/bin/easyzone.rs"
+
+[[bin]]
+name = "econf"
+path = "src/bin/econf.rs"
+
+[[bin]]
+name = "easyconf"
+path = "src/bin/easyconf.rs"
+
+[[bin]]
+name = "ebench"
+path = "src/bin/ebench.rs"
+
+[[bin]]
+name = "easybench"
+path = "src/bin/easybench.rs"
+
+[[bin]]
+name = "ewhois"
+path = "src/bin/ewhois.rs"
+
+[[bin]]
+name = "easywhois"
+path = "src/bin/easywhois.rs"
+
+[[bin]]
+name = "edoh"
+path = "src/bin/edoh.rs"
+
+[[bin]]
+name = "easydoh"
+path = "src/bin/easydoh.rs"
+
+[[bin]]
+name = "edot"
+path = "src/bin/edot.rs"
+
+[[bin]]
+name = "easydot"
+path = "src/bin/easydot.rs"
+
+[[bin]]
+name = "ediff"
+path = "src/bin/ediff.rs"
+
+[[bin]]
+name = "easydiff"
+path = "src/bin/easydiff.rs"
+
+[dependencies]
+dns-core.workspace = true
+dns-config.workspace = true
+dns-recursive.workspace = true
+dns-cache.workspace = true
+dns-server.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_norway.workspace = true
+clap.workspace = true
+data-encoding.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+dns-server.workspace = true
+
+[lints]
+workspace = true

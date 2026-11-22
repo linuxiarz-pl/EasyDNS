@@ -1,0 +1,9 @@
+[Unit]
+Description=Update EasyDNS block lists
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=easydns
+EnvironmentFile=-/etc/easydns/easydns.env
+ExecStart=/usr/bin/easydns blocklists update --config /etc/easydns/config.yaml

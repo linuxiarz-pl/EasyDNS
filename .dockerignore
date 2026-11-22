@@ -1,0 +1,6 @@
+target
+.dev
+dist
+.git
+fuzz/target
+**/*.secret

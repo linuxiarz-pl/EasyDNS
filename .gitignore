@@ -1,0 +1,92 @@
+# ---------------------------------------------------------------------------
+# EasyDNS .gitignore
+# ---------------------------------------------------------------------------
+
+# --- Rust build output -----------------------------------------------------
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+# Cargo.lock IS committed: this workspace ships binaries (reproducible builds).
+
+# --- Packages and release artefacts (scripts/build-deb.sh, release.sh) ------
+/dist/
+*.deb
+*.rpm
+*.apk
+*.tar.gz
+*.tar.zst
+*.zip
+*.sha256
+# ...but not the Dockerfile that builds the .deb
+!deploy/docker/Dockerfile.deb
+
+# --- Fuzzing (cargo-fuzz) ---------------------------------------------------
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+/fuzz/coverage/
+
+# --- Runtime state (never commit) -------------------------------------------
+# data_dir: secondary snapshots, IXFR journals, signed zones, API overlay, audit log
+/data/
+data/
+*.jnl
+*.journal
+*.meta.json
+api-overlay.yaml
+audit.log
+*.log
+*.pid
+
+# --- Local development (dev.sh) ---------------------------------------------
+/.dev/
+/tmp/
+.env
+.env.*
+!.env.example
+
+# --- Secrets: TSIG keys, API tokens, DNSSEC private keys, TLS keys ----------
+# Configs reference secrets as "file:..." or "env:..." – the files stay local.
+*.secret
+*.token
+*.key
+*.private
+*.pem
+*.p12
+*.pfx
+K*.+*+*.private
+dnssec-keys/
+!deploy/**/*.key.example
+!deploy/**/*.secret.example
+
+# --- Profiling and benchmarks -----------------------------------------------
+perf.data
+perf.data.old
+flamegraph.svg
+*.profraw
+*.profdata
+/benches/results/
+criterion/
+
+# --- Editors and IDEs -------------------------------------------------------
+.idea/
+*.iml
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json.example
+*.swp
+*.swo
+*~
+\#*\#
+.#*
+*.sublime-project
+*.sublime-workspace
+.fleet/
+.zed/
+
+# --- OS files ---------------------------------------------------------------
+.DS_Store
+._*
+Thumbs.db
+desktop.ini

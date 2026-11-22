@@ -1,0 +1,203 @@
+//! Resolution routing for names that are not served from local zones.
+use std::hash::{Hash, Hasher};
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use dns_cache::{Cache, Key};
+use dns_config::{Config, DefaultResolution};
+use dns_core::answer::{Answer, Source};
+use dns_core::proto::op::ResponseCode;
+use dns_core::proto::rr::{LowerName, Name, RecordType};
+use dns_forwarder::Pool;
+use dns_policy::Acl;
+use dns_recursive::Resolver;
+
+use crate::coalesce::{Coalescer, FlightKey};
+
+/// A conditional forwarding rule.
+pub struct ForwardRule {
+    pub suffix: LowerName,
+    pub clients: Acl,
+    pub pool: Arc<Pool>,
+    pub cache_ns: u16,
+    pub fallback_recursion: bool,
+}
+
+pub struct Router {
+    pub rules: Vec<ForwardRule>,
+    pub default: DefaultResolution,
+    pub default_pool: Option<Arc<Pool>>,
+    pub default_ns: u16,
+    pub resolver: Option<Arc<Resolver>>,
+    pub cache: Arc<Cache>,
+    /// Identical concurrent cache misses share one upstream/recursive resolution.
+    pub flights: Coalescer,
+}
+
+/// Cache namespace derived from the route definition (stable across reloads).
+fn ns_for(parts: &[&str]) -> u16 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    parts.hash(&mut h);
+    (h.finish() as u16) | 0x8000 // never collides with the recursion namespace 0
+}
+
+/// Recursion cache namespace.
+pub const RECURSION_NS: u16 = 0;
+
+impl Router {
+    pub fn build(cfg: &Config, cache: Arc<Cache>, resolver: Option<Arc<Resolver>>) -> Result<Self, String> {
+        let timeout = cfg.upstreams.timeout.unwrap_or(Duration::from_secs(2));
+        let ca = match &cfg.upstreams.tls_ca_file {
+            Some(p) => {
+                let p = cfg.resolve_path(p);
+                Some(std::fs::read(&p).map_err(|e| format!("upstreams.tls_ca_file {}: {e}", p.display()))?)
+            }
+            None => None,
+        };
+        let mut rules = Vec::new();
+        for f in &cfg.forward_zones {
+            let suffix = dns_core::names::parse_lower(&f.domain).map_err(|e| e.to_string())?;
+            let pool = Arc::new(Pool::with_tls_roots(&f.domain, &f.upstreams, f.strategy, timeout, ca.as_deref())?);
+            let mut parts: Vec<&str> = vec![f.domain.as_str()];
+            parts.extend(f.upstreams.iter().map(String::as_str));
+            rules.push(ForwardRule {
+                suffix,
+                clients: Acl(cfg.expand_acl(&f.clients)?),
+                pool,
+                cache_ns: ns_for(&parts),
+                fallback_recursion: f.fallback_recursion,
+            });
+        }
+        // Most specific suffix first.
+        rules.sort_by_key(|r| std::cmp::Reverse(r.suffix.num_labels()));
+        let default_pool = if cfg.upstreams.servers.is_empty() {
+            None
+        } else {
+            Some(Arc::new(Pool::with_tls_roots("default", &cfg.upstreams.servers, cfg.upstreams.strategy, timeout, ca.as_deref())?))
+        };
+        let parts: Vec<&str> = cfg.upstreams.servers.iter().map(String::as_str).collect();
+        Ok(Self {
+            rules,
+            default: cfg.resolution.default,
+            default_pool,
+            default_ns: ns_for(&parts),
+            resolver,
+            cache,
+            flights: Coalescer::default(),
+        })
+    }
+
+    fn rule_for(&self, name: &Name, client: IpAddr) -> Option<&ForwardRule> {
+        let l = LowerName::new(name);
+        self.rules.iter().find(|r| r.suffix.zone_of(&l) && (r.clients.is_empty() || r.clients.contains(client)))
+    }
+
+    async fn forward(&self, pool: &Arc<Pool>, ns: u16, name: &Name, qtype: RecordType, dnssec_ok: bool, cd: bool) -> Answer {
+        let key = Key { ns, name: LowerName::new(name), rtype: qtype, dnssec: dnssec_ok };
+        if let Some(a) = self.cache.get(&key) {
+            if self.cache.prefetch_due(&key) {
+                // popular entry about to expire: refresh it in the background
+                let (pool, cache, name) = (Arc::clone(pool), Arc::clone(&self.cache), name.clone());
+                tokio::spawn(async move {
+                    let _ = forward_fetch(&pool, &cache, key, &name, qtype, dnssec_ok, cd, false).await;
+                });
+            }
+            return a;
+        }
+        let flight = FlightKey { ns, name: key.name.clone(), rtype: qtype, dnssec_ok, cd };
+        self.flights.run(flight, || forward_fetch(pool, &self.cache, key, name, qtype, dnssec_ok, cd, true)).await
+    }
+
+    async fn recurse(&self, name: &Name, qtype: RecordType) -> Answer {
+        match &self.resolver {
+            Some(r) => {
+                let flight = FlightKey { ns: RECURSION_NS, name: LowerName::new(name), rtype: qtype, dnssec_ok: false, cd: false };
+                let a = self.flights.run(flight, || r.resolve(name, qtype)).await;
+                if a.source == Source::Cache && r.prefetch_due(name, qtype) {
+                    let (r, name) = (Arc::clone(r), name.clone());
+                    tokio::spawn(async move { r.refresh(&name, qtype).await });
+                }
+                if a.rcode == ResponseCode::ServFail {
+                    let key = Key { ns: RECURSION_NS, name: LowerName::new(name), rtype: qtype, dnssec: false };
+                    if let Some(s) = self.cache.get_stale(&key) {
+                        return s;
+                    }
+                }
+                a
+            }
+            None => Answer::servfail(Source::Recursive, "recursion is not enabled"),
+        }
+    }
+}
+
+/// Query a forwarder pool and cache the answer. `stale_on_error`: answer from stale
+/// cache data (or SERVFAIL) when the pool fails; a background prefetch passes `false`
+/// and simply keeps the existing entry.
+#[allow(clippy::too_many_arguments)]
+async fn forward_fetch(
+    pool: &Pool,
+    cache: &Cache,
+    key: Key,
+    name: &Name,
+    qtype: RecordType,
+    dnssec_ok: bool,
+    cd: bool,
+    stale_on_error: bool,
+) -> Answer {
+    {
+        match pool.query(name, qtype, dnssec_ok, cd).await {
+            Ok(f) => {
+                let m = f.message;
+                let mut a = Answer::new(m.metadata.response_code, Source::Forward);
+                a.answers = m.answers;
+                a.authority = m
+                    .authorities
+                    .into_iter()
+                    .filter(|r| r.record_type() == RecordType::SOA || (dnssec_ok && r.record_type() != RecordType::NS))
+                    .collect();
+                if m.metadata.authentic_data {
+                    a.security = dns_core::answer::Security::Secure;
+                }
+                a.note = Some(format!("upstream {} ({}, {} ms)", f.upstream, f.reason, f.elapsed.as_millis()));
+                cache.insert_answer(key, &a);
+                a
+            }
+            Err(e) if stale_on_error => cache.get_stale(&key).unwrap_or_else(|| Answer::servfail(Source::Forward, e)),
+            Err(e) => Answer::servfail(Source::Forward, e),
+        }
+    }
+}
+
+impl Router {
+    /// Resolve a name for a client that is allowed to use resolution.
+    pub async fn resolve(&self, name: &Name, qtype: RecordType, client: IpAddr, dnssec_ok: bool, cd: bool) -> Answer {
+        if let Some(rule) = self.rule_for(name, client) {
+            let a = self.forward(&rule.pool, rule.cache_ns, name, qtype, dnssec_ok, cd).await;
+            if a.rcode == ResponseCode::ServFail && rule.fallback_recursion && self.resolver.is_some() {
+                return self.recurse(name, qtype).await;
+            }
+            return a;
+        }
+        match self.default {
+            DefaultResolution::Recursive => self.recurse(name, qtype).await,
+            DefaultResolution::Forward => match &self.default_pool {
+                Some(p) => self.forward(p, self.default_ns, name, qtype, dnssec_ok, cd).await,
+                None => Answer::servfail(Source::Forward, "no upstreams configured"),
+            },
+            DefaultResolution::ForwardThenRecursive => {
+                let a = match &self.default_pool {
+                    Some(p) => self.forward(p, self.default_ns, name, qtype, dnssec_ok, cd).await,
+                    None => Answer::servfail(Source::Forward, "no upstreams configured"),
+                };
+                if a.rcode == ResponseCode::ServFail { self.recurse(name, qtype).await } else { a }
+            }
+            DefaultResolution::Refuse => Answer::new(ResponseCode::Refused, Source::Refused),
+        }
+    }
+
+    /// `true` when any resolution path exists.
+    pub fn can_resolve(&self) -> bool {
+        !self.rules.is_empty() || self.default != DefaultResolution::Refuse
+    }
+}

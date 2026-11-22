@@ -1,0 +1,18 @@
+[package]
+name = "dns-forwarder"
+description = "EasyDNS forwarder: upstream pools, strategies, health checks, circuit breaker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dns-core.workspace = true
+dns-config.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+rand.workspace = true
+serde.workspace = true
+rustls.workspace = true
+
+[lints]
+workspace = true

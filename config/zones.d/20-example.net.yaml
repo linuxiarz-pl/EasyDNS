@@ -1,0 +1,11 @@
+# Mapping form: may also define keys, ACLs, forward zones and nested includes.
+acls:
+  example-net-primaries: ["198.51.100.10/32", "2001:db8:100::10/128"]
+zones:
+  - name: example.net
+    type: secondary
+    primaries: ["198.51.100.10:53", "[2001:db8:100::10]:53"]
+    allow_notify: ["acl:example-net-primaries"]
+    transfer: { prefer: ixfr, fallback_axfr: true }
+    # optional TSIG: define `keys: [ { name: example-net-xfr, secret: "env:..." } ]`
+    # above and add `tsig_key: example-net-xfr` to `transfer:`

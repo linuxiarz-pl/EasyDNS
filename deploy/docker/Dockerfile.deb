@@ -1,0 +1,49 @@
+# syntax=docker/dockerfile:1
+# Builds EasyDNS .deb packages inside Docker. Used by scripts/build-deb.sh:
+#   docker buildx build -f deploy/docker/Dockerfile.deb --platform linux/amd64 \
+#       --build-arg VERSION=0.1.0 --output type=local,dest=dist .
+ARG DEBIAN_RELEASE=bookworm
+FROM rust:1-${DEBIAN_RELEASE} AS build
+ARG VERSION=0.1.0
+ARG REVISION=1
+ARG TARGETPLATFORM
+WORKDIR /src
+COPY . .
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target,id=easydns-target-${TARGETPLATFORM} \
+    cargo build --release --locked -p dns-cli -p dns-tools \
+ && mkdir -p /pkg/usr/bin /pkg/usr/share/man/man1 /pkg/usr/share/bash-completion/completions \
+             /pkg/usr/share/zsh/vendor-completions /pkg/usr/share/fish/vendor_completions.d \
+             /pkg/lib/systemd/system /pkg/usr/lib/sysusers.d /pkg/etc/easydns/zones.d /pkg/etc/easydns/keys.d /pkg/usr/share/doc/easydns \
+ && install -m 0755 -s target/release/easydns /pkg/usr/bin/easydns \
+ && for t in easydig easyhost easynslookup easytrace easydnssec easyptr easyzone easyconf easybench easywhois easydoh easydot easydiff; do \
+      install -m 0755 -s target/release/$t /pkg/usr/bin/$t; done \
+ && target/release/easydns man > /pkg/usr/share/man/man1/easydns.1 && gzip -9n /pkg/usr/share/man/man1/easydns.1 \
+ && target/release/easydns completions bash > /pkg/usr/share/bash-completion/completions/easydns \
+ && target/release/easydns completions zsh  > /pkg/usr/share/zsh/vendor-completions/_easydns \
+ && target/release/easydns completions fish > /pkg/usr/share/fish/vendor_completions.d/easydns.fish \
+ && install -m 0644 deploy/systemd/easydns.service deploy/systemd/easydns-blocklists.service deploy/systemd/easydns-blocklists.timer /pkg/lib/systemd/system/ \
+ && install -m 0644 deploy/systemd/easydns.sysusers /pkg/usr/lib/sysusers.d/easydns.conf \
+ && install -m 0640 config/config.yaml /pkg/etc/easydns/config.yaml \
+ && install -m 0644 config/root.hints /pkg/etc/easydns/root.hints \
+ && cp README.md CHANGELOG.md KNOWN_ISSUES.md LICENSE LICENSE-MIT /pkg/usr/share/doc/easydns/ \
+ && cp -r docs config zones /pkg/usr/share/doc/easydns/
+
+FROM debian:${DEBIAN_RELEASE}-slim AS package
+ARG VERSION=0.1.0
+ARG REVISION=1
+COPY --from=build /pkg /pkg
+COPY deploy/packaging/debian /debian-src
+RUN apt-get update && apt-get install -y --no-install-recommends dpkg-dev >/dev/null && rm -rf /var/lib/apt/lists/* \
+ && ARCH="$(dpkg --print-architecture)" \
+ && mkdir -p /pkg/DEBIAN /out \
+ && sed -e "s/@VERSION@/${VERSION}-${REVISION}/" -e "s/@ARCH@/${ARCH}/" \
+        -e "s/@SIZE@/$(du -sk /pkg | cut -f1)/" /debian-src/control > /pkg/DEBIAN/control \
+ && install -m 0755 /debian-src/postinst /debian-src/prerm /debian-src/postrm /pkg/DEBIAN/ \
+ && printf '/etc/easydns/config.yaml\n/etc/easydns/root.hints\n' > /pkg/DEBIAN/conffiles \
+ && dpkg-deb --root-owner-group -Zxz --build /pkg "/out/easydns_${VERSION}-${REVISION}_${ARCH}.deb" \
+ && dpkg-deb --info "/out/easydns_${VERSION}-${REVISION}_${ARCH}.deb" >/dev/null \
+ && (cd /out && sha256sum *.deb > "easydns_${VERSION}-${REVISION}_${ARCH}.deb.sha256")
+
+FROM scratch AS export
+COPY --from=package /out/ /

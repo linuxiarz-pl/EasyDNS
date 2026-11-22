@@ -1,0 +1,13 @@
+[package]
+name = "dns-metrics"
+description = "EasyDNS metrics registry (Prometheus/OpenMetrics text) and logging setup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tracing-subscriber.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,468 @@
+//! DNSSEC primitives shared by the signer (primary) and the validator (resolver, ednssec):
+//! key generation/loading, RRset signing, RRSIG verification, DS matching and
+//! NSEC/NSEC3 denial-of-existence checks (RFC 4033–4035, RFC 5155).
+use std::collections::BTreeSet;
+
+use data_encoding::{BASE32_DNSSEC, BASE64};
+use hickory_proto::dnssec::crypto::{EcdsaSigningKey, Ed25519SigningKey};
+use hickory_proto::dnssec::rdata::{DNSKEY, DNSSECRData, DS, NSEC, NSEC3, RRSIG, SigInput};
+use hickory_proto::dnssec::{Algorithm, DigestType, Nsec3HashAlgorithm, SigningKey, TBS, Verifier};
+use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, SerialNumber};
+use rustls::pki_types::PrivatePkcs8KeyDer;
+
+use crate::{CoreError, CoreResult};
+
+/// Supported signing algorithms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyAlgorithm {
+    #[default]
+    Ed25519,
+    Ecdsap256,
+    Ecdsap384,
+}
+
+impl KeyAlgorithm {
+    pub fn dnssec(self) -> Algorithm {
+        match self {
+            KeyAlgorithm::Ed25519 => Algorithm::ED25519,
+            KeyAlgorithm::Ecdsap256 => Algorithm::ECDSAP256SHA256,
+            KeyAlgorithm::Ecdsap384 => Algorithm::ECDSAP384SHA384,
+        }
+    }
+}
+
+/// A private key with its public DNSKEY.
+pub struct ZoneKey {
+    pub dnskey: DNSKEY,
+    pub tag: u16,
+    pub ksk: bool,
+    signing: Box<dyn SigningKey>,
+}
+
+impl std::fmt::Debug for ZoneKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ZoneKey(tag {}, {}, {:?})", self.tag, if self.ksk { "KSK" } else { "ZSK" }, self.dnskey.algorithm())
+    }
+}
+
+fn signer(alg: KeyAlgorithm, pkcs8: &[u8]) -> CoreResult<Box<dyn SigningKey>> {
+    let der = PrivatePkcs8KeyDer::from(pkcs8.to_vec());
+    let k: Box<dyn SigningKey> = match alg {
+        KeyAlgorithm::Ed25519 => Box::new(Ed25519SigningKey::from_pkcs8(&der).map_err(|e| CoreError::Invalid(e.to_string()))?),
+        a => Box::new(EcdsaSigningKey::from_pkcs8(&der, a.dnssec()).map_err(|e| CoreError::Invalid(e.to_string()))?),
+    };
+    Ok(k)
+}
+
+impl ZoneKey {
+    /// Generate a new key; returns the PKCS#8 private key bytes and the key.
+    pub fn generate(alg: KeyAlgorithm, ksk: bool) -> CoreResult<(Vec<u8>, Self)> {
+        let der = match alg {
+            KeyAlgorithm::Ed25519 => Ed25519SigningKey::generate_pkcs8(),
+            a => EcdsaSigningKey::generate_pkcs8(a.dnssec()),
+        }
+        .map_err(|e| CoreError::Invalid(e.to_string()))?;
+        let bytes = der.secret_pkcs8_der().to_vec();
+        let k = Self::from_pkcs8(alg, &bytes, ksk)?;
+        Ok((bytes, k))
+    }
+
+    pub fn from_pkcs8(alg: KeyAlgorithm, pkcs8: &[u8], ksk: bool) -> CoreResult<Self> {
+        let signing = signer(alg, pkcs8)?;
+        let public = signing.to_public_key().map_err(|e| CoreError::Invalid(e.to_string()))?;
+        let dnskey = DNSKEY::new(true, ksk, false, public);
+        let tag = dnskey.calculate_key_tag().map_err(|e| CoreError::Invalid(e.to_string()))?;
+        Ok(Self { dnskey, tag, ksk, signing })
+    }
+
+    /// DNSKEY record for the zone apex.
+    pub fn dnskey_record(&self, zone: &Name, ttl: u32) -> Record {
+        Record::from_rdata(zone.clone(), ttl, RData::DNSSEC(DNSSECRData::DNSKEY(self.dnskey.clone())))
+    }
+
+    /// DS record (SHA-256) to publish in the parent zone.
+    pub fn ds_record(&self, zone: &Name, ttl: u32) -> CoreResult<Record> {
+        let digest = self.dnskey.to_digest(zone, DigestType::SHA256).map_err(|e| CoreError::Invalid(e.to_string()))?;
+        let ds = DS::new(self.tag, self.dnskey.algorithm(), DigestType::SHA256, digest.as_ref().to_vec());
+        Ok(Record::from_rdata(zone.clone(), ttl, RData::DNSSEC(DNSSECRData::DS(ds))))
+    }
+
+    /// Sign an RRset (all records must share owner/type/class). `zone` is the signer name.
+    pub fn sign(&self, zone: &Name, rrset: &[Record], inception: u32, expiration: u32) -> CoreResult<Record> {
+        let first = rrset.first().ok_or_else(|| CoreError::Invalid("empty RRset".into()))?;
+        let labels = if first.name.is_wildcard() { first.name.num_labels() - 1 } else { first.name.num_labels() };
+        let ttl = rrset.iter().map(|r| r.ttl).min().unwrap_or(first.ttl);
+        let input = SigInput {
+            type_covered: first.record_type(),
+            algorithm: self.dnskey.algorithm(),
+            num_labels: labels,
+            original_ttl: ttl,
+            sig_expiration: SerialNumber::new(expiration),
+            sig_inception: SerialNumber::new(inception),
+            key_tag: self.tag,
+            signer_name: zone.clone(),
+        };
+        let tbs = TBS::from_input(&first.name, first.dns_class, &input, rrset.iter()).map_err(|e| CoreError::Invalid(e.to_string()))?;
+        let sig = self.signing.sign(&tbs).map_err(|e| CoreError::Invalid(e.to_string()))?;
+        let rrsig = RRSIG::from_sig(input, sig);
+        let mut r = Record::from_rdata(first.name.clone(), ttl, RData::DNSSEC(DNSSECRData::RRSIG(rrsig)));
+        r.dns_class = first.dns_class;
+        Ok(r)
+    }
+}
+
+/// Serialise a private key for storage (`<zone>.<tag>.<ksk|zsk>.key`).
+pub fn key_file_contents(alg: KeyAlgorithm, ksk: bool, pkcs8: &[u8]) -> String {
+    format!(
+        "; EasyDNS DNSSEC private key – keep secret\nalgorithm: {}\nflags: {}\npkcs8: {}\n",
+        serde_json::to_value(alg).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(),
+        if ksk { 257 } else { 256 },
+        BASE64.encode(pkcs8)
+    )
+}
+
+/// Parse a stored private key.
+pub fn parse_key_file(text: &str) -> CoreResult<ZoneKey> {
+    let mut alg = None;
+    let mut ksk = false;
+    let mut pk = None;
+    for l in text.lines().map(str::trim).filter(|l| !l.starts_with(';') && !l.is_empty()) {
+        let Some((k, v)) = l.split_once(':') else { continue };
+        match k.trim() {
+            "algorithm" => alg = serde_json::from_value::<KeyAlgorithm>(serde_json::Value::String(v.trim().into())).ok(),
+            "flags" => ksk = v.trim() == "257",
+            "pkcs8" => pk = BASE64.decode(v.trim().as_bytes()).ok(),
+            _ => {}
+        }
+    }
+    let (Some(alg), Some(pk)) = (alg, pk) else {
+        return Err(CoreError::Invalid("key file must contain algorithm and pkcs8".into()));
+    };
+    ZoneKey::from_pkcs8(alg, &pk, ksk)
+}
+
+fn rrsig_of(r: &Record) -> Option<&RRSIG> {
+    match &r.data {
+        RData::DNSSEC(DNSSECRData::RRSIG(s)) => Some(s),
+        _ => None,
+    }
+}
+
+pub fn dnskey_of(r: &Record) -> Option<&DNSKEY> {
+    match &r.data {
+        RData::DNSSEC(DNSSECRData::DNSKEY(k)) => Some(k),
+        _ => None,
+    }
+}
+
+pub fn ds_of(r: &Record) -> Option<&DS> {
+    match &r.data {
+        RData::DNSSEC(DNSSECRData::DS(d)) => Some(d),
+        _ => None,
+    }
+}
+
+/// Signer name and covered type of an RRSIG record.
+pub fn rrsig_info(r: &Record) -> Option<(Name, RecordType, u16)> {
+    rrsig_of(r).map(|s| (s.input().signer_name.clone(), s.input().type_covered, s.input().key_tag))
+}
+
+/// Algorithms we can verify.
+pub fn algorithm_supported(a: Algorithm) -> bool {
+    matches!(a, Algorithm::RSASHA256 | Algorithm::RSASHA512 | Algorithm::ECDSAP256SHA256 | Algorithm::ECDSAP384SHA384 | Algorithm::ED25519)
+}
+
+/// Verify that `rrset` is signed by one of `rrsigs` using one of `keys`, at time `now`.
+/// Returns the key tag that validated. RFC 4035 §5.3.
+pub fn verify_rrset(owner: &Name, rrset: &[Record], rrsigs: &[Record], keys: &[DNSKEY], signer: &Name, now: u32) -> Result<u16, String> {
+    let Some(first) = rrset.first() else { return Err("empty RRset".into()) };
+    let rtype = first.record_type();
+    let mut errors = Vec::new();
+    for r in rrsigs {
+        let Some(sig) = rrsig_of(r) else { continue };
+        let i = sig.input();
+        if i.type_covered != rtype || !r.name.eq_ignore_root_case(owner) {
+            continue;
+        }
+        if !i.signer_name.eq_ignore_root_case(signer) || !signer.zone_of(owner) {
+            errors.push(format!("RRSIG signer {} is not the zone {signer}", i.signer_name));
+            continue;
+        }
+        let (inc, exp) = (i.sig_inception.get(), i.sig_expiration.get());
+        if crate::serial::is_newer(inc, now) {
+            errors.push(format!("RRSIG not yet valid (inception {inc})"));
+            continue;
+        }
+        if crate::serial::is_newer(now, exp) {
+            errors.push(format!("RRSIG expired (expiration {exp})"));
+            continue;
+        }
+        if u32::from(i.num_labels) > owner.num_labels() as u32 {
+            errors.push("RRSIG labels field larger than owner".into());
+            continue;
+        }
+        for k in keys.iter().filter(|k| k.zone_key() && !k.revoke() && k.algorithm() == i.algorithm) {
+            if k.calculate_key_tag().ok() != Some(i.key_tag) {
+                continue;
+            }
+            // RFC 4035 §5.3.3: verify using the original TTL, owner per labels field.
+            let mut set: Vec<Record> = rrset.to_vec();
+            for x in &mut set {
+                x.ttl = i.original_ttl;
+            }
+            match k.verify_rrsig(owner, first.dns_class, sig, set.iter()) {
+                Ok(()) => return Ok(i.key_tag),
+                Err(e) => errors.push(format!("signature by key {} invalid: {e}", i.key_tag)),
+            }
+        }
+    }
+    if errors.is_empty() { Err(format!("no usable RRSIG for {owner} {rtype}")) } else { Err(errors.join("; ")) }
+}
+
+/// Does `ds` match `key` for zone `owner`?
+pub fn ds_matches(ds: &DS, owner: &Name, key: &DNSKEY) -> bool {
+    ds.key_tag() == key.calculate_key_tag().unwrap_or(0) && ds.algorithm() == key.algorithm() && ds.covers(owner, key).unwrap_or(false)
+}
+
+/// RFC 4034 §6.1 canonical ordering helper: is `name` strictly between `owner` and `next`
+/// (taking the wrap-around at the end of the chain into account)?
+pub fn nsec_covers(owner: &Name, next: &Name, name: &Name) -> bool {
+    if owner < next {
+        owner < name && name < next
+    } else {
+        // last NSEC in the chain: covers everything after owner (or before next)
+        name > owner || name < next
+    }
+}
+
+/// Outcome of a denial-of-existence check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Denial {
+    /// The name does not exist (NXDOMAIN proven).
+    NxDomain,
+    /// The name exists but not the type (NODATA proven).
+    NoData,
+    /// Insecure delegation (no DS) / opt-out proven.
+    InsecureDelegation,
+    /// Records do not prove the claim.
+    Unproven(String),
+}
+
+fn nsec_of(r: &Record) -> Option<&NSEC> {
+    match &r.data {
+        RData::DNSSEC(DNSSECRData::NSEC(n)) => Some(n),
+        _ => None,
+    }
+}
+
+fn nsec3_of(r: &Record) -> Option<&NSEC3> {
+    match &r.data {
+        RData::DNSSEC(DNSSECRData::NSEC3(n)) => Some(n),
+        _ => None,
+    }
+}
+
+/// Check NSEC records (already signature-verified) for qname/qtype. `zone` is the signer.
+pub fn check_nsec(records: &[Record], qname: &Name, qtype: RecordType, zone: &Name) -> Denial {
+    let nsecs: Vec<(&Record, &NSEC)> = records.iter().filter_map(|r| nsec_of(r).map(|n| (r, n))).collect();
+    if nsecs.is_empty() {
+        return Denial::Unproven("no NSEC records".into());
+    }
+    // NODATA: NSEC at qname without the type (and without CNAME)
+    if let Some((_, n)) = nsecs.iter().find(|(r, _)| r.name.eq_ignore_root_case(qname)) {
+        let types: BTreeSet<RecordType> = n.type_bit_maps().collect();
+        if qtype == RecordType::DS {
+            return if types.contains(&RecordType::DS) {
+                Denial::Unproven("NSEC shows DS exists".into())
+            } else if types.contains(&RecordType::NS) && !types.contains(&RecordType::SOA) {
+                Denial::InsecureDelegation
+            } else {
+                Denial::NoData
+            };
+        }
+        if types.contains(&qtype) || types.contains(&RecordType::CNAME) {
+            return Denial::Unproven(format!("NSEC shows {qtype} exists"));
+        }
+        // An NSEC from the parent side of a delegation cannot prove NODATA below the cut.
+        if types.contains(&RecordType::NS) && !types.contains(&RecordType::SOA) && !qname.eq_ignore_root_case(zone) {
+            return Denial::Unproven("NSEC from delegation point".into());
+        }
+        return Denial::NoData;
+    }
+    // NXDOMAIN: an NSEC covers qname, and an NSEC covers the wildcard at the closest encloser.
+    let covering = nsecs.iter().find(|(r, n)| nsec_covers(&r.name, n.next_domain_name(), qname));
+    let Some((cov, cov_n)) = covering else {
+        return Denial::Unproven(format!("no NSEC covers {qname}"));
+    };
+    // closest encloser = longest common ancestor of qname with owner/next of the covering NSEC
+    let common = |a: &Name, b: &Name| -> usize {
+        let la: Vec<_> = a.iter().rev().collect();
+        let lb: Vec<_> = b.iter().rev().collect();
+        la.iter().zip(lb.iter()).take_while(|(x, y)| x.eq_ignore_ascii_case(y)).count()
+    };
+    let ce_labels = common(qname, &cov.name).max(common(qname, cov_n.next_domain_name())).max(zone.num_labels() as usize);
+    let ce = qname.trim_to(ce_labels);
+    let Ok(wc) = Name::from_ascii("*").and_then(|w| w.append_domain(&ce)) else {
+        return Denial::Unproven("bad wildcard".into());
+    };
+    let wc_denied = nsecs.iter().any(|(r, n)| {
+        nsec_covers(&r.name, n.next_domain_name(), &wc) || (r.name.eq_ignore_root_case(&wc) && !n.type_bit_maps().any(|t| t == qtype))
+    });
+    if wc_denied || wc.eq_ignore_root_case(qname) { Denial::NxDomain } else { Denial::Unproven("wildcard not denied".into()) }
+}
+
+/// RFC 5155 hash of a name, base32hex (lowercase) label.
+pub fn nsec3_hash(name: &Name, salt: &[u8], iterations: u16) -> Option<String> {
+    let d = Nsec3HashAlgorithm::SHA1.hash(salt, name, iterations).ok()?;
+    Some(BASE32_DNSSEC.encode(d.as_ref()).to_ascii_lowercase())
+}
+
+/// Check NSEC3 records (already signature-verified). Iterations above 150 are treated as
+/// insecure per RFC 9276.
+pub fn check_nsec3(records: &[Record], qname: &Name, qtype: RecordType, zone: &Name) -> Denial {
+    let n3: Vec<(String, &NSEC3)> = records
+        .iter()
+        .filter_map(|r| {
+            nsec3_of(r).map(|n| (r.name.iter().next().map(|l| String::from_utf8_lossy(l).to_ascii_lowercase()).unwrap_or_default(), n))
+        })
+        .collect();
+    let Some((_, p)) = n3.first() else { return Denial::Unproven("no NSEC3 records".into()) };
+    if p.iterations() > 150 {
+        return Denial::InsecureDelegation;
+    }
+    let (salt, it) = (p.salt().to_vec(), p.iterations());
+    let hash = |n: &Name| nsec3_hash(n, &salt, it).unwrap_or_default();
+    let next_of = |n: &NSEC3| BASE32_DNSSEC.encode(n.next_hashed_owner_name()).to_ascii_lowercase();
+    let matching = |h: &str| n3.iter().find(|(o, _)| o == h).map(|(_, n)| *n);
+    let covering = |h: &str| {
+        n3.iter()
+            .find(|(o, n)| {
+                let nx = next_of(n);
+                if o.as_str() < nx.as_str() { o.as_str() < h && h < nx.as_str() } else { h > o.as_str() || h < nx.as_str() }
+            })
+            .map(|(_, n)| *n)
+    };
+    let qh = hash(qname);
+    if let Some(m) = matching(&qh) {
+        let types: BTreeSet<RecordType> = m.type_bit_maps().collect();
+        if qtype == RecordType::DS {
+            if types.contains(&RecordType::DS) {
+                return Denial::Unproven("NSEC3 shows DS exists".into());
+            }
+            return if types.contains(&RecordType::NS) && !types.contains(&RecordType::SOA) {
+                Denial::InsecureDelegation
+            } else {
+                Denial::NoData
+            };
+        }
+        if types.contains(&qtype) || types.contains(&RecordType::CNAME) {
+            return Denial::Unproven(format!("NSEC3 shows {qtype} exists"));
+        }
+        return Denial::NoData;
+    }
+    // closest encloser proof
+    let mut ce: Option<Name> = None;
+    for anc in crate::names::ancestors(qname).skip(1) {
+        if !zone.zone_of(&anc) {
+            break;
+        }
+        if matching(&hash(&anc)).is_some() {
+            ce = Some(anc);
+            break;
+        }
+    }
+    let Some(ce) = ce else { return Denial::Unproven("no closest encloser".into()) };
+    let next_closer = qname.trim_to(ce.num_labels() as usize + 1);
+    let Some(nc) = covering(&hash(&next_closer)) else { return Denial::Unproven("next closer name not covered".into()) };
+    if qtype == RecordType::DS && nc.opt_out() {
+        return Denial::InsecureDelegation;
+    }
+    let Ok(wc) = Name::from_ascii("*").and_then(|w| w.append_domain(&ce)) else { return Denial::Unproven("bad wildcard".into()) };
+    if covering(&hash(&wc)).is_some() {
+        Denial::NxDomain
+    } else if nc.opt_out() {
+        Denial::InsecureDelegation
+    } else {
+        Denial::Unproven("wildcard not denied".into())
+    }
+}
+
+/// Build an NSEC record.
+pub fn nsec_record(owner: &Name, next: &Name, types: impl IntoIterator<Item = RecordType>, ttl: u32) -> Record {
+    Record::from_rdata(owner.clone(), ttl, RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(next.clone(), types))))
+}
+
+/// DNSSEC-related record type?
+pub fn is_dnssec_type(t: RecordType) -> bool {
+    matches!(t, RecordType::RRSIG | RecordType::NSEC | RecordType::NSEC3 | RecordType::NSEC3PARAM | RecordType::DNSKEY)
+}
+
+/// The class used everywhere.
+pub const CLASS: DNSClass = DNSClass::IN;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_proto::rr::rdata::A;
+
+    fn n(s: &str) -> Name {
+        Name::from_ascii(s).unwrap()
+    }
+
+    #[test]
+    fn sign_verify_and_ds() {
+        for alg in [KeyAlgorithm::Ed25519, KeyAlgorithm::Ecdsap256] {
+            let zone = n("example.");
+            let (pk, key) = ZoneKey::generate(alg, true).unwrap();
+            let again = parse_key_file(&key_file_contents(alg, true, &pk)).unwrap();
+            assert_eq!(again.tag, key.tag);
+            let rrset = vec![
+                Record::from_rdata(n("www.example."), 300, RData::A(A::new(192, 0, 2, 1))),
+                Record::from_rdata(n("www.example."), 300, RData::A(A::new(192, 0, 2, 2))),
+            ];
+            let now = 1_800_000_000u32;
+            let sig = key.sign(&zone, &rrset, now - 100, now + 1000).unwrap();
+            let keys = [key.dnskey.clone()];
+            assert!(verify_rrset(&n("www.example."), &rrset, std::slice::from_ref(&sig), &keys, &zone, now).is_ok());
+            // order and TTL decrements do not matter
+            let mut rev = rrset.clone();
+            rev.reverse();
+            rev[0].ttl = 10;
+            assert!(verify_rrset(&n("www.example."), &rev, std::slice::from_ref(&sig), &keys, &zone, now).is_ok());
+            // tampering is detected
+            let mut bad = rrset.clone();
+            bad[0].data = RData::A(A::new(192, 0, 2, 99));
+            assert!(verify_rrset(&n("www.example."), &bad, std::slice::from_ref(&sig), &keys, &zone, now).is_err());
+            // expired
+            assert!(verify_rrset(&n("www.example."), &rrset, &[sig], &keys, &zone, now + 5000).is_err());
+            let ds = key.ds_record(&zone, 3600).unwrap();
+            assert!(ds_matches(ds_of(&ds).unwrap(), &zone, &key.dnskey));
+            assert!(!ds_matches(ds_of(&ds).unwrap(), &n("other."), &key.dnskey));
+        }
+    }
+
+    #[test]
+    fn nsec_logic() {
+        let z = n("example.");
+        assert!(nsec_covers(&n("a.example."), &n("c.example."), &n("b.example.")));
+        assert!(!nsec_covers(&n("a.example."), &n("c.example."), &n("d.example.")));
+        assert!(nsec_covers(&n("x.example."), &n("example."), &n("z.example.")));
+        let recs = vec![
+            nsec_record(&n("example."), &n("a.example."), [RecordType::SOA, RecordType::NS], 300),
+            nsec_record(&n("a.example."), &n("example."), [RecordType::A], 300),
+        ];
+        assert_eq!(check_nsec(&recs, &n("b.example."), RecordType::A, &z), Denial::NxDomain);
+        assert_eq!(check_nsec(&recs, &n("a.example."), RecordType::MX, &z), Denial::NoData);
+        assert!(matches!(check_nsec(&recs, &n("a.example."), RecordType::A, &z), Denial::Unproven(_)));
+        let deleg = vec![nsec_record(&n("sub.example."), &n("example."), [RecordType::NS], 300)];
+        assert_eq!(check_nsec(&deleg, &n("sub.example."), RecordType::DS, &z), Denial::InsecureDelegation);
+    }
+
+    #[test]
+    fn nsec3_hash_vector() {
+        // RFC 5155 Appendix A: H(example) = 0p9mhaveqvm6t7vbl5lop2u3t2rp3tom (salt aabbccdd, 12 iterations)
+        let h = nsec3_hash(&n("example."), &[0xaa, 0xbb, 0xcc, 0xdd], 12).unwrap();
+        assert_eq!(h, "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom");
+    }
+}

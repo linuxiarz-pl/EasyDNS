@@ -1,0 +1,9 @@
+# Forwarder with DoT upstreams and conditional forwarding
+server: { mode: forwarder, listen: ["127.0.0.1:53"], data_dir: /etc/easydns/data }
+recursion: { allowed_clients: ["127.0.0.0/8", "::1/128", "192.168.0.0/16"] }
+upstreams:
+  strategy: fastest
+  servers: ["tls://1.1.1.1#cloudflare-dns.com", "tls://9.9.9.9#dns.quad9.net", "1.0.0.1:53"]
+forward_zones:
+  - { domain: corp.internal, upstreams: ["192.168.1.1:53"] }
+resolution: { default: forward }
