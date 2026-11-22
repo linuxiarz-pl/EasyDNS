@@ -9,7 +9,7 @@ rust-version = "1.85"
 license = "MIT"
 repository = "https://git.linuxiarz.pl/gru/EasyDNS"
 homepage = "https://repo.linuxiarz.pl"
-authors = ["EasyDNS contributors"]
+authors = ["Mateusz Gruszczyński"]
 
 [workspace.dependencies]
 hickory-proto = { version = "0.26.3", default-features = false, features = ["std", "dnssec-ring"] }
