@@ -244,7 +244,10 @@ pub fn extract(text: &str, origin: &Name, default_ttl: u32) -> CoreResult<(Strin
     let mut origin = origin.clone();
     let mut ttl = default_ttl;
     let mut last_owner: Option<Name> = None;
-    let mut last_ttl: Option<u32> = None;
+    // RFC 2308 / BIND: after a `$TTL` directive, records without a TTL get the
+    // current `$TTL`; before any `$TTL`, the last explicitly given TTL (RFC 1035).
+    let mut has_ttl_directive = false;
+    let mut last_explicit_ttl: Option<u32> = None;
     let mut pass = String::with_capacity(text.len());
     let mut extra = Vec::new();
     for (ws, toks) in logical_lines(text) {
@@ -259,6 +262,7 @@ pub fn extract(text: &str, origin: &Name, default_ttl: u32) -> CoreResult<(Strin
                 "$TTL" => {
                     if let Some(t) = toks.get(1) {
                         ttl = crate::proto::serialize::txt::parse_ttl(t).map_err(|e| CoreError::ZoneFile(e.to_string()))?;
+                        has_ttl_directive = true;
                     }
                 }
                 _ => {}
@@ -291,9 +295,15 @@ pub fn extract(text: &str, origin: &Name, default_ttl: u32) -> CoreResult<(Strin
         let tu = tname.to_ascii_uppercase();
         let rd = &toks[i + 1..];
         let generic_syntax = rd.first().is_some_and(|t| t == "\\#");
-        let record_ttl = rec_ttl.or(if ws { last_ttl } else { None }).unwrap_or(ttl);
+        let record_ttl = match rec_ttl {
+            Some(t) => {
+                last_explicit_ttl = Some(t);
+                t
+            }
+            None if has_ttl_directive => ttl,
+            None => last_explicit_ttl.unwrap_or(ttl),
+        };
         last_owner = Some(owner.clone());
-        last_ttl = Some(record_ttl);
         let rtype_generic = tu.strip_prefix("TYPE").and_then(|n| n.parse::<u16>().ok()).map(RecordType::from);
         if SPECIAL.contains(&tu.as_str()) || generic_syntax || rtype_generic.is_some() {
             let data = if generic_syntax {
@@ -312,9 +322,17 @@ pub fn extract(text: &str, origin: &Name, default_ttl: u32) -> CoreResult<(Strin
             extra.push(r);
             continue;
         }
-        // pass through with explicit owner/TTL/class
-        pass.push_str(&format!("{owner} {record_ttl} {class} "));
-        pass.push_str(&toks[i..].join(" "));
+        // pass through with explicit owner/TTL/class; a bare `@` in the data (BIND:
+        // `www CNAME @`, `MX 10 @`) means the current origin, which the parser lacks
+        pass.push_str(&format!("{owner} {record_ttl} {class} {tname}"));
+        for t in rd {
+            pass.push(' ');
+            if t == "@" {
+                pass.push_str(&origin.to_string());
+            } else {
+                pass.push_str(t);
+            }
+        }
         pass.push('\n');
     }
     Ok((pass, extra))

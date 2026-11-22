@@ -127,11 +127,11 @@ For each query the server walks this decision list (first match wins):
 
 Query `www.example.com A` with an empty cache:
 ```
-client ──► EasyDNS
-           ├─► root server (from root hints)      "com" ?  → referral to com NS + glue
-           ├─► com server                         "example.com" ? → referral to example.com NS
-           └─► example.com server                 "www.example.com A" → answer (AA)
-client ◄── answer (RA=1, AA=0), cached for its TTL
+client --> EasyDNS
+           ├-> root server (from root hints)      "com" ?  → referral to com NS + glue
+           ├-> com server                         "example.com" ? → referral to example.com NS
+           └-> example.com server                 "www.example.com A" → answer (AA)
+client <-- answer (RA=1, AA=0), cached for its TTL
 ```
 * With **QNAME minimisation** the root only learns `com`, the TLD only `example.com`.
 * Every response is checked: only records inside the zone of the server that sent them are

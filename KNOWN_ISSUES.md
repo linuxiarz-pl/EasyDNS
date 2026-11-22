@@ -42,7 +42,15 @@ Items that are **not** implemented are listed explicitly; none of them is faked 
 - Batched `recvmmsg`/`sendmmsg` showed no measurable gain at the low batch sizes the test generator produces; its benefit under real heavy load is expected, not measured.
 - With `logging.query_log: true` the encoded-answer cache is bypassed (every query is logged), so query logging costs the full per-query path.
 - Load figures in docs/testing.md come from a 2-vCPU container and are indicative only.
-- .deb packages are built with `scripts/build-deb.sh` (Docker); this script, the Docker image,
-  the CI workflow and ARM64/macOS/Windows builds were not executed in the development
-  environment of this release. `scripts/e2e.sh` (comparison with BIND tools) was not run either.
-- Full list with references to the specification: docs/spec-gaps.md.
+- Packages are published for amd64 only (repo.linuxiarz.pl); the Docker image, the CI workflow
+  and ARM64/musl/macOS/Windows builds are untested. `scripts/e2e.sh` (comparison with BIND tools)
+  has not been run.
+- The default `listen: ["0.0.0.0:53", "[::1]:53"]` fails with "Address already in use" while
+  systemd-resolved's stub listens on `127.0.0.53:53` (or any other DNS server holds port 53);
+  see docs/deployment.md ("Port 53 and systemd-resolved").
+- A zone file is rewritten in EasyDNS's own canonical format after a dynamic update or an API
+  change (absolute names, one record per line, comments not kept). The data is identical;
+  keep the original if you rely on its layout or comments.
+- Non-ASCII bytes in TXT data that are not valid UTF-8 are written as `\DDD` escapes and may be
+  read back incorrectly by the zone parser (values above 127); valid UTF-8 is written as is.
+- Full list of missing and partial features: docs/spec-gaps.md.

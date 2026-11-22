@@ -2,7 +2,10 @@
 
 All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and SemVer.
 
-## [Unreleased]
+## [0.1.1] – 2026-11-22
+
+First public release. Packages (DEB, RPM for RHEL, RPM for SUSE; amd64) are published on
+https://repo.linuxiarz.pl; source: https://git.linuxiarz.pl/gru/EasyDNS.
 
 ### Changed
 
@@ -55,10 +58,17 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
 - DoT listener: TCP_NODELAY was not set, so every new DoT connection waited ~40 ms on delayed ACKs during the TLS handshake (measured 44 ms → 0.5 ms).
 - DoH: a request announcing an oversized body could keep the connection waiting; it is now rejected at once (413) and the connection closed.
 - `0.0.0.0:53` together with `[::]:53` failed with "address in use" on Linux.
+- Zone files: a `$TTL` directive in the middle of a file was ignored for following records that had no TTL of their own (they kept the previous record's TTL). Files written by BIND (`rndc sync`, `named-compilezone`) change `$TTL` per block, so migrated zones could be served with wrong TTLs. Records now get the `$TTL` in force at their line (RFC 2308), or the last explicit TTL when the file has no `$TTL`.
+- Zone files written after a dynamic update or an API change lost the quoting of TXT and HINFO data (`v=spf1 … -all` became separate strings, DKIM keys were split), and SVCB/HTTPS records got a trailing comma. Character strings are now always quoted and escaped; written files are re-read in tests for every record type.
+- A bare `@` in record data (`www CNAME @`, `MX 10 @`) was rejected; it now means the current origin, as in BIND.
+
+### Packaging
+
+- Built and signed by repo.linuxiarz.pl for Debian/Ubuntu, RHEL/Alma/Rocky and SUSE: `/usr/bin/easydns` + the EasyDNS Tools, `easydns.service`, block list timer, `/etc/easydns/{config.yaml,root.hints}` as configuration files, examples in `/usr/share/doc/easydns/examples/`. The service is not started on install (port 53 is often in use); on upgrade a running server is restarted only after the new version accepts its configuration.
 
 ## [0.1.0] – 2026-11-21
 
-First functionally complete release of all mandatory roles.
+Internal preview, not published.
 
 ### Added
 

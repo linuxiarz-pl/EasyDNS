@@ -1,12 +1,12 @@
 Package: easydns
 Version: @VERSION@
 Architecture: @ARCH@
-Maintainer: EasyDNS maintainers <maintainers@example.invalid>
+Maintainer: linuxiarz.pl <packages@linuxiarz.pl>
 Installed-Size: @SIZE@
 Depends: libc6 (>= 2.34), ca-certificates, adduser
 Section: net
 Priority: optional
-Homepage: https://example.invalid/easydns
+Homepage: https://git.linuxiarz.pl/gru/EasyDNS
 Description: DNS server: primary, secondary, recursive, forwarder, hybrid
  EasyDNS is an authoritative (primary/secondary with AXFR/IXFR, NOTIFY, TSIG,
  DNSSEC signing), recursive (iterative, DNSSEC-validating), forwarding and hybrid

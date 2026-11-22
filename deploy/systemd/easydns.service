@@ -1,6 +1,6 @@
 [Unit]
 Description=EasyDNS server
-Documentation=https://example.invalid/easydns/docs
+Documentation=https://git.linuxiarz.pl/gru/EasyDNS/src/branch/master/docs
 After=network-online.target
 Wants=network-online.target
 

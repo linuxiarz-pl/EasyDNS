@@ -11,7 +11,7 @@ Linux x86_64 container with 2 vCPUs).
 | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | pass (0 warnings) |
 | `cargo test --workspace --all-features` | pass – see counts below |
 | `cargo build --workspace --release` | pass |
-| `./dev.sh e2e` (real `dig`/`host`/`nslookup`, two processes) | **not run yet** – `dig` was not available in the build environment |
+| `./dev.sh e2e` (real `dig`/`host`/`nslookup`, two processes) | not run yet |
 
 ## Test inventory
 
@@ -42,7 +42,7 @@ Linux x86_64 container with 2 vCPUs).
 | authoritative A over UDP, unthrottled, 50 workers | 54 595 | 0 % | 0.87 ms | 1.43 ms | 1.89 ms | 13 MB |
 | fixed 1 000 QPS, 20 workers | 1 000 | 0 % | 0.53 ms | 0.74 ms | 0.90 ms | |
 
-After the SO_REUSEPORT/sharding changes (Unreleased), same setup: 59 400 – 60 100 QPS,
+After the SO_REUSEPORT/sharding changes (0.1.1), same setup: 59 400 – 60 100 QPS,
 p99 1.74 – 1.76 ms, RSS 12.3 MB (two UDP sockets on 2 vCPUs); see docs/performance.md.
 `tests/performance.rs` checks that a burst of 40 identical cache misses costs one
 upstream query and that every socket of the UDP group answers.
