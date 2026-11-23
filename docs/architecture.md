@@ -60,16 +60,17 @@ journal (IXFR then falls back to AXFR); snapshots are plain zone files.
 
 | Path (`data_dir`) | Content |
 |---|---|
+| `zones/primary/<zone>.zone` | primary zone files (operator, `zone create`, API, DDNS) |
 | `zones/secondary/<zone>.zone` + `.meta.json` | last valid secondary copy + last successful refresh |
+| `zones/signed/<zone>.zone` | last signed version of DNSSEC zones (keeps signatures stable across restarts) |
 | `journal/<zone>.jnl` | IXFR differences |
-| `signed/<zone>.zone` | last signed version of DNSSEC zones (keeps signatures stable across restarts) |
-| `zones/` | zones created via the API |
 | `api-overlay.yaml` | API changes (zones, upstreams, allowlist, block rules) merged on load |
 | `blocklists/` | downloaded/API block lists |
 | `audit.log` | JSON lines of administrative actions |
 
 ## Hybrid decision order
 
+0. hosts files (`hosts.files`), for clients allowed to resolve → AA answer, NODATA for other types;
 1. local authoritative zone (most specific, visible in the client's view) → AA answer;
 2. client not allowed to recurse → REFUSED;
 3. local-only names (RFC 6761/6303, configurable) → NXDOMAIN, never sent out;

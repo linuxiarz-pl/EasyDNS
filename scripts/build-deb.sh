@@ -55,7 +55,7 @@ for arch in ${ARCHES//,/ }; do
       easydns --version
       easydig -v
       easydns check-config --config /etc/easydns/config.yaml >/dev/null 2>&1 || true
-      printf 'server: { listen: [\"127.0.0.1:5353\"], data_dir: /tmp/d }\napi: { enabled: false }\nmetrics: { enabled: false }\nzones: [ { name: example.com, type: primary, file: /usr/share/doc/easydns/zones/example.com.zone } ]\n' > /tmp/c.yaml
+      printf 'server: { listen: [\"127.0.0.1:5353\"], data_dir: /tmp/d }\napi: { enabled: false }\nmetrics: { enabled: false }\nzones: [ { name: example.com, type: primary, file: /usr/share/doc/easydns/zones/primary/example.com.zone } ]\n' > /tmp/c.yaml
       easydns run --config /tmp/c.yaml >/tmp/log 2>&1 & sleep 1
       easydig @127.0.0.1 -p 5353 www.example.com +short | grep -q 192.0.2.10
       echo 'smoke test OK'

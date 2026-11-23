@@ -15,6 +15,7 @@
 | Rate limit | 200 qps / client (/32, /56), burst 400, no global cap (`global_qps: 0`), RRL-style slip |
 | Listening | `0.0.0.0:53` and `[::1]:53` (default configuration); `[::]` sockets are IPv6-only |
 | DoT / DoH | off until `tls.*_listen` is set; TLS 1.2/1.3 only; certificates reloaded on change |
+| Hosts files | off (`hosts.files: []`); when set, answered only to clients in `recursion.allowed_clients`, never to other clients |
 | Key files | BIND `keys.d/*.conf` read as is; warning when world-readable; installer creates `/etc/easydns` as root:easydns 0750 |
 
 Risky configurations produce validation warnings/errors: open resolver (`any`), transfers

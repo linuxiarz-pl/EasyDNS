@@ -364,6 +364,20 @@ pub(crate) fn validate(c: &Config) -> Vec<ValidationIssue> {
             v.err(format!("{p}.url"), "only https:// URLs are allowed");
         }
     }
+    if c.hosts.enabled() {
+        let (_, missing) = c.hosts_file_paths();
+        for m in missing {
+            v.warn("hosts.files", format!("file not found: {} (it is read once it exists)", m.display()));
+        }
+        if let Some(d) = &c.hosts.domain
+            && dns_core::names::parse_lower(d).is_err()
+        {
+            v.err("hosts.domain", format!("invalid domain name '{d}'"));
+        }
+        if !c.hosts.reload_interval.is_zero() && c.hosts.reload_interval < std::time::Duration::from_secs(1) {
+            v.warn("hosts.reload_interval", "intervals below 1s only add load; 1s or more is plenty");
+        }
+    }
     if let Err(e) = c.expand_acl(&c.policy.exempt_clients) {
         v.err("policy.exempt_clients", e);
     }

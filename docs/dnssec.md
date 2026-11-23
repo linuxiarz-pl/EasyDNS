@@ -40,7 +40,7 @@ emergency rollover; a leaked key lets others sign data for your domain.
 ```yaml
 - name: example.com
   type: primary
-  file: zones/example.com.zone            # stays unsigned – keep editing it as before
+  file: zones/primary/example.com.zone            # stays unsigned – keep editing it as before
   transfer_acl: ["198.51.100.20"]
   notify: ["198.51.100.20:53"]
   dnssec:
@@ -51,7 +51,7 @@ emergency rollover; a leaked key lets others sign data for your domain.
 sudo easydns check-config && sudo easydns reload
 ```
 EasyDNS adds DNSKEY, NSEC and RRSIG records, bumps the serial, stores the signed copy in
-`/etc/easydns/data/signed/` and sends NOTIFY, so the secondaries transfer the signed zone.
+`/etc/easydns/data/zones/signed/` and sends NOTIFY, so the secondaries transfer the signed zone.
 (If the key directory is empty, `auto_generate: true` creates the key at this point –
 step 1 is then optional; get the DS with step 4.)
 
@@ -160,7 +160,7 @@ primary, remove the old DS) – see [migration-from-bind.md](migration-from-bind
 zones:
   - name: example.com
     type: primary
-    file: zones/example.com.zone        # stays unsigned
+    file: zones/primary/example.com.zone        # stays unsigned
     dnssec:
       keys_dir: /etc/easydns/data/keys/example.com
       algorithm: ed25519                # ed25519 | ecdsap256 | ecdsap384 (13 = ecdsap256 is the most widely accepted by registrars)
@@ -177,7 +177,7 @@ zones:
   NODATA, wildcard expansions and unsigned delegations.
 * Every change (file reload, API, DDNS) re-signs and bumps the serial; an hourly task
   re-signs when signatures expire within `resign_before`. The signed zone is persisted in
-  `<data_dir>/signed/` so a restart does not produce new signatures under the same serial.
+  `<data_dir>/zones/signed/` so a restart does not produce new signatures under the same serial.
 * Rollover: add the new key file, reload (both keys published and used), wait DNSKEY TTL
   (+ parent DS TTL for KSKs, after updating the DS), remove the old key file, reload.
 * Secondaries simply transfer the signed zone (signing on secondaries is rejected).

@@ -26,6 +26,8 @@ pub struct Runtime {
     pub local_only: SuffixSet,
     pub router: Router,
     pub resolver: Option<Arc<dns_recursive::Resolver>>,
+    /// Hosts files (`hosts:`), answered before local zones.
+    pub hosts: crate::hosts::HostsStore,
 }
 
 impl Runtime {
@@ -67,9 +69,12 @@ impl Runtime {
         let ratelimit = RateLimiter::from_config(&cfg)?;
         let policy = BlockPolicy::from_config(&cfg)?;
         let recursion_acl = Acl(cfg.expand_acl(&cfg.recursion.allowed_clients)?);
+        let cfg = Arc::new(cfg);
+        let hosts = crate::hosts::HostsStore::build(Arc::clone(&cfg))?;
         // Zones last: building the store has side effects (stopping removed secondaries).
         let (zones, fresh) = ZoneStore::build(&cfg, &ring, previous.map(|p| p.zones.as_ref()))?;
         let rt = Runtime {
+            hosts,
             recursion_acl,
             views,
             ratelimit,
@@ -79,7 +84,7 @@ impl Runtime {
             resolver,
             zones: Arc::new(zones),
             ring,
-            cfg: Arc::new(cfg),
+            cfg,
         };
         Ok((rt, fresh))
     }

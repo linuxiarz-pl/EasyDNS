@@ -130,6 +130,32 @@ impl Server {
                 }
             }));
         }
+        // Hosts files: re-read when they change (modification time / size).
+        {
+            let shared = Arc::clone(&shared);
+            let mut rx = rx.clone();
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    let rt = shared.rt();
+                    let interval = rt.cfg.hosts.reload_interval;
+                    let active = rt.hosts.enabled() && !interval.is_zero();
+                    drop(rt);
+                    tokio::select! {
+                        _ = tokio::time::sleep(if active { interval } else { Duration::from_secs(5) }) => {}
+                        _ = rx.changed() => return,
+                    }
+                    if !active {
+                        continue;
+                    }
+                    let rt = shared.rt();
+                    let changed = tokio::task::spawn_blocking(move || rt.hosts.refresh(false)).await.unwrap_or(false);
+                    if changed {
+                        // cached answers may contain the old addresses
+                        shared.packet_cache.invalidate();
+                    }
+                }
+            }));
+        }
         // Upstream health checks.
         {
             let shared = Arc::clone(&shared);

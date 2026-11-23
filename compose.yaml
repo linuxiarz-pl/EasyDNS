@@ -23,7 +23,7 @@ services:
         required: false
     volumes:
       - ./config:/etc/easydns:ro
-      - ./zones:/etc/easydns/data/zones
+      - ./zones/primary:/etc/easydns/data/zones/primary   # primary zone files
       - easydns-data:/etc/easydns/data
     read_only: true
     cap_drop: [ALL]

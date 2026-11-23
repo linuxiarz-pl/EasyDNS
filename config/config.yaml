@@ -15,7 +15,7 @@ server:
   listen: ["0.0.0.0:53", "[::1]:53"]
   udp: true
   tcp: true
-  data_dir: /etc/easydns/data     # zone files in data/zones/, secondary copies, journals
+  data_dir: /etc/easydns/data     # zones/primary/ (yours), zones/secondary/, zones/signed/, journals
   max_udp_payload: 1232
 
 logging:
@@ -35,6 +35,12 @@ recursion:
 
 resolution:
   default: recursive              # recursive | forward | forwardthenrecursive | refuse
+
+# Local names from /etc/hosts answered first (like dnsmasq), see docs/hosts.md:
+# hosts:
+#   files: ["/etc/hosts"]
+#   domain: lan             # also answer "nas" as "nas.lan"
+
 # Encrypted forwarding instead of recursion (DNS-over-TLS to public resolvers):
 # resolution: { default: forward }
 # upstreams:

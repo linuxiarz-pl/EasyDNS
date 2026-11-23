@@ -225,7 +225,7 @@ pub async fn zone_create(State(st): St, Extension(c): Extension<Caller>, Json(b)
     if let Err(e) = dns_authoritative::Zone::from_records(&name, records) {
         return error(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string());
     }
-    let file = rt.cfg.data_dir().join("zones").join(format!("{}zone", name.to_ascii()));
+    let file = rt.cfg.data_dir().join("zones").join("primary").join(format!("{}zone", name.to_ascii()));
     if let Err(e) = dns_core::zonefile::atomic_write(&file, text.as_bytes()) {
         return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }

@@ -7,8 +7,10 @@ if [ "$1" = "configure" ]; then
     fi
     # /etc/easydns: config, zones.d/, keys.d/ (root:easydns, not world-readable – may hold keys)
     install -d -o root -g easydns -m 0750 /etc/easydns /etc/easydns/zones.d /etc/easydns/keys.d
-    # data_dir: zone files (data/zones/), secondary copies, journals, control token
-    install -d -o easydns -g easydns -m 0750 /etc/easydns/data /etc/easydns/data/zones
+    # data_dir: zones/primary/ (your zone files), zones/secondary/ (transferred copies),
+    # zones/signed/ (DNSSEC), journals, control token
+    install -d -o easydns -g easydns -m 0750 /etc/easydns/data /etc/easydns/data/zones \
+        /etc/easydns/data/zones/primary /etc/easydns/data/zones/secondary
     chgrp easydns /etc/easydns/config.yaml 2>/dev/null || true
     chmod 0640 /etc/easydns/config.yaml 2>/dev/null || true
     # Short tool names only when the name is free (e.g. `ed` is often the line editor).
@@ -37,7 +39,7 @@ if [ "$1" = "configure" ]; then
             fi
         elif [ -z "$2" ]; then
             echo "EasyDNS installed (hybrid: authoritative + recursive for LAN)."
-            echo "  config: /etc/easydns/config.yaml   zones: /etc/easydns/data/zones/"
+            echo "  config: /etc/easydns/config.yaml   zones: /etc/easydns/data/zones/primary/"
             echo "  new zone: easydns zone create example.com --ns ns1.example.com --ip 192.0.2.1"
             echo "  start:    systemctl enable --now easydns   then: easydns status"
         fi

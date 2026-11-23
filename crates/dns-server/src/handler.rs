@@ -336,6 +336,15 @@ async fn handle_query(ctx: &Ctx<'_>, req: &Message, mut resp: Message) -> Reply 
     let view = rt.views.classify(ip);
     let qname = q.name.clone();
 
+    // 0. Hosts files (dnsmasq-style), for clients allowed to resolve.
+    if rt.hosts.enabled() && rt.recursion_acl.contains(ip) {
+        if let Some(records) = rt.hosts.table().lookup(&qname, q.query_type, rt.hosts.ttl) {
+            resp.metadata.authoritative = true;
+            resp.answers = records;
+            return ctx.finish(req, resp, Source::Local, Some("hosts file"));
+        }
+    }
+
     // 1. Local authoritative data.
     if let Some(entry) = rt.zones.find(&LowerName::new(&qname), view) {
         let Some(zone) = entry.current() else {
@@ -435,6 +444,13 @@ async fn resolve_target(
     let mut out = Answer::new(ResponseCode::NoError, Source::Authoritative);
     let mut cur = target.clone();
     for _ in 0..MAX_CROSS_CNAME {
+        if ctx.rt.hosts.enabled()
+            && ctx.rt.recursion_acl.contains(ip)
+            && let Some(records) = ctx.rt.hosts.table().lookup(&cur, qtype, ctx.rt.hosts.ttl)
+        {
+            out.answers.extend(records);
+            return out;
+        }
         if let Some(entry) = ctx.rt.zones.find(&LowerName::new(&cur), view) {
             let Some(zone) = entry.current() else { return Answer::servfail(Source::Authoritative, "zone unavailable") };
             match zone.lookup(&cur, qtype, dnssec_ok) {

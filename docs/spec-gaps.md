@@ -1,6 +1,6 @@
-# Feature status and known gaps (0.1.1)
+# Feature status and known gaps (0.1.2)
 
-What EasyDNS 0.1.1 does not do yet, does only partly, or has not been verified outside the
+What EasyDNS 0.1.2 does not do yet, does only partly, or has not been verified outside the
 automated tests. Everything not listed here is implemented and covered by tests
 (see [testing.md](testing.md)). Planned work is in the README roadmap.
 
@@ -28,6 +28,7 @@ Status: **missing** – not implemented; **partial** – implemented with the li
 | Policy | block list update schedule | partial | `easydns blocklists update` + systemd timer; no in-process scheduler |
 | Policy | rules by record type | missing | blocking works by name and client, not by type |
 | Policy | per-client/per-subnet policies | partial | exemptions (`exempt_clients`) and views for zones; no different block lists per subnet |
+| Local data | hosts files (`/etc/hosts`, dnsmasq style) | done | A/AAAA/PTR from hosts-format files before zones and resolution, auto-reload on change; no DHCP-lease names – see [hosts.md](hosts.md) |
 | Policy | RPZ | missing | conversion is described in [migration-from-bind.md](migration-from-bind.md) |
 | Policy | response rate limiting (RRL) | partial | per client (/32, /56) + global with "slip"; no RRL per (qname, response) |
 | Transports | DoH over HTTP/2 | done | server: HTTP/2 + HTTP/1.1 (ALPN), h2c behind a proxy |

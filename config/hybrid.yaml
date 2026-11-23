@@ -1,5 +1,6 @@
 # EasyDNS example configuration (hybrid node). All addresses are documentation/test ranges.
-# Validate with:  easydns check-config -c config/hybrid.yaml   (or: econf check config/hybrid.yaml)
+# Install as /etc/easydns/config.yaml, copy the sample zones (zones/primary/*.zone in the
+# repository) to /etc/easydns/data/zones/primary/ and validate:  easydns check-config
 # Zone definitions can live in separate files (like BIND `include`):
 include: ["zones.d/*.yaml"]
 
@@ -8,7 +9,7 @@ server:
   listen: ["127.0.0.1:5353", "[::1]:5353"]
   udp: true
   tcp: true
-  data_dir: ../data            # secondary snapshots, IXFR journals, audit log
+  data_dir: /etc/easydns/data  # zones/primary|secondary|signed, journals, audit log
   max_udp_payload: 1232
 
 logging:
@@ -37,13 +38,13 @@ recursion:
 zones:
   - name: example.com
     type: primary
-    file: ../zones/example.com.zone   # relative to data_dir
+    file: zones/primary/example.com.zone   # relative to data_dir
     transfer_acl: ["127.0.0.1/32"]    # secondaries allowed to AXFR/IXFR (IP only)
     # transfer_tsig_key: xfr-key      # optional: also require a TSIG key
     notify: []                 # e.g. ["192.168.1.20:53"]
   - name: 2.0.192.in-addr.arpa
     type: primary
-    file: ../zones/2.0.192.in-addr.arpa.zone   # relative to data_dir
+    file: zones/primary/2.0.192.in-addr.arpa.zone
 
 forward_zones:
   - domain: corp.internal

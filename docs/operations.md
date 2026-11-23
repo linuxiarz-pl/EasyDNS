@@ -24,13 +24,13 @@ api: { listen: "127.0.0.1:9953" }     # the CLI uses the local control token aut
 # /etc/easydns/zones.d/example.com.yaml
 - name: example.com
   type: primary
-  file: zones/example.com.zone      # = /etc/easydns/data/zones/example.com.zone
+  file: zones/primary/example.com.zone      # = /etc/easydns/data/zones/primary/example.com.zone
   transfer_acl: ["198.51.100.20/32"]     # IP only; a TSIG key is optional
   notify: ["198.51.100.20:53"]
   serial_strategy: date                  # YYYYMMDDnn for API/DDNS changes
 ```
 ```
-; /etc/easydns/data/zones/example.com.zone
+; /etc/easydns/data/zones/primary/example.com.zone
 $TTL 3600
 @   IN SOA ns1.example.com. hostmaster.example.com. (
         2026112101 ; serial
@@ -100,7 +100,7 @@ All authentication variants: [zone-transfer-variants.md](zone-transfer-variants.
 | status of all zones | `easydns zones list` / `easydns status` |
 | details (serial, last change, errors) | `easydns zones show example.com` |
 | force NOTIFY | `easydns zones notify example.com` |
-| check a zone before reloading | `easyzone check /etc/easydns/data/zones/example.com.zone -o example.com` |
+| check a zone before reloading | `easyzone check /etc/easydns/data/zones/primary/example.com.zone -o example.com` |
 | compare primary with secondaries | `easydiff example.com SOA @192.0.2.10 @198.51.100.20` |
 | DS for the registrar (signed zone) | `easydns dnssec ds --zone example.com --dir /etc/easydns/data/keys/example.com` |
 | audit of changes | `GET /api/v1/audit` or `<data_dir>/audit.log` |

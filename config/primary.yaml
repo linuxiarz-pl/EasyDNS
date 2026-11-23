@@ -4,7 +4,7 @@ server: { mode: primary, listen: ["0.0.0.0:53", "[::]:53"], data_dir: /etc/easyd
 zones:
   - name: example.com
     type: primary
-    file: zones/example.com.zone          # = /etc/easydns/data/zones/example.com.zone
+    file: zones/primary/example.com.zone  # = /etc/easydns/data/zones/primary/example.com.zone
     transfer_acl: ["192.168.1.20/32"]     # secondaries allowed to AXFR/IXFR
     notify: ["192.168.1.20:53"]           # send NOTIFY after every change
 resolution: { default: refuse }

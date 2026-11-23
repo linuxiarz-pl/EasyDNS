@@ -120,7 +120,7 @@ enum ConfigCmd {
 
 #[derive(Subcommand)]
 enum ZonesCmd {
-    /// Create a new primary zone with minimal records (SOA, NS, glue) in <data_dir>/zones/
+    /// Create a new primary zone with minimal records (SOA, NS, glue) in <data_dir>/zones/primary/
     Create(zonecreate::CreateArgs),
     List,
     Show {

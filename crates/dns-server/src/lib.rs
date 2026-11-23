@@ -4,7 +4,8 @@
 //! 1. parse / FORMERR, drop responses, rate limit (UDP),
 //! 2. TSIG verification, opcode dispatch (QUERY / NOTIFY / UPDATE),
 //! 3. zone transfers (AXFR/IXFR) with ACL + TSIG,
-//! 4. most specific local authoritative zone visible in the client's view → AA answer,
+//! 4. names from hosts files (`hosts.files`, for clients allowed to resolve) → AA answer,
+//!    then the most specific local authoritative zone visible in the client's view → AA answer,
 //! 5. clients without recursion permission → REFUSED (no open resolver, no leaks),
 //! 6. local-only names (RFC 6761/6303) → NXDOMAIN without leaving the host,
 //! 7. allow/block policy,
@@ -16,6 +17,7 @@ pub mod audit;
 pub mod check;
 pub mod coalesce;
 pub mod handler;
+pub mod hosts;
 pub mod listener;
 pub mod packet_cache;
 pub mod router;
