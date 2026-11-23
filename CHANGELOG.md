@@ -2,7 +2,7 @@
 
 All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and SemVer.
 
-## [0.1.2] – 2026-11-23
+## [0.1.2]
 
 ### Changed
 
@@ -15,10 +15,10 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
 
 - **Hosts files** (`hosts:`), like dnsmasq: names from `/etc/hosts`-format files (`hosts.files`, globs allowed) are answered before local zones, block lists, forwarding and recursion – A/AAAA for every name and alias, PTR for the address (first name), NODATA for other types so the name never leaves the host. Only for clients in `recursion.allowed_clients`. `hosts.domain` also answers bare names as `<name>.<domain>` (`expand-hosts`), `hosts.ttl` sets the TTL (default 0, like `local-ttl`), and changed files are re-read every `hosts.reload_interval` (default 5 s) without a reload. Missing files are a `check-config` warning and are read once they appear. Guide with a dnsmasq translation table: `docs/hosts.md`.
 
-## [0.1.1] – 2026-11-22
+## [0.1.1]
 
 First public release. Packages (DEB, RPM for RHEL, RPM for SUSE; amd64) are published on
-https://repo.linuxiarz.pl; source: https://git.linuxiarz.pl/gru/EasyDNS.
+<https://repo.linuxiarz.pl>; source: <https://git.linuxiarz.pl/gru/EasyDNS>.
 
 ### Changed
 
