@@ -91,6 +91,7 @@ pub async fn trace_with(
         ipv6,
         max_subqueries_depth: 4,
         dnssec,
+        aggressive_nsec: false, // diagnostics always ask the servers
     };
     let r = match dns_recursive::Resolver::new(settings, hints, cache, 0) {
         Ok(r) => r,

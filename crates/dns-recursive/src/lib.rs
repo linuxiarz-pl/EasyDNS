@@ -14,6 +14,7 @@
 //! * caching of final answers (positive and RFC 2308 negative) and of delegations.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod aggressive;
 pub mod hints;
 pub mod rfc5011;
 pub mod validator;
@@ -48,6 +49,8 @@ pub struct Settings {
     pub max_subqueries_depth: u32,
     /// Request DNSSEC records (DO bit) and validate answers.
     pub dnssec: bool,
+    /// RFC 8198: synthesise negative answers from validated NSEC/NSEC3 in the cache.
+    pub aggressive_nsec: bool,
 }
 
 impl Settings {
@@ -63,6 +66,7 @@ impl Settings {
             ipv6: c.use_ipv6_transport,
             max_subqueries_depth: 4,
             dnssec: c.dnssec_validation,
+            aggressive_nsec: c.aggressive_nsec,
         }
     }
 }
@@ -117,6 +121,8 @@ pub struct Resolver {
     servers: Mutex<HashMap<IpAddr, ServerInfo>>,
     pub queries_sent: AtomicU64,
     validator: Option<validator::Validator>,
+    /// Validated denial records (RFC 8198).
+    pub aggressive: aggressive::AggressiveCache,
 }
 
 /// What an authoritative server told us about the current question.
@@ -161,6 +167,7 @@ impl Resolver {
             servers: Mutex::new(HashMap::new()),
             queries_sent: AtomicU64::new(0),
             validator,
+            aggressive: aggressive::AggressiveCache::default(),
         })
     }
 
@@ -203,6 +210,12 @@ impl Resolver {
         if let Some(a) = self.cache.get(&key) {
             return a;
         }
+        if self.settings.aggressive_nsec
+            && let Some(a) = self.aggressive.synthesize(name, qtype)
+        {
+            self.cache.insert_answer(key, &a);
+            return a;
+        }
         let mut a = self.resolve_inner(name.clone(), qtype, 0, &ctx).await;
         if a.rcode == ResponseCode::ServFail {
             return a;
@@ -214,6 +227,9 @@ impl Resolver {
             tracing::warn!(qname = %name, qtype = %qtype, reason = note.as_deref().unwrap_or(""), "DNSSEC validation failed (bogus)");
             a.note = note;
             return a; // not cached (Cache::insert_answer refuses bogus data)
+        }
+        if self.settings.aggressive_nsec {
+            self.aggressive.learn(&a);
         }
         self.cache.insert_answer(key, &a);
         a

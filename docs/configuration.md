@@ -140,6 +140,8 @@ recursion:
   qname_minimization: true
   dnssec_validation: false
   trust_anchors: null     # DS/DNSKEY file; built-in root KSKs when unset
+  rfc5011: true           # automated trust anchor updates (dnssec.md)
+  aggressive_nsec: true   # answer from validated NSEC/NSEC3 gaps, RFC 8198 (dnssec.md)
   max_depth: 30
   max_queries: 100
   max_cname_chain: 8

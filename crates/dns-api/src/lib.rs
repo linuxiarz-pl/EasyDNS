@@ -95,6 +95,14 @@ pub async fn serve_metrics(server: Arc<ServerHandle>, addr: SocketAddr, mut shut
                         rt.rrl.dropped.load(std::sync::atomic::Ordering::Relaxed),
                         rt.rrl.slipped.load(std::sync::atomic::Ordering::Relaxed)
                     ));
+                    if let Some(res) = rt.resolver.as_ref() {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        shared.metrics.recursion_queries_sent.store(res.queries_sent.load(Relaxed), Relaxed);
+                        extra.push_str(&format!(
+                            "# HELP dns_resolver_aggressive_answers_total Answers synthesised from validated NSEC/NSEC3 (RFC 8198)\n# TYPE dns_resolver_aggressive_answers_total counter\ndns_resolver_aggressive_answers_total {}\n",
+                            res.aggressive.answers.load(Relaxed)
+                        ));
+                    }
                     ([(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")], shared.metrics.render(&extra))
                 }
             }),

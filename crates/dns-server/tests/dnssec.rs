@@ -3,6 +3,7 @@
 mod common;
 
 use std::path::Path;
+use std::sync::atomic::Ordering;
 
 use common::*;
 use dns_core::client::QueryOptions;
@@ -32,8 +33,9 @@ async fn server(dir: &Path, tag: &str, ip: &str, port: u16, zones: &[(&str, Stri
         write(&d, &f, text);
         let dnssec = if *signed {
             format!(
-                ", dnssec: {{ keys_dir: \"{}\", auto_generate: false }}",
-                dir.join("keys").join(name.trim_end_matches('.').replace('.', "_")).display()
+                ", dnssec: {{ keys_dir: \"{}\", auto_generate: false{} }}",
+                dir.join("keys").join(name.trim_end_matches('.').replace('.', "_")).display(),
+                if name.starts_with("n3.") { ", denial: nsec3" } else { "" }
             )
         } else {
             String::new()
@@ -60,14 +62,16 @@ async fn validating_resolver_secure_insecure_bogus() {
     // bogus.zz: the parent publishes a DS for a key the child does not use
     let (bogus_ds, _) = keygen(&dir.join("unused"), "bogus.zz.");
     let _ = keygen(&kdir(&dir, "bogus.zz."), "bogus.zz.");
+    let (n3_ds, _) = keygen(&kdir(&dir, "n3.zz."), "n3.zz.");
 
     let root = server(&dir, "root", "127.0.0.2", port, &[(".", format!(
         "$TTL 3600\n@ IN SOA a.root. hm.root. 1 3600 600 86400 300\n@ IN NS a.root.\na.root. IN A 127.0.0.2\nzz. IN NS ns.zz.\nns.zz. IN A 127.0.0.3\n{zz_ds}\n"), true)]).await;
     let tld = server(&dir, "tld", "127.0.0.3", port, &[("zz.", format!(
-        "$TTL 3600\n@ IN SOA ns hm 1 3600 600 86400 300\n@ IN NS ns\nns IN A 127.0.0.3\nexample IN NS ns1.example\nns1.example IN A 127.0.0.4\n{ex_ds}\ninsecure IN NS ns1.example\nbogus IN NS ns1.example\n{bogus_ds}\n"), true)]).await;
+        "$TTL 3600\n@ IN SOA ns hm 1 3600 600 86400 300\n@ IN NS ns\nns IN A 127.0.0.3\nexample IN NS ns1.example\nns1.example IN A 127.0.0.4\n{ex_ds}\ninsecure IN NS ns1.example\nbogus IN NS ns1.example\n{bogus_ds}\nn3 IN NS ns1.example\n{n3_ds}\n"), true)]).await;
     let auth = server(&dir, "auth", "127.0.0.4", port, &[
         ("example.zz.", "$TTL 300\n@ IN SOA ns1 hm 1 3600 600 86400 120\n@ IN NS ns1\nns1 IN A 127.0.0.4\nwww IN A 192.0.2.1\n*.w IN A 192.0.2.7\nalias IN CNAME www\nold IN DNAME new\nwww.new IN A 192.0.2.9\n".into(), true),
         ("insecure.zz.", "$TTL 300\n@ IN SOA ns1.example.zz. hm 1 3600 600 86400 120\n@ IN NS ns1.example.zz.\nwww IN A 192.0.2.2\n".into(), false),
+        ("n3.zz.", "$TTL 300\n@ IN SOA ns1.example.zz. hm 1 3600 600 86400 120\n@ IN NS ns1.example.zz.\nwww IN A 192.0.2.4\nmail IN A 192.0.2.5\n".into(), true),
         ("bogus.zz.", "$TTL 300\n@ IN SOA ns1.example.zz. hm 1 3600 600 86400 120\n@ IN NS ns1.example.zz.\nwww IN A 192.0.2.3\n".into(), true),
     ]).await;
 
@@ -113,6 +117,42 @@ resolution: {{ default: recursive }}
     let m = q_opts(s, "nope.example.zz.", RecordType::A, ad.clone()).await;
     assert_eq!(m.metadata.response_code, ResponseCode::NXDomain);
     assert!(m.metadata.authentic_data, "validated NXDOMAIN");
+    // RFC 8198: other names in the same NSEC spans are answered from the cached proofs,
+    // without a query to the authoritative servers
+    let res = r.shared.rt().resolver.clone().unwrap();
+    // The first name falls into a gap that has not been seen yet: it is
+    // resolved (and its validated NSEC proof learned) the normal way.
+    let m = q_opts(s, "nz.example.zz.", RecordType::A, ad.clone()).await;
+    assert_eq!(m.metadata.response_code, ResponseCode::NXDomain);
+    let sent = res.queries_sent.load(Ordering::Relaxed);
+    for name in ["nzz.example.zz.", "nza.example.zz.", "nzb.example.zz."] {
+        let m = q_opts(s, name, RecordType::A, ad.clone()).await;
+        assert_eq!(m.metadata.response_code, ResponseCode::NXDomain, "{name}");
+        assert!(m.metadata.authentic_data, "{name}: synthesised answer is secure");
+        assert!(m.authorities.iter().any(|r| r.record_type() == RecordType::NSEC), "{name}: proof included");
+    }
+    assert_eq!(res.queries_sent.load(Ordering::Relaxed), sent, "no upstream queries");
+    assert!(res.aggressive.answers.load(Ordering::Relaxed) >= 3);
+
+    // the same with an NSEC3 zone: after one learning query, the proof records cached
+    // for the zone answer further random names whose hashes fall into known spans
+    let m = q_opts(s, "www.n3.zz.", RecordType::A, ad.clone()).await;
+    assert!(m.metadata.authentic_data, "NSEC3 zone is secure");
+    let mut synthesised = 0;
+    for i in 0..40 {
+        let name = format!("rnd{i}.n3.zz.");
+        let before = res.queries_sent.load(Ordering::Relaxed);
+        let m = q_opts(s, &name, RecordType::A, ad.clone()).await;
+        assert_eq!(m.metadata.response_code, ResponseCode::NXDomain, "{name}");
+        assert!(m.metadata.authentic_data, "{name}: secure");
+        let n3 = m.authorities.iter().filter(|r| r.record_type() == RecordType::NSEC3).count();
+        assert!((1..=3).contains(&n3), "{name}: minimal NSEC3 proof, got {n3}");
+        if res.queries_sent.load(Ordering::Relaxed) == before {
+            synthesised += 1;
+        }
+    }
+    // a 4-name zone has 4 NSEC3 spans: after a few misses every name is synthesised
+    assert!(synthesised >= 30, "NSEC3 aggressive answers: {synthesised}/40");
 
     let m = q_opts(s, "www.example.zz.", RecordType::MX, ad.clone()).await;
     assert_eq!((m.metadata.response_code, m.answers.len()), (ResponseCode::NoError, 0));

@@ -228,7 +228,8 @@ one are adopted as "active since the file was written".
 ## Reference: validation
 
 ```yaml
-recursion: { enabled: true, dnssec_validation: true, trust_anchors: null, rfc5011: true }  # null = IANA root KSK-2017 + KSK-2024
+recursion: { enabled: true, dnssec_validation: true, trust_anchors: null, rfc5011: true,  # null = IANA root KSK-2017 + KSK-2024
+             aggressive_nsec: true }
 ```
 
 **RFC 5011 trust anchor updates** (`rfc5011: true`, default): the DNSKEY anchors (built-in
@@ -252,5 +253,16 @@ again from the configured anchors.
 * Supported algorithms: 8, 10 (RSA), 13, 14 (ECDSA), 15 (Ed25519), 16 (Ed448). Others, or NSEC3
   iterations > 150 (RFC 9276) → insecure.
 * Responses to clients set AD only for secure data and only when the client sent DO or AD.
+
+**Aggressive use of the DNSSEC-validated cache** (RFC 8198, `aggressive_nsec: true`,
+default): NSEC and NSEC3 records from *secure* negative answers are kept per zone (at most
+10 000 zones × 2 000 records, TTL = min(NSEC TTL, SOA minimum)). A later question for a
+name inside a proven gap is answered from them – NXDOMAIN (covering record + wildcard
+denial) or NODATA (matching record without the type) – with AD set and the proof in the
+authority section, without asking the authoritative servers. This cuts random-subdomain
+floods against signed zones to one upstream query per gap. Not used for: insecure or
+unvalidated data, NSEC3 opt-out spans, DS questions, zones whose proof would need a
+wildcard expansion. `aggressive_nsec: false` turns it off (`ednssec`/`etrace` never use it).
+Counter: `dns_resolver_aggressive_answers_total`.
 
 Diagnostics: `ednssec example.com A` shows each zone cut's state, key tags and the result.

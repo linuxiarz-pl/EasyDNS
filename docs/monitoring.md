@@ -15,6 +15,8 @@
 | `dns_xfr_out_total`, `dns_xfr_out_refused_total`, `dns_notify_received_total`, `dns_notify_refused_total` | |
 | `dns_updates_total`, `dns_updates_refused_total`, `dns_tsig_failures_total` | |
 | `dns_dnssec_secure_total`, `dns_dnssec_insecure_total`, `dns_dnssec_bogus_total` | |
+| `dns_recursion_queries_sent_total`, `dns_resolver_aggressive_answers_total` (RFC 8198) | |
+| `dns_rrl_dropped_total`, `dns_rrl_slipped_total` | response rate limiting |
 | `dns_zone_serial`, `dns_zone_expired`, `dns_zone_last_sync_timestamp_seconds` | zone (bounded by configured zones) |
 | `dns_tcp_connections`, `dns_inflight_queries`, `process_resident_memory_bytes`, `process_start_time_seconds` | |
 

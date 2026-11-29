@@ -74,6 +74,7 @@ pub async fn run(a: Args) -> ExitCode {
         ipv6: false,
         max_subqueries_depth: 4,
         dnssec: true,
+        aggressive_nsec: false, // diagnostics always ask the servers
     };
     let mut r = match dns_recursive::Resolver::new(settings, hints, cache, 0) {
         Ok(r) => r,

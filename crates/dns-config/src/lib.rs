@@ -204,6 +204,8 @@ pub struct RecursionConfig {
     pub trust_anchors: Option<PathBuf>,
     /// Update DNSKEY trust anchors automatically (RFC 5011); state in `<data_dir>/managed-keys.json`.
     pub rfc5011: bool,
+    /// Answer from validated NSEC/NSEC3 records in the cache (RFC 8198); needs validation.
+    pub aggressive_nsec: bool,
     pub max_depth: u32,
     pub max_queries: u32,
     pub max_cname_chain: u32,
@@ -228,6 +230,7 @@ impl Default for RecursionConfig {
             dnssec_validation: false,
             trust_anchors: None,
             rfc5011: true,
+            aggressive_nsec: true,
             max_depth: 30,
             max_queries: 100,
             max_cname_chain: 8,
