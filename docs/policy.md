@@ -8,6 +8,29 @@ answers from local zones are not filtered):
 3. **block lists** with the client's policy (`policy.client_policies`) and blocked types,
 4. resolution, then RPZ **response-IP** triggers on the addresses in the answer.
 
+## Block lists and automatic updates
+
+```yaml
+policy:
+  update_interval: 6h                 # built-in downloader for `url:` lists; 0 = off (default)
+  update_ca_file: null                # extra CA for a private list server
+  blocklists:
+    - { name: ads,     url: "https://lists.example/ads.txt" }                    # every 6 h
+    - { name: malware, url: "https://lists.example/malware.txt", update_interval: 1h }
+    - { name: local,   file: lists/local.txt }                                   # never downloaded
+```
+
+Downloads are conditional (ETag / Last-Modified); an error, an empty body or an HTML page
+keeps the previous copy. Changed lists are applied without a reload.
+
+```bash
+easydns blocklists status            # per list: last check, last change, entries, error
+easydns blocklists update --force    # download now, ignoring ETag/Last-Modified
+```
+
+The systemd timer `easydns-blocklists.timer` from 0.1.2 still works; with
+`update_interval` set it can be disabled.
+
 ## Per-subnet and per-type rules
 
 ```yaml
@@ -79,11 +102,13 @@ rate_limit:
     slip: 2                       # every 2nd limited response is truncated (TC=1), others dropped
     ipv4_prefix_length: 24
     ipv6_prefix_length: 56
-    exempt_clients: [loopback, "acl:internal"]
+    exempt_clients: [loopback, "acl:internal"]   # default: 127.0.0.0/8 and ::1 – set [] to test from localhost
 ```
 
 Responses are classified as answer, NXDOMAIN (keyed by the zone), NODATA, referral or
 error. The limit applies to every UDP response, including those from the encoded-answer
 cache; TCP, DoT, DoH, DoQ and DoH3 are not limited (a TCP client cannot be spoofed).
-Metrics: `dns_rrl_dropped_total`, `dns_rrl_slipped_total`. The per-client query limit
+Metrics: `dns_rrl_dropped_total`, `dns_rrl_slipped_total`. Check from another host (loopback is exempt by
+default): `dnsperf -d q.txt -Q 2000 -l 3` with one name – about half of the excess is dropped and
+half answered with TC=1 (`slip: 2`). The per-client query limit
 (`rate_limit.per_client_qps`) is separate and still applies.

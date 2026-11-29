@@ -71,7 +71,7 @@ async fn validating_resolver_secure_insecure_bogus() {
     let auth = server(&dir, "auth", "127.0.0.4", port, &[
         ("example.zz.", "$TTL 300\n@ IN SOA ns1 hm 1 3600 600 86400 120\n@ IN NS ns1\nns1 IN A 127.0.0.4\nwww IN A 192.0.2.1\n*.w IN A 192.0.2.7\nalias IN CNAME www\nold IN DNAME new\nwww.new IN A 192.0.2.9\n".into(), true),
         ("insecure.zz.", "$TTL 300\n@ IN SOA ns1.example.zz. hm 1 3600 600 86400 120\n@ IN NS ns1.example.zz.\nwww IN A 192.0.2.2\n".into(), false),
-        ("n3.zz.", "$TTL 300\n@ IN SOA ns1.example.zz. hm 1 3600 600 86400 120\n@ IN NS ns1.example.zz.\nwww IN A 192.0.2.4\nmail IN A 192.0.2.5\n".into(), true),
+        ("n3.zz.", "$TTL 300\n@ IN SOA ns1.example.zz. hm 1 3600 600 86400 120\n@ IN NS ns1.example.zz.\nwww IN A 192.0.2.4\nmail IN A 192.0.2.5\nold IN DNAME www.n3.zz.\n".into(), true),
         ("bogus.zz.", "$TTL 300\n@ IN SOA ns1.example.zz. hm 1 3600 600 86400 120\n@ IN NS ns1.example.zz.\nwww IN A 192.0.2.3\n".into(), true),
     ]).await;
 
@@ -117,6 +117,13 @@ resolution: {{ default: recursive }}
     let m = q_opts(s, "nope.example.zz.", RecordType::A, ad.clone()).await;
     assert_eq!(m.metadata.response_code, ResponseCode::NXDomain);
     assert!(m.metadata.authentic_data, "validated NXDOMAIN");
+    // DNAME chains ending in a negative answer: the proof is for the target, not the qname
+    let m = q_opts(s, "nope.old.example.zz.", RecordType::A, ad.clone()).await;
+    assert_eq!(m.metadata.response_code, ResponseCode::NXDomain, "{m:?}");
+    assert!(m.metadata.authentic_data, "DNAME -> NXDOMAIN (NSEC) is secure");
+    let m = q_opts(s, "www.old.example.zz.", RecordType::MX, ad.clone()).await;
+    assert_eq!((m.metadata.response_code, m.answers.iter().any(|r| r.record_type() == RecordType::MX)), (ResponseCode::NoError, false));
+    assert!(m.metadata.authentic_data, "DNAME -> NODATA (NSEC) is secure");
     // RFC 8198: other names in the same NSEC spans are answered from the cached proofs,
     // without a query to the authoritative servers
     let res = r.shared.rt().resolver.clone().unwrap();
@@ -138,6 +145,9 @@ resolution: {{ default: recursive }}
     // for the zone answer further random names whose hashes fall into known spans
     let m = q_opts(s, "www.n3.zz.", RecordType::A, ad.clone()).await;
     assert!(m.metadata.authentic_data, "NSEC3 zone is secure");
+    let m = q_opts(s, "x.old.n3.zz.", RecordType::A, ad.clone()).await;
+    assert_eq!(m.metadata.response_code, ResponseCode::NXDomain, "{m:?}");
+    assert!(m.metadata.authentic_data, "DNAME -> NXDOMAIN (NSEC3) is secure");
     let mut synthesised = 0;
     for i in 0..40 {
         let name = format!("rnd{i}.n3.zz.");

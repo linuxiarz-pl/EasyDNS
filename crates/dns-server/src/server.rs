@@ -100,17 +100,37 @@ impl Server {
         let udp_inflight = Arc::new(tokio::sync::Semaphore::new(cfg.server.max_inflight));
         tracing::info!(udp_sockets, "UDP sockets per listen address");
         for addr in &cfg.server.listen {
-            let mut port_addr = *addr;
-            if cfg.server.udp {
-                let socks = crate::listener::bind_udp_group(*addr, udp_sockets).map_err(|e| format!("bind UDP {addr}: {e}"))?;
-                for sock in socks {
-                    port_addr = sock.local_addr().map_err(|e| e.to_string())?;
-                    let (sh, inf) = (Arc::clone(&shared), Arc::clone(&udp_inflight));
-                    tasks.push(tokio::spawn(crate::listener::serve_udp(sh, Arc::new(sock), inf, rx.clone())));
+            // UDP and TCP share the port number. With port 0 the number comes from the UDP
+            // bind; if another process holds it for TCP, try another one.
+            let attempts = if addr.port() == 0 && cfg.server.udp && cfg.server.tcp { 32 } else { 1 };
+            let mut bound_pair = None;
+            for attempt in 1..=attempts {
+                let mut port_addr = *addr;
+                let mut socks = Vec::new();
+                if cfg.server.udp {
+                    socks = crate::listener::bind_udp_group(*addr, udp_sockets).map_err(|e| format!("bind UDP {addr}: {e}"))?;
+                    if let Some(s) = socks.first() {
+                        port_addr = s.local_addr().map_err(|e| e.to_string())?;
+                    }
                 }
+                let tcp = if cfg.server.tcp {
+                    match crate::listener::bind_tcp(port_addr) {
+                        Ok(l) => Some(l),
+                        Err(e) if attempt < attempts && e.kind() == std::io::ErrorKind::AddrInUse => continue,
+                        Err(e) => return Err(format!("bind TCP {port_addr}: {e}")),
+                    }
+                } else {
+                    None
+                };
+                bound_pair = Some((port_addr, socks, tcp));
+                break;
             }
-            if cfg.server.tcp {
-                let l = crate::listener::bind_tcp(port_addr).map_err(|e| format!("bind TCP {port_addr}: {e}"))?;
+            let Some((mut port_addr, socks, tcp)) = bound_pair else { return Err(format!("bind {addr}: no free port")) };
+            for sock in socks {
+                let (sh, inf) = (Arc::clone(&shared), Arc::clone(&udp_inflight));
+                tasks.push(tokio::spawn(crate::listener::serve_udp(sh, Arc::new(sock), inf, rx.clone())));
+            }
+            if let Some(l) = tcp {
                 port_addr = l.local_addr().map_err(|e| e.to_string())?;
                 tasks.push(tokio::spawn(crate::listener::serve_tcp(Arc::clone(&shared), l, rx.clone())));
             }

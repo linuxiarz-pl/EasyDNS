@@ -28,6 +28,7 @@ zones:
     # transfer_tsig_key: xfr-key            # also require a TSIG key for transfers
     # notify_tsig_key: xfr-key              # sign NOTIFY
     # dnssec: { keys_dir: /etc/easydns/data/keys/example.com }   # see dnssec.md
+    # catalog_member: catalog.example       # provision it on secondaries (secondary.md)
 ```
 
 No key is needed: transfers are authorised by the secondaries' IP addresses. All
@@ -48,6 +49,33 @@ variants (with or without TSIG, hidden primary, BIND interop) are in
 * Transfer statistics: `GET /api/v1/zones/{zone}/transfers`, `easydns zones transfers <zone>`.
 * Queries are answered for everyone (`allow-query { any; }` is the default for
   authoritative data); recursion is a separate, ACL-restricted function.
+
+## Zone file extras: `$GENERATE`, DNAME
+
+`$GENERATE` (BIND syntax) is expanded when the zone is loaded:
+
+```
+$ORIGIN example.com.
+$GENERATE 1-100     host-$       A     192.0.2.$          ; host-1 … host-100
+$GENERATE 0-15/5    dhcp-${0,3,d} A    10.0.0.$           ; dhcp-000, dhcp-005, dhcp-010, dhcp-015
+$GENERATE 1-254     $.2.0.192.in-addr.arpa. PTR  host-$.example.com.
+$GENERATE 10-12     srv${-9,2,x}  CNAME s$                ; srv01 → s10 … (offset -9, width 2, hex)
+```
+
+Modifiers `${offset,width,base}` with base `d o x X n N`; at most 65 536 records per
+directive. A zone changed through the API or DDNS is written back expanded.
+
+DNAME (RFC 6672) redirects a whole subtree:
+
+```
+old         IN DNAME  new.example.com.
+www.new     IN A      192.0.2.9
+```
+
+`www.old.example.com A` is answered with the DNAME, a synthesised CNAME
+(`www.old → www.new`) and the A record; when the synthesised name would be longer than
+255 octets the answer is YXDOMAIN. The resolver follows DNAME chains and validates them
+in signed zones. Check: `easydig www.old.example.com A`.
 
 ## Dynamic updates (RFC 2136)
 

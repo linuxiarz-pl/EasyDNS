@@ -268,5 +268,5 @@ impl Validator {
 pub fn is_negative(a: &Answer) -> bool {
     a.rcode == ResponseCode::NXDomain
         || (a.rcode == ResponseCode::NoError
-            && a.answers.iter().all(|r| r.record_type() == RecordType::CNAME || r.record_type() == RecordType::RRSIG))
+            && a.answers.iter().all(|r| matches!(r.record_type(), RecordType::CNAME | RecordType::DNAME | RecordType::RRSIG)))
 }

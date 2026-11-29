@@ -46,10 +46,15 @@ rndc zonestatus example.com                      # type, serial, files, signing
 | `forward first;` | `resolution: { default: forwardthenrecursive }` |
 | `zone "corp" { type forward; forwarders { 10.0.0.53; }; };` | `forward_zones: [ { domain: corp, upstreams: ["10.0.0.53"] } ]` |
 | `dnssec-validation auto;` | `recursion.dnssec_validation: true` (built-in IANA root anchors) |
-| `trust-anchors { … initial-ds …; };` | `recursion.trust_anchors: file` with DS/DNSKEY records (static; no RFC 5011) |
+| `trust-anchors { … initial-key …; };` | `recursion.trust_anchors: file` with DNSKEY records, updated by RFC 5011 (`recursion.rfc5011`, default on); DS anchors stay static |
 | `view "lan" { match-clients { lan; }; zone … };` | `resolution.views: [ { name: lan, clients: ["acl:lan"] } ]` + `zones[].views: [lan]` |
-| `response-policy { zone "rpz"; };` | `policy.blocklists` (convert the RPZ, see below) |
-| `rate-limit { responses-per-second 10; };` | `rate_limit` (per client, not per response) |
+| `response-policy { zone "rpz"; };` | `policy.rpz: [ { zone: rpz } ]` (section 8) |
+| `rate-limit { responses-per-second 10; slip 2; };` | `rate_limit.responses: { enabled: true, responses_per_second: 10, slip: 2 }` |
+| `allow-update-forwarding { … };` (secondary) | `allow_update_forwarding: [...]` |
+| `dnssec-policy { keys { zsk lifetime P90D; … }; nsec3param; };` | `dnssec: { zsk_lifetime: 90d, denial: nsec3 }` |
+| `catalog-zones { zone "cat" … };` | secondary zone with `catalog: consumer` ([secondary.md](secondary.md)) |
+| `$GENERATE`, DNAME in zone files | supported as is |
+| DoT/DoH/DoQ listeners (`tls`, `http`, `listen-on tls … http …`) | `tls.dot_listen`, `doh_listen`, `doq_listen`, `doh3_listen` ([secure-dns.md](secure-dns.md)) |
 | `statistics-channels` | `metrics.listen` (Prometheus) + `GET /api/v1/stats` |
 | `controls` / `rndc` | REST API on loopback + `easydns` (table below) |
 | `version "none";` | default: `version.bind` is REFUSED unless `server.identity` is set |
@@ -161,7 +166,9 @@ BIND private keys (`K*.private`) cannot be imported. Options:
   4. switch serving to EasyDNS with `dnssec:` enabled (it signs with its key only), and
      verify with `easydnssec www.Z`;
   5. after the DNSKEY TTL, remove the old DS at the parent.
-  A zone using NSEC3 in BIND will use NSEC after the switch (NSEC3 signing is not available).
+  A zone using NSEC3 in BIND keeps NSEC3 with `dnssec: { denial: nsec3 }` (parameters per
+  RFC 9276: 0 extra iterations, no salt); BIND's `dnssec-policy` key lifetimes map to
+  `zsk_lifetime` / `ksk_lifetime` ([dnssec.md](dnssec.md#automated-key-rollover-zsk-ksk-cds)).
 * **C. Unsign and re-sign** (simplest, short insecure window): remove the DS at the
   parent, wait the DS TTL, switch to EasyDNS signing, publish the new DS.
 
@@ -169,9 +176,11 @@ BIND private keys (`K*.private`) cannot be imported. Options:
 
 Each BIND `view` becomes a `resolution.views` entry (same order; first match wins) and
 each zone inside a view gets `views: [name]`; the same zone name may be defined once per
-view with different files. Recursion and forwarding settings are global in EasyDNS: if
-BIND views differed in `recursion`/`forwarders`, use `recursion.allowed_clients` and
-`forward_zones[].clients` to reproduce the difference.
+view with different files. `recursion`, `forwarders` and `type forward` zones of a BIND view
+become `recursion`, `upstreams`/`resolution` and `forward_zones` of the EasyDNS view
+(example in [hybrid.md](hybrid.md#views-split-horizon)). A `named.conf` with `view`
+statements cannot be included directly (`check-config` reports an error) – translate the
+views and include the zone statements without them.
 
 ## 7. Dynamic DNS (DHCP, ACME, nsupdate)
 

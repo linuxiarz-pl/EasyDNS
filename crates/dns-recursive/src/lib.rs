@@ -373,6 +373,16 @@ impl Resolver {
                     .filter(|d| d.record_type() == RecordType::DNAME)
                     .any(|d| matches!(dns_core::dname::synthesize(&r.name, d), Ok(Some(s)) if s.data == r.data))
         };
+        // the end of the CNAME/DNAME chain, including CNAMEs synthesised from a DNAME
+        let last = a
+            .answers
+            .iter()
+            .filter_map(|r| match &r.data {
+                RData::CNAME(c) => Some(c.0.clone()),
+                _ => None,
+            })
+            .next_back()
+            .unwrap_or_else(|| qname.clone());
         let filtered;
         let a = if a.answers.iter().any(&synthesized) {
             let mut c = a.clone();
@@ -422,15 +432,6 @@ impl Resolver {
             return (sec, None);
         }
         // negative answer: SOA + NSEC/NSEC3 proof from the zone of the last name in the chain
-        let last = a
-            .answers
-            .iter()
-            .filter_map(|r| match &r.data {
-                RData::CNAME(c) => Some(c.0.clone()),
-                _ => None,
-            })
-            .next_back()
-            .unwrap_or_else(|| qname.clone());
         let zone = match a.authority.iter().filter_map(dns_core::dnssec::rrsig_info).find(|(_, t, _)| *t == RecordType::SOA) {
             Some((s, _, _)) => s,
             None => match a.authority.iter().find(|r| r.record_type() == RecordType::SOA) {
