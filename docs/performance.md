@@ -1,9 +1,54 @@
 # Performance: EasyDNS vs BIND 9 (estimates and measurements)
 
-> **These are estimates, not benchmark results.** Only one EasyDNS figure below was
-> measured; all BIND figures come from ISC's published Perflab results, and the comparison
-> is derived from the architecture of both servers. Measure on your own hardware before
-> sizing production (see "How to measure").
+> The first section has **measurements of both servers on the same machine** (0.1.3,
+> one server core). Everything after it is older material: single EasyDNS measurements
+> and estimates derived from ISC's published Perflab results. Measure on your own hardware
+> before sizing production (see "How to measure").
+
+## Measured: EasyDNS 0.1.3 vs BIND 9.18 on the same machine
+
+Setup: 2-vCPU VM (Intel Xeon @ 2.30 GHz, kernel 6.18), BIND 9.18.39 (Ubuntu 24.04 package),
+EasyDNS 0.1.3 release build. Each server pinned to **one core** (`taskset`, BIND `-n 1`,
+EasyDNS `udp_sockets: 1`), `dnsperf` pinned to the other core, 100 clients, up to 1 000
+queries in flight, 15–20 s per run, UDP over loopback. Same zone files; BIND with
+`minimal-responses yes`. Ranges are from three runs (`scripts/bench-vs-bind.sh` once,
+`scripts/bench-scenarios.sh` twice).
+
+| Scenario | BIND 9.18 | EasyDNS 0.1.3 | EasyDNS / BIND |
+|---|---|---|---|
+| Authoritative, 10 000 records, 80 % A / 10 % MX / 10 % NXDOMAIN | 173–194 k QPS | 270–302 k QPS | **≈ 1.5×** |
+| same, answer cache off (`answer_entries: 0`) | – | 247 k QPS | ≈ 1.3× |
+| Unique non-existent names (1 M random names, no answer reuse) | 160–169 k QPS | 173–190 k QPS | ≈ 1.1× |
+| Signed zone (NSEC3, ECDSA P-256), DO=1, 80 % A / 20 % NXDOMAIN | 108–121 k QPS | 124–143 k QPS | ≈ 1.15× |
+| Forwarder answering from its cache (1 000 names) | 180–212 k QPS | 296–349 k QPS | **≈ 1.6×** |
+| Round trip with one query in flight (no queueing) | 38–40 µs | 33–36 µs | similar |
+| Lost queries at saturation | 0.08–0.15 % | 0 % | – |
+| Average latency **at saturation** | 0.9–1.7 ms | 1.8–8 ms | BIND lower |
+| Memory, two 10 000-record zones (one signed) | 53 MB | 141–153 MB | **BIND ≈ 3× less** |
+| Memory, forwarder | 38–39 MB | 23–24 MB | EasyDNS less |
+| Zone of 1 000 000 records (500 000 names, A + TXT): load until first answer | 1.1–2.5 s | 10 s | **BIND ≈ 4–9× faster** |
+| same: resident memory | 311 MB | 1.35–1.6 GB | **BIND ≈ 4–5× less** |
+
+How to read it:
+
+* **Throughput per core**: EasyDNS answers more queries per second than BIND 9.18 in every
+  query workload measured here – most for repeated questions (encoded-answer cache) and
+  forwarding from the cache, least for unique names and signed answers, where both do
+  the full lookup.
+* **Latency at saturation is a queueing effect**, not slower answers: with 1 000 queries in
+  flight EasyDNS keeps every query (0 % lost) in its socket buffers and in-flight queue,
+  BIND drops a few and keeps shorter queues. Below saturation (one query in flight) both
+  answer in ~35–40 µs including the generator. If you prefer dropping to queueing, lower
+  `server.max_inflight`.
+* **Memory and loading of large or signed zones are EasyDNS's weak point.** A signed zone
+  takes about 17× the size of its zone file in memory (10 000 records signed with NSEC3:
+  ~90 MB); a million-record zone needs ~1.6 kB per record and 10 s to load. Compact zone
+  storage is planned (README roadmap); until then size memory for it, or keep very large
+  zones on BIND/Knot and use EasyDNS for the rest.
+* **Limits of this test**: one server core, a VM, loopback (no NIC, no interrupts on
+  other cores), BIND **9.18** (9.20 is 4–7 % faster for authoritative traffic according to
+  ISC), dnsperf sharing the host. Scaling to 8+ cores was not measured – run
+  `scripts/bench-vs-bind.sh --cores 8` on real hardware before relying on the ratios.
 
 ## Reference points
 
@@ -166,8 +211,8 @@ gap instead of one per name; the rest is answered from validated proofs at cache
 | Recursive, **cache miss** | latency similar (dominated by network RTT); EasyDNS sends more upstream queries (0.1.0: ~10–30 %; coalescing removes duplicates for identical concurrent questions, RFC 8198 removes most queries for non-existent names in signed zones) | simpler server selection; coalescing covers whole client questions, not the resolver's internal NS-address lookups |
 | DNSSEC validation | similar per-signature cost (ring); EasyDNS caches zone key states 300 s | key cache with fixed TTL |
 | Zone transfers (AXFR/IXFR) | comparable for small and medium zones | 16 KiB messages, journal-based IXFR on both sides |
-| Large zones (≥ 1 M records): load time | EasyDNS ~1.5–3× slower (14 s per million records measured, 0.1.3) | text parser + per-record allocation |
-| Large zones: memory | EasyDNS several times BIND (~1.6 kB/record measured vs ≈ 150–250 B) | `Record` objects with owned names in hash maps (BIND 9.20: qp-trie) |
+| Large zones (≥ 1 M records): load time | **measured** (above): BIND 9.18 1.1–2.5 s, EasyDNS 10 s | text parser + per-record allocation |
+| Large zones: memory | **measured** (above): BIND 311 MB, EasyDNS 1.35–1.6 GB for 1 M records | `Record` objects with owned names in hash maps (BIND: RBT / qp-trie in 9.20) |
 | Idle memory | EasyDNS ~10–20 MB, BIND ~30–80 MB | small runtime, no preallocated pools |
 | DoT | comparable per connection | rustls; TCP_NODELAY fixed (0.1.1: new connection 44 ms → 0.5 ms on loopback) |
 | DoH | comparable (0.1.1) | HTTP/2 multiplexing like BIND; 0.1.0 had HTTP/1.1 only |
@@ -180,9 +225,10 @@ Done: SO_REUSEPORT socket group, sharded cache and rate limiter, query coalescin
 (round 1); encoded-answer cache with UDP fast path, batched UDP on Linux, resolver
 prefetch (round 2); cache-miss fast path, chunked zone loading, RFC 8198 (round 3).
 
-1. Measure on 8–32 cores with `scripts/bench-vs-bind.sh` and update the tables above.
-2. Fuzz the fast path (`fuzz/`) as part of the 0.1.4 campaign.
-3. Compact zone storage (wire format or trie) to cut resident memory of large zones.
+1. Memory of signed and large zones (17× the zone file for signed zones, ~1.6 kB per
+   record for large ones) and load time of large zones – the measured gap to BIND.
+2. Measure on 8–32 cores with `scripts/bench-vs-bind.sh` and update the tables above.
+3. Fuzz the fast path (`fuzz/`) as part of the 0.1.4 campaign.
 4. Resolver: coalescing of internal lookups (NS addresses, DNSKEY/DS).
 
 ## How to measure
@@ -191,6 +237,9 @@ Automated comparison on one machine (needs `dnsperf`, `bind9`, a release build):
 ```bash
 scripts/bench-vs-bind.sh --cores 8 --duration 30 --clients 200
 # → bench-results/bench-<date>.md: BIND / EasyDNS / EasyDNS without answer cache
+scripts/bench-scenarios.sh --cores 1 --duration 15
+# → bench-results/scenarios-<date>.md: mix, latency, unique names, signed zone (DO=1),
+#   forwarder cache hits, 1 M-record zone load time and memory
 ```
 Server CPU time per query (works on small machines, where the generator competes for
 CPUs): compare `utime+stime` from `/proc/<pid>/stat` before and after a run.

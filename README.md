@@ -238,15 +238,22 @@ Every item of the previous roadmap except the API and benchmark items below – 
 * **performance**: allocation-free fast path for authoritative UDP queries (≈ 45 % less CPU
   per query on a cache miss), zone loading in chunks (1 M records: 14 s instead of 20 s,
   half the peak memory while parsing), aggressive NSEC/NSEC3 in the resolver (RFC 8198)
+* **measured against BIND 9.18** on the same machine: 1.1–1.6× BIND's queries per second
+  per core; memory and loading of large or signed zones are worse
+  ([performance.md](docs/performance.md#measured-easydns-013-vs-bind-918-on-the-same-machine));
+  first interoperability runs with BIND ([testing.md](docs/testing.md))
 
-### 0.1.4 – verification
+### 0.1.4 – verification and memory
 
-The goal of this release is evidence, not features:
+The goal of this release is evidence, plus the one measured weakness:
 
-* run `scripts/bench-vs-bind.sh` on 8+ cores and replace the estimates in
-  [performance.md](docs/performance.md) with measurements
-* interoperability runs: BIND/Knot primary → EasyDNS secondary and back (AXFR, IXFR,
-  NOTIFY, TSIG, signed zones, UPDATE forwarding, catalog zones)
+* memory of signed zones (now ~17× the zone file) and of very large zones, load time of
+  large zones – the gap to BIND measured in 0.1.3
+* run `scripts/bench-vs-bind.sh` and `bench-scenarios.sh` on 8+ cores (0.1.3 measured one
+  core against BIND 9.18) and against BIND 9.20
+* remaining interoperability: Knot, BIND 9.20, BIND-signed zones served by an EasyDNS
+  secondary, catalog zones with BIND as producer (0.1.3 covered EasyDNS → BIND transfers,
+  catalog consumer, UPDATE forwarding to BIND, validation of BIND-signed zones)
 * validating resolver on the real Internet (DNSSEC test domains, broken chains, NSEC3 zones,
   RFC 8198 synthesis), `scripts/e2e.sh` against `dig`/`host`/`nslookup`
 * a 72-hour soak test and a `cargo fuzz` campaign (new parsers: QUIC framing, RPZ,

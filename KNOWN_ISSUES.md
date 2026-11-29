@@ -11,7 +11,9 @@ Items that are **not** implemented are listed explicitly; none of them is faked 
   ignore them; every member is provisioned with the consumer's template.
 - **DNSSEC algorithm rollover** – key rollover within one algorithm is automated; changing
   the algorithm is a manual procedure (docs/dnssec.md).
-- **Compact zone storage** – very large zones need ~1.6 kB of memory per record.
+- **Compact zone storage** – very large zones need ~1.6 kB of memory per record (1 M
+  records: 1.35–1.6 GB and 10 s to load; BIND 9.18: 311 MB, 1–2.5 s), and a signed zone takes
+  about 17× the size of its zone file in memory (docs/performance.md).
 - `update_policy` rule types for Kerberos/GSS identities (`krb5-*`, `ms-*`), `tcp-self`,
   `6to4-self`, `external` – reported as configuration errors.
 - BIND `view` statements in included `named.conf` files – an error; translate views to

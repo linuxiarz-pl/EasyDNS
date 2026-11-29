@@ -50,3 +50,30 @@ upstream query and that every socket of the UDP group answers.
 
 10k/50k QPS targets are reached for authoritative traffic on this hardware; 100k+ and
 long-running soak tests (leaks, task/FD growth) have not been run yet – see KNOWN_ISSUES.md.
+
+## Interoperability with BIND and independent clients (0.1.3)
+
+Run by hand on one machine (BIND 9.18.39, dig/nsupdate/dnssec-verify from bind9-utils,
+kdig 3.3 from Knot) against the 0.1.3 release build; all on loopback.
+
+| Area | Test | Result |
+|---|---|---|
+| Catalog zones | EasyDNS producer → **BIND 9.18 `catalog-zones` consumer** | BIND added the member zone by itself and transferred it (AXFR, 467 records incl. NSEC3 + RRSIG) |
+| NSEC3 signing (CSK, ECDSA P-256) | AXFR of the zone **from BIND's copy**, `dnssec-verify -z` | zone fully signed (`-z` because EasyDNS uses one CSK by default) |
+| Split KSK/ZSK (Ed25519, NSEC) | `dnssec-verify` without options | zone fully signed, 1 KSK + 1 ZSK |
+| `$GENERATE` (`$`, `${0,3,d}`, `${-9,2,x}`) and DNAME | queries to the BIND secondary | expected data (`host-42` → 192.0.2.42, `dhcp-010`, `srv01` → `s10`, `srv03` → `s12`); DNAME + synthesised CNAME + target |
+| UPDATE forwarding | `nsupdate` → EasyDNS secondary → **BIND primary** (IP ACL, then TSIG key unknown to the secondary) | applied at BIND, change back on the secondary by IXFR; unsigned update refused by BIND and the refusal relayed |
+| DoT / DoQ / DoH | **kdig** `+tls`, `+quic`, `+https` | answers on all three |
+| DoH3 | `edoh --http3`; HTTP/2 answer carries `Alt-Svc: h3=":8443"` | answer over HTTP/3 |
+| Upstream pinning | forwarder with `quic://…;pin-sha256=` and `h3://…;pin-sha256=` | correct pin: answers over QUIC and HTTP/3; wrong pin: SERVFAIL |
+| RPZ | QNAME, wildcard (`CNAME *.`), local data, `rpz-passthru`, response-IP (`32.9.2.0.192.rpz-ip`) | NXDOMAIN / NODATA / rewritten A / passed / NXDOMAIN after resolution |
+| Per-type policy | `block_types: [HINFO]` | HINFO blocked, A unaffected |
+| Response RRL | dnsperf, one name, 2 000 QPS, `responses_per_second: 5`, `slip: 2` | ~50 % of the excess dropped, ~50 % TC=1 (BIND behaviour); loopback is exempt by default |
+| Persistent cache | stop (SIGTERM) and start | `cache snapshot loaded: 4 entries`, TTLs reduced by the downtime |
+| Backup | `backup create / verify / restore` after corrupting a zone file | zone restored, previous state saved, server reloaded |
+| Validating resolver | hierarchy **signed by BIND** (`dnssec-signzone`; root NSEC, TLD and zone NSEC3, one zone NSEC, one unsigned) | secure answers, NXDOMAIN, NODATA, wildcard, DS, insecure delegation as expected; **DNAME → NXDOMAIN was SERVFAIL – fixed in 0.1.3**, regression test added |
+| RFC 8198 | 200 random names per zone against the BIND-signed zones | NSEC zone: 0 upstream queries; NSEC3 zone (4 names): 18 upstream queries, 194 answers synthesised |
+
+Found and fixed on the way: the DNAME validation bug above, and a race in tests where a
+server listening on port 0 could not get the same TCP port as its UDP port while other tests
+ran in parallel (`Address already in use`, seen in a CI builder).

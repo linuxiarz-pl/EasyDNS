@@ -64,6 +64,14 @@ that change behaviour.
 ### Fixed
 
 - `dns_recursion_queries_sent_total` was always 0; it now reports the resolver's counter.
+- Validating resolver: a DNAME (or CNAME) chain ending in NXDOMAIN or NODATA in a signed zone was SERVFAIL – the denial proof was checked for the query name instead of the chain target. Found against a BIND-signed NSEC3 zone.
+- `listen: x:0` (tests): when the UDP port number was taken for TCP by another process, start-up failed with "Address already in use"; another port is tried now.
+- `rust-version` is 1.88, the version the dependencies already required.
+
+### Tested
+
+- Interoperability with BIND 9.18 and kdig (catalog zones, NSEC3/split-key signing checked by `dnssec-verify`, UPDATE forwarding, DoT/DoQ/DoH, validation of a BIND-signed hierarchy, RFC 8198): `docs/testing.md`.
+- Performance against BIND 9.18 on the same machine (one core each): 1.1–1.6× BIND's throughput for query workloads; large and signed zones use 3–5× more memory and a 1 M-record zone loads 4–9× slower: `docs/performance.md`. New `scripts/bench-scenarios.sh`.
 
 ## [0.1.2]
 
