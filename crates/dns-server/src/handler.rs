@@ -278,7 +278,6 @@ async fn handle_inner(
 ) -> Reply {
     // Authoritative fast path: no Message decode/encode for plain queries to local zones.
     let decision = if transport == Transport::Udp { rl.unwrap_or_else(|| rt.ratelimit.check(client.ip())) } else { RateDecision::Allow };
-    let rl = Some(decision);
     if decision == RateDecision::Allow
         && let Some(p) = crate::fastpath::parse(raw)
     {
@@ -306,7 +305,7 @@ async fn handle_inner(
         return Reply::None;
     }
     if transport == Transport::Udp {
-        match rl.unwrap_or_else(|| rt.ratelimit.check(client.ip())) {
+        match decision {
             RateDecision::Allow => {}
             RateDecision::Slip => {
                 shared.metrics.rate_limited.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

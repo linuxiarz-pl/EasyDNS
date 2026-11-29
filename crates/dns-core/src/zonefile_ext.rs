@@ -293,6 +293,11 @@ pub fn extract(text: &str, origin: &Name, default_ttl: u32) -> CoreResult<(Strin
                 }
                 _ => {}
             }
+            if first == "$ORIGIN" {
+                // absolute, so the text can be parsed in independent chunks
+                pass.push_str(&format!("$ORIGIN {origin}\n"));
+                continue;
+            }
             pass.push_str(&toks.join(" "));
             pass.push('\n');
             continue;

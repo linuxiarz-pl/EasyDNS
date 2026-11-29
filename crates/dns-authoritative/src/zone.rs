@@ -18,9 +18,50 @@ impl RRset {
     }
 }
 
+/// RRsets of one name. Names rarely have more than a few types, so a short vector is
+/// smaller and faster than a hash map (compact storage for large zones).
+#[derive(Debug, Clone, Default)]
+struct TypeMap(Vec<RRset>);
+
+impl TypeMap {
+    fn get(&self, t: &RecordType) -> Option<&RRset> {
+        self.0.iter().find(|s| s.rtype == *t)
+    }
+    fn get_or_insert(&mut self, t: RecordType) -> &mut RRset {
+        match self.0.iter().position(|s| s.rtype == t) {
+            Some(i) => &mut self.0[i],
+            None => {
+                self.0.push(RRset { rtype: t, records: Vec::new(), rrsigs: Vec::new() });
+                let last = self.0.len() - 1;
+                &mut self.0[last]
+            }
+        }
+    }
+    fn iter(&self) -> impl Iterator<Item = (&RecordType, &RRset)> {
+        self.0.iter().map(|s| (&s.rtype, s))
+    }
+    fn keys(&self) -> impl Iterator<Item = &RecordType> {
+        self.0.iter().map(|s| &s.rtype)
+    }
+    fn values(&self) -> impl Iterator<Item = &RRset> {
+        self.0.iter()
+    }
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut RRset> {
+        self.0.iter_mut()
+    }
+}
+
+impl<'a> IntoIterator for &'a TypeMap {
+    type Item = (&'a RecordType, &'a RRset);
+    type IntoIter = Box<dyn Iterator<Item = (&'a RecordType, &'a RRset)> + 'a>;
+    fn into_iter(self) -> Self::IntoIter {
+        Box::new(self.iter())
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct Node {
-    rrsets: HashMap<RecordType, RRset>,
+    rrsets: TypeMap,
 }
 
 /// Errors that make a zone unloadable.
@@ -54,8 +95,8 @@ pub struct Zone {
     origin: Name,
     origin_lower: LowerName,
     nodes: HashMap<LowerName, Node>,
-    /// All existing names including empty non-terminals.
-    names: HashSet<LowerName>,
+    /// Empty non-terminals (names that exist only because something exists below them).
+    ents: HashSet<LowerName>,
     soa: Record,
     count: usize,
     /// Owners of NSEC records (canonical order) – non-empty for NSEC-signed zones.
@@ -114,7 +155,8 @@ impl Zone {
         let mut nodes: HashMap<LowerName, Node> = HashMap::new();
         let mut soa: Option<Record> = None;
         let mut count = 0;
-        let mut seen: HashSet<(LowerName, RecordType, String)> = HashSet::new();
+        // rendered RDATA of large RRsets only (duplicate check without quadratic scans)
+        let mut big: HashMap<(LowerName, RecordType, bool), HashSet<String>> = HashMap::new();
         for r in records {
             if r.dns_class != DNSClass::IN {
                 return Err(ZoneError::BadClass(r.dns_class.to_string(), r.name.to_string()));
@@ -137,11 +179,7 @@ impl Zone {
                 }
                 soa = Some(r.clone());
             }
-            // de-duplicate identical RRs (RFC 2181 §5)
-            if !seen.insert((lname.clone(), rtype, r.data.to_string())) {
-                continue;
-            }
-            let node = nodes.entry(lname).or_default();
+            let node = nodes.entry(lname.clone()).or_default();
             let set_type = if rtype == RecordType::RRSIG {
                 match &r.data {
                     RData::DNSSEC(dns_core::proto::dnssec::rdata::DNSSECRData::RRSIG(sig)) => sig.input().type_covered,
@@ -150,7 +188,20 @@ impl Zone {
             } else {
                 rtype
             };
-            let set = node.rrsets.entry(set_type).or_insert_with(|| RRset { rtype: set_type, records: Vec::new(), rrsigs: Vec::new() });
+            let set = node.rrsets.get_or_insert(set_type);
+            // de-duplicate identical RRs (RFC 2181 §5); RRsets are small, so a scan is
+            // cheaper than a zone-wide set of rendered RDATA
+            let is_sig = rtype == RecordType::RRSIG;
+            let list = if is_sig { &set.rrsigs } else { &set.records };
+            let dup = if list.len() < 64 {
+                list.iter().any(|x| x.data == r.data)
+            } else {
+                let seen = big.entry((lname, set_type, is_sig)).or_insert_with(|| list.iter().map(|x| x.data.to_string()).collect());
+                !seen.insert(r.data.to_string())
+            };
+            if dup {
+                continue;
+            }
             if rtype == RecordType::RRSIG {
                 set.rrsigs.push(r);
             } else {
@@ -176,22 +227,26 @@ impl Zone {
                 }
             }
         }
-        // normalise RRset TTLs (RFC 2181 §5.2): use the minimum
+        // normalise RRset TTLs (RFC 2181 §5.2): use the minimum; drop spare capacity
         for node in nodes.values_mut() {
+            node.rrsets.0.shrink_to_fit();
             for set in node.rrsets.values_mut() {
                 let ttl = set.ttl();
                 for r in &mut set.records {
                     r.ttl = ttl;
                 }
+                set.records.shrink_to_fit();
+                set.rrsigs.shrink_to_fit();
             }
         }
-        let mut names = HashSet::new();
+        nodes.shrink_to_fit();
+        let mut ents = HashSet::new();
         for n in nodes.keys() {
-            let mut cur: Name = n.into();
-            loop {
+            let mut cur: Name = Name::from(n).base_name();
+            while cur.num_labels() > origin.num_labels() {
                 let l = LowerName::new(&cur);
-                if !names.insert(l.clone()) || l == origin_lower {
-                    break;
+                if nodes.contains_key(&l) || !ents.insert(l) {
+                    break; // the rest of the chain is known
                 }
                 cur = cur.base_name();
             }
@@ -211,7 +266,7 @@ impl Zone {
                 has_dname = true;
             }
         }
-        Ok(Self { origin, origin_lower, nodes, names, soa, count, nsec_names, nsec3, has_dname })
+        Ok(Self { origin, origin_lower, nodes, ents, soa, count, nsec_names, nsec3, has_dname })
     }
 
     fn nsec3_index(nodes: &HashMap<LowerName, Node>, origin: &LowerName) -> Option<Nsec3Index> {
@@ -408,7 +463,7 @@ impl Zone {
 
     fn closest_encloser(&self, name: &Name) -> Name {
         let mut ce = name.base_name();
-        while !self.names.contains(&LowerName::new(&ce)) && ce.num_labels() > self.origin.num_labels() {
+        while !self.name_exists(&LowerName::new(&ce)) && ce.num_labels() > self.origin.num_labels() {
             ce = ce.base_name();
         }
         if ce.num_labels() < self.origin.num_labels() { self.origin.clone() } else { ce }
@@ -445,7 +500,7 @@ impl Zone {
 
     /// Does the name exist (including empty non-terminals)?
     pub fn name_exists(&self, name: &LowerName) -> bool {
-        self.names.contains(name)
+        self.nodes.contains_key(name) || self.ents.contains(name)
     }
 
     fn find_cut(&self, qname: &LowerName) -> Option<(LowerName, &RRset)> {
@@ -562,7 +617,7 @@ impl Zone {
             }
             let (node, synth_owner) = if let Some(n) = self.nodes.get(&lq) {
                 (Some(n), None)
-            } else if self.names.contains(&lq) {
+            } else if self.ents.contains(&lq) {
                 // empty non-terminal
                 let proof = if proofs { self.deny_ent(&current) } else { Vec::new() };
                 return negative(answers, proof, false);

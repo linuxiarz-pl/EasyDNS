@@ -14,6 +14,9 @@ use crate::{CoreError, CoreResult};
 /// Default TTL used when a zone file lacks `$TTL`.
 pub const DEFAULT_TTL: u32 = 3600;
 
+/// Records parsed per chunk (bounds the parser's temporary memory).
+const PARSE_CHUNK_LINES: usize = 20_000;
+
 /// Maximum accepted zone file size (bytes) to protect against resource exhaustion.
 pub const MAX_ZONE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -27,20 +30,43 @@ pub fn parse_str(text: &str, origin: &Name, path: Option<&Path>) -> CoreResult<V
     let text: &str = &text;
     let (pass, extra) = crate::zonefile_ext::extract(text, origin, DEFAULT_TTL)
         .map_err(|e| CoreError::ZoneFile(format!("{}: {e}", path.map(|p| p.display().to_string()).unwrap_or_else(|| "<text>".into()))))?;
-    let text = format!("$TTL {DEFAULT_TTL}\n$ORIGIN {origin}\n{pass}");
-    let parser = Parser::new(text.as_str(), path.map(Path::to_path_buf), Some(origin.clone()));
-    let (_origin, sets) = parser
-        .parse()
-        .map_err(|e| CoreError::ZoneFile(format!("{}: {e}", path.map(|p| p.display().to_string()).unwrap_or_else(|| "<text>".into()))))?;
+    // Every pre-processed line carries its owner, TTL and class and `$ORIGIN` lines are
+    // absolute, so the text is parsed in chunks: the parser's intermediate structures
+    // (several copies of every name) then exist for one chunk at a time, not for the
+    // whole zone – this bounds peak memory for large zones.
     let mut out = extra;
-    for (_k, set) in sets {
-        for r in set.records_without_rrsigs() {
-            out.push(r.clone());
+    let mut cur_origin = origin.to_string();
+    let mut chunk = String::with_capacity(1 << 20);
+    let mut lines = 0usize;
+    let flush = |chunk: &mut String, start_origin: &str, out: &mut Vec<Record>| -> CoreResult<()> {
+        if chunk.is_empty() {
+            return Ok(());
         }
-        for r in set.rrsigs() {
-            out.push(r.clone());
+        let text = format!("$TTL {DEFAULT_TTL}\n$ORIGIN {start_origin}\n{chunk}");
+        let parser = Parser::new(text.as_str(), path.map(Path::to_path_buf), Some(origin.clone()));
+        let (_origin, sets) = parser.parse().map_err(|e| CoreError::ZoneFile(format!("{}: {e}", where_())))?;
+        for (_k, set) in sets {
+            out.extend(set); // records and their RRSIGs, moved (no copies)
+        }
+        chunk.clear();
+        Ok(())
+    };
+    let mut chunk_origin = cur_origin.clone();
+    for line in pass.lines() {
+        if let Some(o) = line.strip_prefix("$ORIGIN ") {
+            cur_origin = o.trim().to_string();
+        }
+        chunk.push_str(line);
+        chunk.push('\n');
+        lines += 1;
+        if lines >= PARSE_CHUNK_LINES {
+            flush(&mut chunk, &chunk_origin, &mut out)?;
+            chunk_origin = cur_origin.clone();
+            lines = 0;
         }
     }
+    flush(&mut chunk, &chunk_origin, &mut out)?;
+    out.shrink_to_fit();
     Ok(out)
 }
 
