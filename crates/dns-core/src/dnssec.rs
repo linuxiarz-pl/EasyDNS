@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use data_encoding::{BASE32_DNSSEC, BASE64};
 use hickory_proto::dnssec::crypto::{EcdsaSigningKey, Ed25519SigningKey};
 use hickory_proto::dnssec::rdata::{DNSKEY, DNSSECRData, DS, NSEC, NSEC3, RRSIG, SigInput};
-use hickory_proto::dnssec::{Algorithm, DigestType, Nsec3HashAlgorithm, SigningKey, TBS, Verifier};
+use hickory_proto::dnssec::{Algorithm, DigestType, Nsec3HashAlgorithm, PublicKey as _, SigningKey, TBS, Verifier};
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, SerialNumber};
 use rustls::pki_types::PrivatePkcs8KeyDer;
 
@@ -20,6 +20,8 @@ pub enum KeyAlgorithm {
     Ed25519,
     Ecdsap256,
     Ecdsap384,
+    /// Algorithm 16 (RFC 8080); not every resolver validates it yet.
+    Ed448,
 }
 
 impl KeyAlgorithm {
@@ -28,6 +30,7 @@ impl KeyAlgorithm {
             KeyAlgorithm::Ed25519 => Algorithm::ED25519,
             KeyAlgorithm::Ecdsap256 => Algorithm::ECDSAP256SHA256,
             KeyAlgorithm::Ecdsap384 => Algorithm::ECDSAP384SHA384,
+            KeyAlgorithm::Ed448 => crate::ed448::algorithm(),
         }
     }
 }
@@ -50,6 +53,7 @@ fn signer(alg: KeyAlgorithm, pkcs8: &[u8]) -> CoreResult<Box<dyn SigningKey>> {
     let der = PrivatePkcs8KeyDer::from(pkcs8.to_vec());
     let k: Box<dyn SigningKey> = match alg {
         KeyAlgorithm::Ed25519 => Box::new(Ed25519SigningKey::from_pkcs8(&der).map_err(|e| CoreError::Invalid(e.to_string()))?),
+        KeyAlgorithm::Ed448 => Box::new(crate::ed448::Ed448Key::from_pkcs8(pkcs8)?),
         a => Box::new(EcdsaSigningKey::from_pkcs8(&der, a.dnssec()).map_err(|e| CoreError::Invalid(e.to_string()))?),
     };
     Ok(k)
@@ -58,6 +62,11 @@ fn signer(alg: KeyAlgorithm, pkcs8: &[u8]) -> CoreResult<Box<dyn SigningKey>> {
 impl ZoneKey {
     /// Generate a new key; returns the PKCS#8 private key bytes and the key.
     pub fn generate(alg: KeyAlgorithm, ksk: bool) -> CoreResult<(Vec<u8>, Self)> {
+        if alg == KeyAlgorithm::Ed448 {
+            let bytes = crate::ed448::generate_pkcs8()?;
+            let k = Self::from_pkcs8(alg, &bytes, ksk)?;
+            return Ok((bytes, k));
+        }
         let der = match alg {
             KeyAlgorithm::Ed25519 => Ed25519SigningKey::generate_pkcs8(),
             a => EcdsaSigningKey::generate_pkcs8(a.dnssec()),
@@ -179,6 +188,7 @@ pub fn rrsig_info(r: &Record) -> Option<(Name, RecordType, u16)> {
 /// Algorithms we can verify.
 pub fn algorithm_supported(a: Algorithm) -> bool {
     matches!(a, Algorithm::RSASHA256 | Algorithm::RSASHA512 | Algorithm::ECDSAP256SHA256 | Algorithm::ECDSAP384SHA384 | Algorithm::ED25519)
+        || a == crate::ed448::algorithm()
 }
 
 /// Verify that `rrset` is signed by one of `rrsigs` using one of `keys`, at time `now`.
@@ -243,6 +253,16 @@ fn verify_rrset_inner(
             let mut set: Vec<Record> = rrset.to_vec();
             for x in &mut set {
                 x.ttl = i.original_ttl;
+            }
+            if i.algorithm == crate::ed448::algorithm() {
+                // hickory cannot verify Ed448: build the signed data and check it here
+                let ok = TBS::from_input(owner, first.dns_class, i, set.iter())
+                    .is_ok_and(|tbs| crate::ed448::verify(k.public_key().public_bytes(), sig.sig(), tbs.as_ref()));
+                if ok {
+                    return Ok(i.key_tag);
+                }
+                errors.push(format!("Ed448 signature by key {} invalid", i.key_tag));
+                continue;
             }
             match k.verify_rrsig(owner, first.dns_class, sig, set.iter()) {
                 Ok(()) => return Ok(i.key_tag),

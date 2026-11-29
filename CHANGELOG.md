@@ -15,6 +15,10 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
 - **Automated DNSSEC key rollover**: `dnssec.zsk_lifetime` (pre-publication), `dnssec.ksk_lifetime` (double-KSK, also for CSKs), `propagation_delay`, `parent_ds_ttl`, `split_keys`; per-key timelines in `<zone>.<tag>.<role>.state`; old KSKs are removed only after the new DS is seen at `parental_agents` or confirmed with `easydns dnssec ds-seen`. Key states in `GET /api/v1/zones/{zone}` (`dnssec`).
 - **CDS/CDNSKEY** (RFC 7344) for the KSK the parent should trust (`dnssec.publish_cds`, default on).
 - **RFC 5011** automated trust anchor updates in the resolver (`recursion.rfc5011`, default on; `<data_dir>/managed-keys.json`).
+- **DNAME** (RFC 6672): zone files, API/AXFR, authoritative answers with a synthesised CNAME (YXDOMAIN when the result is too long), resolver chain following, DNSSEC validation of synthesised CNAMEs through the signed DNAME.
+- **`$GENERATE`** in zone files (BIND syntax incl. `${offset,width,base}` with `d o x X n N`; at most 65 536 records per directive).
+- **Ed448** (algorithm 16, RFC 8080): validation in the resolver and zone signing (`dnssec.algorithm: ed448`).
+- Zone files: CDS and CDNSKEY records are read back (needed for persisted signed zones).
 - **`easydns backup create | verify | restore | list`**: tar.gz archive with a SHA-256 manifest of the configuration and data directories (keys optional); restore validates paths, checksums and the configuration, saves the current state first and reloads the server.
 
 ## [0.1.2]

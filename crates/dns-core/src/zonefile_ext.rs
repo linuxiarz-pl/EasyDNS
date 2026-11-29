@@ -1,19 +1,19 @@
 //! Zone-file pre-processor for record types the hickory text parser does not accept:
-//! DNSKEY, CDNSKEY, RRSIG, NSEC, NSEC3, NSEC3PARAM and RFC 3597 generic syntax
+//! DNSKEY, CDNSKEY, RRSIG, NSEC, NSEC3, NSEC3PARAM, DNAME and RFC 3597 generic syntax
 //! (`TYPE65534 \# 3 abcdef`, or `\#` RDATA for any type).
 //!
 //! Every record line is re-emitted with an explicit owner so that removing a special
 //! line never changes which owner a following continuation line inherits.
 use data_encoding::{BASE32_DNSSEC, BASE64, HEXUPPER_PERMISSIVE};
 use hickory_proto::dnssec::rdata::{DNSKEY, DNSSECRData, NSEC, NSEC3, NSEC3PARAM, RRSIG, SigInput};
-use hickory_proto::dnssec::{Algorithm, Nsec3HashAlgorithm, PublicKeyBuf};
+use hickory_proto::dnssec::{Algorithm, Nsec3HashAlgorithm, PublicKey as _, PublicKeyBuf};
 use hickory_proto::rr::rdata::NULL;
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, SerialNumber};
 use hickory_proto::serialize::binary::{BinDecoder, Restrict};
 
 use crate::{CoreError, CoreResult};
 
-const SPECIAL: &[&str] = &["DNSKEY", "CDNSKEY", "RRSIG", "NSEC", "NSEC3", "NSEC3PARAM"];
+const SPECIAL: &[&str] = &["DNSKEY", "CDNSKEY", "RRSIG", "NSEC", "NSEC3", "NSEC3PARAM", "DNAME", "CDS"];
 
 /// Split text into logical lines: comments removed, parenthesised continuations joined.
 /// Returns (starts_with_whitespace, tokens) per line, keeping quoted strings intact.
@@ -179,6 +179,29 @@ fn special(rtype: &str, rd: &[String], origin: &Name) -> CoreResult<RData> {
     };
     let num = |s: &String| -> CoreResult<u32> { s.parse::<u32>().map_err(|_| CoreError::ZoneFile(format!("{rtype}: bad number '{s}'"))) };
     Ok(match rtype {
+        "DNAME" => {
+            need(1)?;
+            let t = if rd[0] == "@" {
+                origin.clone()
+            } else {
+                Name::parse(&rd[0], Some(origin)).map_err(|e| CoreError::ZoneFile(format!("DNAME: {e}")))?
+            };
+            return crate::dname::record(Name::root(), 0, &t).map(|r| r.data);
+        }
+        "CDS" => {
+            need(4)?;
+            let tag = num(&rd[0])? as u16;
+            let alg = parse_alg(&rd[1])?;
+            let dt = num(&rd[2])? as u8;
+            let digest = HEXUPPER_PERMISSIVE.decode(rd[3..].concat().as_bytes()).map_err(|_| CoreError::ZoneFile("CDS: bad hex".into()))?;
+            let alg = (alg != Algorithm::Unknown(0)).then_some(alg);
+            RData::DNSSEC(DNSSECRData::CDS(hickory_proto::dnssec::rdata::CDS::new(
+                tag,
+                alg,
+                hickory_proto::dnssec::DigestType::from(dt),
+                digest,
+            )))
+        }
         "DNSKEY" | "CDNSKEY" => {
             need(4)?;
             let flags = num(&rd[0])? as u16;
@@ -188,7 +211,10 @@ fn special(rtype: &str, rd: &[String], origin: &Name) -> CoreResult<RData> {
             if rtype == "DNSKEY" {
                 RData::DNSSEC(DNSSECRData::DNSKEY(k))
             } else {
-                return Err(CoreError::ZoneFile("CDNSKEY records are not supported in zone files".into()));
+                // RFC 8078 delete request: algorithm 0
+                let alg = (alg != Algorithm::Unknown(0)).then_some(alg);
+                let pk = k.public_key().public_bytes().to_vec();
+                RData::DNSSEC(DNSSECRData::CDNSKEY(hickory_proto::dnssec::rdata::CDNSKEY::with_flags(flags, alg, pk)))
             }
         }
         "RRSIG" => {

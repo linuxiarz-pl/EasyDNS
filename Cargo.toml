@@ -40,6 +40,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 webpki-roots = "1"
 rcgen = "0.14"
 ring = "0.17"
+ed448-goldilocks-plus = { version = "0.18", default-features = false, features = ["signing"] }
 tar = { version = "0.4", default-features = false }
 flate2 = "1"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }

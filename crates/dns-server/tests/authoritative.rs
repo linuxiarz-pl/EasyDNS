@@ -334,3 +334,51 @@ zones:
     assert_eq!(answers(&q(s, "host.example.net.", RecordType::A).await), vec!["A 192.0.2.7"]);
     h.shutdown().await;
 }
+
+/// DNAME (RFC 6672) answers with a synthesised CNAME; $GENERATE in zone files.
+#[tokio::test(flavor = "multi_thread")]
+async fn dname_and_generate() {
+    let dir = tmpdir("dname");
+    write(
+        &dir,
+        "z.zone",
+        "$TTL 300\n@ IN SOA ns hm 1 3600 600 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n\
+         old IN DNAME new\nwww.new IN A 192.0.2.80\nout IN DNAME xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.example.net.\n\
+         $GENERATE 1-20 host$ A 198.51.100.$\n$GENERATE 0-3 ${0,2,x}.rev PTR host$.example.test.\n",
+    );
+    let h = start(
+        &dir,
+        r#"
+server: { listen: ["127.0.0.1:0"], data_dir: data }
+api: { enabled: false }
+rate_limit: { enabled: false }
+zones: [ { name: example.test, type: primary, file: z.zone } ]
+"#,
+    )
+    .await;
+    let s = h.bound.dns[0];
+    // in-zone target: DNAME + synthesised CNAME + final answer
+    let m = q(s, "www.old.example.test.", RecordType::A).await;
+    assert!(m.metadata.authoritative);
+    let types: Vec<String> = m.answers.iter().map(|r| r.record_type().to_string()).collect();
+    assert_eq!(types, vec!["DNAME", "CNAME", "A"], "{m:?}");
+    assert_eq!(m.answers[1].data.to_string(), "www.new.example.test.");
+    assert_eq!(m.answers[1].ttl, 300);
+    // the DNAME owner itself is not redirected
+    let m = q(s, "old.example.test.", RecordType::DNAME).await;
+    assert_eq!(m.answers.len(), 1);
+    assert_eq!(dns_core::dname::target(&m.answers[0]).unwrap().to_string(), "new.example.test.");
+    // a name that does not exist below the target: NXDOMAIN with the chain
+    let m = q(s, "nope.old.example.test.", RecordType::A).await;
+    assert_eq!(m.metadata.response_code, ResponseCode::NXDomain);
+    assert_eq!(m.answers.len(), 2);
+    // too long after substitution: YXDOMAIN
+    let long = format!("{}.{}.{}.{}.out.example.test.", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(40));
+    let m = q(s, &long, RecordType::A).await;
+    assert_eq!(m.metadata.response_code, ResponseCode::YXDomain);
+    // $GENERATE
+    assert_eq!(answers(&q(s, "host17.example.test.", RecordType::A).await), vec!["A 198.51.100.17"]);
+    assert_eq!(answers(&q(s, "0a.rev.example.test.", RecordType::PTR).await).len(), 0);
+    assert_eq!(answers(&q(s, "03.rev.example.test.", RecordType::PTR).await), vec!["PTR host3.example.test."]);
+    h.shutdown().await;
+}

@@ -13,6 +13,7 @@ pub use hickory_proto as proto;
 
 pub mod client;
 pub mod error;
+pub mod generate;
 pub mod names;
 pub mod serial;
 pub mod tsig;
@@ -29,7 +30,9 @@ pub mod prelude {
 }
 
 pub mod answer;
+pub mod dname;
 pub mod dnssec;
+pub mod ed448;
 pub mod pin;
 pub mod quic;
 pub mod tls;

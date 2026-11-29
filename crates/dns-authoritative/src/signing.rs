@@ -643,7 +643,7 @@ mod tests {
             Lookup::NxDomain { proof, .. } | Lookup::NoData { proof, .. } => proof.clone(),
             Lookup::Answer { authority, .. } => authority.clone(),
             Lookup::Referral { ds, .. } => ds.clone(),
-            Lookup::CnameOut { .. } => Vec::new(),
+            Lookup::CnameOut { .. } | Lookup::YxDomain { .. } => Vec::new(),
         }
     }
 
@@ -825,6 +825,35 @@ mod tests {
         let s2 = ZoneSigner::load(&cfg, &dir, &origin).unwrap();
         assert_eq!(s2.keys.len(), s.keys.len());
         assert!(s2.keys_match(&z, t6 as u32));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ed448_zone_signs_and_validates() {
+        let origin = Name::from_ascii("ed448.example.").unwrap();
+        let text = "$TTL 300\n@ IN SOA ns hm 1 3600 600 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n*.w IN TXT \"x\"\n";
+        let src = Zone::from_records(&origin, parse_str(text, &origin, None).unwrap()).unwrap();
+        let dir = std::env::temp_dir().join(format!("edns-ed448-{}", rand::random::<u32>()));
+        let cfg = DnssecZoneConfig { algorithm: dns_core::dnssec::KeyAlgorithm::Ed448, ..Default::default() };
+        let s = ZoneSigner::load(&cfg, &dir, &origin).unwrap();
+        assert_eq!(u8::from(s.keys[0].dnskey.algorithm()), 16);
+        let now = 1_800_000_000;
+        let z = s.sign(&src, now).unwrap();
+        validate_all(&z, &origin, now);
+        // a wildcard expansion validates too (RRSIG labels < owner labels)
+        let l = z.lookup(&Name::from_ascii("a.w.ed448.example.").unwrap(), RecordType::TXT, true);
+        let crate::zone::Lookup::Answer { answers, .. } = l else { panic!("{l:?}") };
+        let keys: Vec<_> = s.keys.iter().map(|k| k.dnskey.clone()).collect();
+        let set: Vec<Record> = answers.iter().filter(|r| r.record_type() == RecordType::TXT).cloned().collect();
+        dns_core::dnssec::verify_rrset(&set[0].name, &set, &answers, &keys, &origin, now).unwrap();
+        // tampered data fails
+        let mut bad = set.clone();
+        bad[0].ttl = 1;
+        bad[0].data = RData::TXT(dns_core::proto::rr::rdata::TXT::new(vec!["y".into()]));
+        assert!(dns_core::dnssec::verify_rrset(&bad[0].name, &bad, &answers, &keys, &origin, now).is_err());
+        // reload from the key file
+        let s2 = ZoneSigner::load(&cfg, &dir, &origin).unwrap();
+        assert_eq!(s2.keys[0].tag, s.keys[0].tag);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

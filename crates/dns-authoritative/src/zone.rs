@@ -40,6 +40,8 @@ pub enum ZoneError {
     CnameAtApex,
     #[error("multiple CNAME records at {0}")]
     MultipleCname(String),
+    #[error("{0}: DNAME and CNAME at the same name, or more than one DNAME")]
+    BadDname(String),
     #[error("unsupported class {0} for record {1}")]
     BadClass(String, String),
     #[error("zone exceeds limit of {0} records")]
@@ -60,6 +62,8 @@ pub struct Zone {
     nsec_names: BTreeSet<Name>,
     /// NSEC3 chain (zones with NSEC3PARAM at the apex).
     nsec3: Option<Nsec3Index>,
+    /// Any DNAME in the zone (lookups check ancestors only then).
+    has_dname: bool,
 }
 
 /// NSEC3 owners by hash label (base32hex sorts like the raw hash).
@@ -83,6 +87,8 @@ pub enum Lookup {
     NxDomain { soa: Record, answers: Vec<Record>, proof: Vec<Record> },
     /// Delegation to a child zone (not authoritative).
     Referral { ns: Vec<Record>, glue: Vec<Record>, ds: Vec<Record> },
+    /// DNAME substitution would exceed the name length limit (RFC 6672 §2.2): YXDOMAIN.
+    YxDomain { answers: Vec<Record> },
 }
 
 /// Limit on CNAME chains followed inside one zone.
@@ -196,7 +202,16 @@ impl Zone {
             .map(|(k, _)| Name::from(k).to_lowercase())
             .collect();
         let nsec3 = Self::nsec3_index(&nodes, &origin_lower);
-        Ok(Self { origin, origin_lower, nodes, names, soa, count, nsec_names, nsec3 })
+        let mut has_dname = false;
+        for (name, node) in &nodes {
+            if let Some(d) = node.rrsets.get(&RecordType::DNAME).filter(|s| !s.records.is_empty()) {
+                if d.records.len() > 1 || node.rrsets.get(&RecordType::CNAME).is_some_and(|c| !c.records.is_empty()) {
+                    return Err(ZoneError::BadDname(name.to_string()));
+                }
+                has_dname = true;
+            }
+        }
+        Ok(Self { origin, origin_lower, nodes, names, soa, count, nsec_names, nsec3, has_dname })
     }
 
     fn nsec3_index(nodes: &HashMap<LowerName, Node>, origin: &LowerName) -> Option<Nsec3Index> {
@@ -405,6 +420,24 @@ impl Zone {
         v
     }
 
+    /// DNAME RRset at the closest proper ancestor of `name` within the zone.
+    fn dname_above(&self, name: &LowerName) -> Option<&RRset> {
+        let mut cur: Name = Name::from(name).base_name();
+        loop {
+            let l = LowerName::new(&cur);
+            if !self.origin_lower.zone_of(&l) {
+                return None;
+            }
+            if let Some(s) = self.nodes.get(&l).and_then(|n| n.rrsets.get(&RecordType::DNAME)).filter(|s| !s.records.is_empty()) {
+                return Some(s);
+            }
+            if cur.num_labels() == 0 {
+                return None;
+            }
+            cur = cur.base_name();
+        }
+    }
+
     /// Get an RRset by exact name/type.
     pub fn rrset(&self, name: &LowerName, rtype: RecordType) -> Option<&RRset> {
         self.nodes.get(name)?.rrsets.get(&rtype)
@@ -504,6 +537,27 @@ impl Zone {
                         }
                     }
                     return Lookup::Referral { ns: ns.records.clone(), glue, ds };
+                }
+            }
+            // DNAME at a proper ancestor redirects the whole subtree (RFC 6672 §3.2).
+            if self.has_dname
+                && let Some(set) = self.dname_above(&lq)
+                && let Some(d) = set.records.first()
+            {
+                answers.extend(set.records.iter().cloned());
+                if dnssec {
+                    answers.extend(set.rrsigs.iter().cloned());
+                }
+                match dns_core::dname::synthesize(&current, d) {
+                    Ok(Some(cname)) => {
+                        let RData::CNAME(target) = &cname.data else { break };
+                        let target = target.0.clone();
+                        answers.push(cname); // unsigned: validators derive it from the DNAME
+                        current = target;
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(dns_core::dname::TooLong) => return Lookup::YxDomain { answers },
                 }
             }
             let (node, synth_owner) = if let Some(n) = self.nodes.get(&lq) {

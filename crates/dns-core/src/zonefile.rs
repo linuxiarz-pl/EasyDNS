@@ -1,7 +1,8 @@
 //! BIND-compatible zone file parsing and emitting.
 //!
 //! Parsing is delegated to the (RFC 1035 master-file) parser in hickory-proto,
-//! including `$ORIGIN`, `$TTL` and `$INCLUDE`. This module flattens the result
+//! including `$ORIGIN`, `$TTL` and `$INCLUDE`; `$GENERATE` is expanded first
+//! ([`crate::generate`]). This module flattens the result
 //! into a list of records and offers a stable, sorted text serialisation.
 use std::path::Path;
 
@@ -21,6 +22,9 @@ pub const MAX_ZONE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 /// When the file has no `$TTL` directive, records without an explicit TTL get
 /// [`DEFAULT_TTL`] (BIND would use the SOA MINIMUM field and warn).
 pub fn parse_str(text: &str, origin: &Name, path: Option<&Path>) -> CoreResult<Vec<Record>> {
+    let where_ = || path.map(|p| p.display().to_string()).unwrap_or_else(|| "<text>".into());
+    let text = crate::generate::expand(text).map_err(|e| CoreError::ZoneFile(format!("{}: {e}", where_())))?;
+    let text: &str = &text;
     let (pass, extra) = crate::zonefile_ext::extract(text, origin, DEFAULT_TTL)
         .map_err(|e| CoreError::ZoneFile(format!("{}: {e}", path.map(|p| p.display().to_string()).unwrap_or_else(|| "<text>".into()))))?;
     let text = format!("$TTL {DEFAULT_TTL}\n$ORIGIN {origin}\n{pass}");
@@ -65,6 +69,10 @@ pub fn emit(origin: &Name, records: &[Record]) -> String {
     let mut s = format!("; zone {origin} written by EasyDNS\n$ORIGIN {origin}\n");
     for r in recs {
         let data = match &r.data {
+            RData::Unknown { .. } if r.record_type() == RecordType::DNAME => match crate::dname::target(r) {
+                Some(t) => t.to_string(),
+                None => crate::zonefile_ext::generic_rdata(&r.data).unwrap_or_default(),
+            },
             RData::Unknown { .. } => crate::zonefile_ext::generic_rdata(&r.data).unwrap_or_default(),
             // hickory's Display joins TXT strings without quotes, which does not parse back
             RData::TXT(t) => t.txt_data.iter().map(|s| quote_character_string(s)).collect::<Vec<_>>().join(" "),
@@ -271,5 +279,47 @@ mod roundtrip_tests {
              4.2.0.192.in-addr.arpa. PTR host.example.com.\n",
             "example.com.",
         );
+    }
+
+    #[test]
+    fn new_types_round_trip() {
+        use crate::proto::dnssec::rdata::{CDNSKEY, CDS, DNSSECRData, NSEC3, NSEC3PARAM};
+        use crate::proto::dnssec::{Algorithm, DigestType, Nsec3HashAlgorithm};
+        let o = Name::from_ascii("example.").unwrap();
+        let recs = vec![
+            crate::dname::record(Name::from_ascii("old.example.").unwrap(), 300, &Name::from_ascii("new.example.net.").unwrap()).unwrap(),
+            Record::from_rdata(
+                o.clone(),
+                3600,
+                RData::DNSSEC(DNSSECRData::CDS(CDS::new(12345, Some(Algorithm::ED25519), DigestType::SHA256, vec![0xab; 32]))),
+            ),
+            Record::from_rdata(
+                o.clone(),
+                3600,
+                RData::DNSSEC(DNSSECRData::CDNSKEY(CDNSKEY::new(true, true, false, Some(Algorithm::ED25519), vec![7; 32]))),
+            ),
+            Record::from_rdata(
+                o.clone(),
+                0,
+                RData::DNSSEC(DNSSECRData::NSEC3PARAM(NSEC3PARAM::new(Nsec3HashAlgorithm::SHA1, false, 0, vec![]))),
+            ),
+            Record::from_rdata(
+                Name::from_ascii("0p9mhaveqvm6t7vbl5lop2u3t2rp3tom.example.").unwrap(),
+                60,
+                RData::DNSSEC(DNSSECRData::NSEC3(NSEC3::new(
+                    Nsec3HashAlgorithm::SHA1,
+                    true,
+                    0,
+                    vec![0xaa],
+                    vec![1; 20],
+                    [RecordType::A, RecordType::RRSIG],
+                ))),
+            ),
+        ];
+        let text = emit(&o, &recs);
+        let back = parse_str(&text, &o, None).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        for r in &recs {
+            assert!(back.iter().any(|b| b.name == r.name && b.record_type() == r.record_type() && b.data == r.data), "lost {r}\n{text}");
+        }
     }
 }

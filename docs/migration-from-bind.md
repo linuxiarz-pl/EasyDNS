@@ -61,9 +61,9 @@ file first:
 for f in /var/named/*.zone; do easyzone check "$f" --origin "$(basename "$f" .zone)"; done
 ```
 
-Not supported: **`$GENERATE`** (expand it first, e.g. with `named-compilezone -o - zone file`,
-which writes a fully expanded zone), **DNAME** records, and DNSSEC/RFC 3597 records inside
-`$INCLUDE`d files (move them into the main file). Files without `$TTL` get 3600 s for records
+`$GENERATE` (BIND syntax, expanded when the zone is loaded; a zone changed through the
+API/DDNS is written back expanded) and DNAME records are supported. Not supported:
+DNSSEC/RFC 3597/DNAME records inside `$INCLUDE`d files (move them into the main file). Files without `$TTL` get 3600 s for records
 without an explicit TTL (BIND uses the SOA MINIMUM and warns) – add `$TTL` to be explicit.
 Zones changed through the EasyDNS API/DDNS are rewritten in canonical form (comments are lost).
 

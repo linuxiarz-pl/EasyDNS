@@ -376,6 +376,11 @@ async fn handle_query(ctx: &Ctx<'_>, req: &Message, mut resp: Message) -> Reply 
                 resp.authorities.push(soa);
                 resp.authorities.extend(proof);
             }
+            Lookup::YxDomain { answers } => {
+                resp.metadata.authoritative = true;
+                resp.metadata.response_code = ResponseCode::YXDomain;
+                resp.answers = answers;
+            }
             Lookup::Referral { ns, glue, ds } => {
                 if may_resolve && req.metadata.recursion_desired {
                     let a = rt.router.resolve(&qname, q.query_type, ip, dnssec_ok, req.metadata.checking_disabled).await;
@@ -477,6 +482,11 @@ async fn resolve_target(
                     out.answers.extend(answers);
                     out.authority.push(soa);
                     out.rcode = ResponseCode::NXDomain;
+                    return out;
+                }
+                Lookup::YxDomain { answers } => {
+                    out.answers.extend(answers);
+                    out.rcode = ResponseCode::YXDomain;
                     return out;
                 }
                 Lookup::Referral { .. } => break,

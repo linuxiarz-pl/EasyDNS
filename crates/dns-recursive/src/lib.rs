@@ -348,6 +348,24 @@ impl Resolver {
                 }
             }
         }
+        // A CNAME synthesised from a DNAME in the same answer is not signed (RFC 6672
+        // §5.3.3): it is checked against the (validated) DNAME instead.
+        let synthesized = |r: &Record| {
+            r.record_type() == RecordType::CNAME
+                && a.answers
+                    .iter()
+                    .filter(|d| d.record_type() == RecordType::DNAME)
+                    .any(|d| matches!(dns_core::dname::synthesize(&r.name, d), Ok(Some(s)) if s.data == r.data))
+        };
+        let filtered;
+        let a = if a.answers.iter().any(&synthesized) {
+            let mut c = a.clone();
+            c.answers.retain(|r| !synthesized(r));
+            filtered = c;
+            &filtered
+        } else {
+            a
+        };
         // unsigned RRsets are only acceptable inside insecure zones
         let mut unsigned_owners: Vec<(Name, RecordType)> = Vec::new();
         for r in a.answers.iter().filter(|r| r.record_type() != RecordType::RRSIG) {
@@ -488,10 +506,45 @@ impl Resolver {
                     found_final = true;
                     break;
                 }
-                let cname = owned.iter().find_map(|r| match &r.data {
+                let mut cname = owned.iter().find_map(|r| match &r.data {
                     RData::CNAME(c) => Some(((*r).clone(), c.0.clone())),
                     _ => None,
                 });
+                // DNAME above `target` (RFC 6672): keep it (and its signatures) for
+                // validation; the CNAME is the server's synthesis or our own.
+                if let Some(d) = m
+                    .answers
+                    .iter()
+                    .filter(|r| r.record_type() == RecordType::DNAME)
+                    .find(|d| d.name.zone_of(&target) && !d.name.eq_ignore_root_case(&target))
+                {
+                    match dns_core::dname::synthesize(&target, d) {
+                        Ok(Some(synth)) => {
+                            if !chain.iter().any(|r| r.record_type() == RecordType::DNAME && r.name.eq_ignore_root_case(&d.name)) {
+                                chain.push(d.clone());
+                                chain.extend(
+                                    m.answers
+                                        .iter()
+                                        .filter(|r| {
+                                            r.name.eq_ignore_root_case(&d.name)
+                                                && dns_core::dnssec::rrsig_info(r).is_some_and(|(_, ct, _)| ct == RecordType::DNAME)
+                                        })
+                                        .cloned(),
+                                );
+                            }
+                            let to = match &synth.data {
+                                RData::CNAME(c) => c.0.clone(),
+                                _ => target.clone(),
+                            };
+                            // a server CNAME that disagrees with the DNAME is ignored
+                            if cname.as_ref().is_none_or(|(_, t)| !t.eq_ignore_root_case(&to)) {
+                                cname = Some((synth, to));
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(dns_core::dname::TooLong) => return Answer::new(ResponseCode::YXDomain, Source::Recursive),
+                    }
+                }
                 match cname {
                     Some((rec, t)) => {
                         if chain.iter().any(|r| r.name.eq_ignore_root_case(&t)) || t.eq_ignore_root_case(&cur) {

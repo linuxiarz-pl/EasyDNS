@@ -66,7 +66,7 @@ async fn validating_resolver_secure_insecure_bogus() {
     let tld = server(&dir, "tld", "127.0.0.3", port, &[("zz.", format!(
         "$TTL 3600\n@ IN SOA ns hm 1 3600 600 86400 300\n@ IN NS ns\nns IN A 127.0.0.3\nexample IN NS ns1.example\nns1.example IN A 127.0.0.4\n{ex_ds}\ninsecure IN NS ns1.example\nbogus IN NS ns1.example\n{bogus_ds}\n"), true)]).await;
     let auth = server(&dir, "auth", "127.0.0.4", port, &[
-        ("example.zz.", "$TTL 300\n@ IN SOA ns1 hm 1 3600 600 86400 120\n@ IN NS ns1\nns1 IN A 127.0.0.4\nwww IN A 192.0.2.1\n*.w IN A 192.0.2.7\nalias IN CNAME www\n".into(), true),
+        ("example.zz.", "$TTL 300\n@ IN SOA ns1 hm 1 3600 600 86400 120\n@ IN NS ns1\nns1 IN A 127.0.0.4\nwww IN A 192.0.2.1\n*.w IN A 192.0.2.7\nalias IN CNAME www\nold IN DNAME new\nwww.new IN A 192.0.2.9\n".into(), true),
         ("insecure.zz.", "$TTL 300\n@ IN SOA ns1.example.zz. hm 1 3600 600 86400 120\n@ IN NS ns1.example.zz.\nwww IN A 192.0.2.2\n".into(), false),
         ("bogus.zz.", "$TTL 300\n@ IN SOA ns1.example.zz. hm 1 3600 600 86400 120\n@ IN NS ns1.example.zz.\nwww IN A 192.0.2.3\n".into(), true),
     ]).await;
@@ -106,6 +106,10 @@ resolution: {{ default: recursive }}
     let m = q_opts(s, "alias.example.zz.", RecordType::A, ad.clone()).await;
     assert!(m.metadata.authentic_data, "secure CNAME chain");
 
+    // DNAME (RFC 6672): the synthesised CNAME is unsigned but follows from the signed DNAME
+    let m = q_opts(s, "www.old.example.zz.", RecordType::A, ad.clone()).await;
+    assert_eq!(answers(&m).iter().filter(|a| a.starts_with("A ")).cloned().collect::<Vec<_>>(), vec!["A 192.0.2.9"], "{m:?}");
+    assert!(m.metadata.authentic_data, "secure DNAME redirection");
     let m = q_opts(s, "nope.example.zz.", RecordType::A, ad.clone()).await;
     assert_eq!(m.metadata.response_code, ResponseCode::NXDomain);
     assert!(m.metadata.authentic_data, "validated NXDOMAIN");

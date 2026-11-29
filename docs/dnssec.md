@@ -166,7 +166,7 @@ zones:
     file: zones/primary/example.com.zone        # stays unsigned
     dnssec:
       keys_dir: /etc/easydns/data/keys/example.com
-      algorithm: ed25519                # ed25519 | ecdsap256 | ecdsap384 (13 = ecdsap256 is the most widely accepted by registrars)
+      algorithm: ed25519                # ed25519 | ecdsap256 | ecdsap384 | ed448 (13 = ecdsap256 is the most widely accepted by registrars; check that your registrar accepts 16 = ed448)
       auto_generate: true               # create a CSK if the directory is empty
       signature_validity: 14d
       resign_before: 7d
@@ -249,7 +249,8 @@ again from the configured anchors.
 * Wildcard answers need a proof that no closer name exists.
 * Anything that fails → **bogus** → SERVFAIL; with CD=1 the data is returned without AD.
   Reasons are logged (`DNSSEC validation failed (bogus)`) and counted (`dns_dnssec_bogus_total`).
-* Unsupported algorithms (e.g. Ed448) or NSEC3 iterations > 150 (RFC 9276) → insecure.
+* Supported algorithms: 8, 10 (RSA), 13, 14 (ECDSA), 15 (Ed25519), 16 (Ed448). Others, or NSEC3
+  iterations > 150 (RFC 9276) → insecure.
 * Responses to clients set AD only for secure data and only when the client sent DO or AD.
 
 Diagnostics: `ednssec example.com A` shows each zone cut's state, key tags and the result.
