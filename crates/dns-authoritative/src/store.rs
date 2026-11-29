@@ -90,6 +90,8 @@ pub struct ZoneEntry {
     pub transfer_acl: Vec<IpNet>,
     pub notify_acl: Vec<IpNet>,
     pub update_acl: Vec<IpNet>,
+    /// Clients whose updates a secondary relays to its primaries.
+    pub update_forwarding_acl: Vec<IpNet>,
     pub transfer_key: Option<TsigKey>,
     pub notify_key: Option<TsigKey>,
     pub client_key: Option<TsigKey>,
@@ -227,6 +229,7 @@ impl ZoneEntry {
             transfer_acl: cfg.expand_acl(&zc.transfer_acl)?,
             notify_acl,
             update_acl: cfg.expand_acl(&zc.update_acl)?,
+            update_forwarding_acl: cfg.expand_acl(&zc.allow_update_forwarding)?,
             transfer_key: key(&zc.transfer_tsig_key)?,
             notify_key: key(&zc.notify_tsig_key)?,
             client_key: key(&zc.transfer.tsig_key)?,
@@ -309,6 +312,11 @@ impl ZoneEntry {
     /// Whether `ip` is in `update_acl` (true when the list is empty).
     pub fn update_allowed_from(&self, ip: IpAddr) -> bool {
         self.update_acl.is_empty() || acl_contains(&self.update_acl, ip)
+    }
+
+    /// Whether a secondary relays an UPDATE from `ip` to its primaries.
+    pub fn forwards_update_from(&self, ip: IpAddr) -> bool {
+        self.kind == ZoneKind::Secondary && !self.update_forwarding_acl.is_empty() && acl_contains(&self.update_forwarding_acl, ip)
     }
 
     pub fn visible_in(&self, view: Option<&str>) -> bool {

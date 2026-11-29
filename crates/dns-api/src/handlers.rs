@@ -251,6 +251,7 @@ pub async fn zone_create(State(st): St, Extension(c): Extension<Caller>, Json(b)
         update_keys: Vec::new(),
         update_acl: Vec::new(),
         update_policy: Vec::new(),
+        allow_update_forwarding: Vec::new(),
         serial_strategy: Default::default(),
         views: Vec::new(),
         journal_size: 100,

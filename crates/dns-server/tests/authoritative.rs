@@ -382,3 +382,74 @@ zones: [ { name: example.test, type: primary, file: z.zone } ]
     assert_eq!(answers(&q(s, "03.rev.example.test.", RecordType::PTR).await), vec!["PTR host3.example.test."]);
     h.shutdown().await;
 }
+
+/// A secondary relays signed UPDATEs to its primary (it does not know the key itself)
+/// and picks the change up at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn secondary_forwards_updates() {
+    let dir = tmpdir("updfwd");
+    let p = start(&dir, &primary_yaml(&dir, "")).await;
+    let paddr = p.bound.dns[0];
+    let sdir = tmpdir("updfwd-sec");
+    let s = start(
+        &sdir,
+        &format!(
+            r#"
+server: {{ mode: secondary, listen: ["127.0.0.1:0"], data_dir: data }}
+keys:
+  - {{ name: xfr-key, algorithm: hmac-sha256, secret: "base64:{KEY_B64}" }}
+api: {{ enabled: false }}
+rate_limit: {{ enabled: false }}
+zones:
+  - name: example.com
+    type: secondary
+    primaries: ["{paddr}"]
+    transfer: {{ tsig_key: xfr-key }}
+    allow_update_forwarding: ["127.0.0.0/8"]
+"#
+        ),
+    )
+    .await;
+    let sa = s.bound.dns[0];
+    eventually("secondary loaded", || async { answers(&q(sa, "www.example.com.", RecordType::A).await) == vec!["A 192.0.2.10"] }).await;
+    let zone = n("example.com.");
+    let rec = Record::from_rdata(n("fwd.example.com."), 60, RData::A(A::new(192, 0, 2, 201)));
+    // unsigned: the primary refuses, the refusal comes back through the secondary
+    let m = dns_authoritative::update::build_update(&zone, vec![], vec![rec.clone()]);
+    let ex = exchange(sa, m, &QueryOptions { tcp_only: true, ..Default::default() }).await.unwrap();
+    assert_eq!(ex.message.metadata.response_code, ResponseCode::Refused);
+    // signed: applied at the primary; the TSIG answer from the primary verifies
+    let key = TsigKey::new("ddns-key", "hmac-sha256", KEY_B64).unwrap();
+    let m = dns_authoritative::update::build_update(&zone, vec![], vec![rec]);
+    let ex = exchange(sa, m, &QueryOptions { tsig: Some(key), ..Default::default() }).await.unwrap();
+    assert_eq!(ex.message.metadata.response_code, ResponseCode::NoError);
+    assert!(ex.tsig_verified);
+    assert_eq!(answers(&q(paddr, "fwd.example.com.", RecordType::A).await), vec!["A 192.0.2.201"]);
+    eventually("secondary has the change", || async { answers(&q(sa, "fwd.example.com.", RecordType::A).await) == vec!["A 192.0.2.201"] })
+        .await;
+    s.shutdown().await;
+    p.shutdown().await;
+}
+
+/// Zones defined in a BIND named.conf file, included as is.
+#[tokio::test(flavor = "multi_thread")]
+async fn bind_named_conf_include() {
+    let dir = tmpdir("namedconf");
+    write(&dir, "db.example.org", "$TTL 60\n@ IN SOA ns hm 7 3600 600 86400 60\n@ IN NS ns\nns IN A 127.0.0.1\nwww IN A 192.0.2.77\n");
+    write(
+        &dir,
+        "named.conf.local",
+        "// copied from BIND\nacl lan { 127.0.0.0/8; };\nzone \"example.org\" {\n  type master;\n  file \"db.example.org\";\n  allow-transfer { lan; };\n  notify yes;\n};\n",
+    );
+    let h = start(&dir, "include: [named.conf.local]\nserver: { listen: [\"127.0.0.1:0\"], data_dir: data }\napi: { enabled: false }\nrate_limit: { enabled: false }\n").await;
+    let s = h.bound.dns[0];
+    assert_eq!(answers(&q(s, "www.example.org.", RecordType::A).await), vec!["A 192.0.2.77"]);
+    let cfg = &h.shared.rt().cfg;
+    assert!(cfg.import_warnings.iter().any(|w| w.contains("notify")), "{:?}", cfg.import_warnings);
+    let f = dns_server::check::check_config(cfg);
+    assert!(f.iter().any(|x| x.severity == "warning" && x.message.contains("not translated")));
+    // AXFR allowed for the translated ACL
+    let ex = dns_core::client::transfer(s, &n("example.org."), &TransferKind::Axfr, None, TransferLimits::default()).await;
+    assert!(ex.is_ok(), "{ex:?}");
+    h.shutdown().await;
+}

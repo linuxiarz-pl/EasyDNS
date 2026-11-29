@@ -1,7 +1,7 @@
 //! Message dispatcher: one request in, zero or more encoded responses out.
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dns_authoritative::store::TransferEvent;
 use dns_authoritative::{Lookup, ZoneKind};
@@ -286,6 +286,15 @@ async fn handle_inner(
     shared.metrics.query(transport.as_str(), qtype_s);
 
     let mut resp = wire::response_for(&req);
+    // A secondary relays UPDATE unchanged (TSIG included) to its primary, which
+    // authenticates it: the secondary need not know the key.
+    if req.metadata.op_code == OpCode::Update
+        && req.queries.len() == 1
+        && let Some(entry) = rt.zones.get(&req.queries[0].name)
+        && entry.forwards_update_from(ctx.ip())
+    {
+        return forward_update(&ctx, &entry, raw, &req, resp).await;
+    }
     if let TsigStatus::Invalid(e) = &ctx.tsig {
         shared.metrics.tsig_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tracing::warn!(client = %client, error = %e, "TSIG verification failed");
@@ -753,6 +762,46 @@ fn handle_notify(ctx: &Ctx<'_>, req: &Message, mut resp: Message) -> Reply {
     tracing::info!(zone = %entry.name, client = %ctx.client, "NOTIFY received; scheduling refresh");
     entry.refresh_trigger.notify_one();
     ctx.finish(req, resp, Source::Authoritative, None)
+}
+
+/// Relay an UPDATE to the zone's primaries over TCP and return the primary's answer.
+async fn forward_update(ctx: &Ctx<'_>, entry: &dns_authoritative::ZoneEntry, raw: &[u8], req: &Message, mut resp: Message) -> Reply {
+    let actor = format!("forwarded for {}", ctx.client.ip());
+    for p in &entry.config.primaries {
+        let r = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut s = tokio::net::TcpStream::connect(p).await?;
+            s.set_nodelay(true)?;
+            dns_core::client::write_tcp_msg(&mut s, raw).await?;
+            dns_core::client::read_tcp_msg(&mut s).await
+        })
+        .await;
+        match r {
+            Ok(Ok(answer)) if answer.len() >= 12 && answer[..2] == raw[..2] && answer[2] & 0x80 != 0 => {
+                let rcode = answer[3] & 0x0f;
+                ctx.shared.audit.record(
+                    &actor,
+                    "dns-update-forward",
+                    &entry.name.to_string(),
+                    if rcode == 0 { "ok" } else { "refused" },
+                    &format!("primary {p}, rcode {rcode}"),
+                );
+                if rcode == 0 {
+                    ctx.shared.metrics.updates_ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    entry.refresh_trigger.notify_one(); // pick the change up without waiting for NOTIFY
+                } else {
+                    ctx.shared.metrics.updates_refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                ctx.shared.metrics.response(if rcode == 0 { "NOERROR" } else { "OTHER" }, Source::Forward.as_str(), ctx.start.elapsed());
+                return Reply::One(answer);
+            }
+            Ok(Ok(_)) => tracing::warn!(zone = %entry.name, primary = %p, "UPDATE forwarding: invalid answer from the primary"),
+            Ok(Err(e)) => tracing::warn!(zone = %entry.name, primary = %p, error = %e, "UPDATE forwarding failed"),
+            Err(_) => tracing::warn!(zone = %entry.name, primary = %p, "UPDATE forwarding timed out"),
+        }
+    }
+    ctx.shared.audit.record(&actor, "dns-update-forward", &entry.name.to_string(), "error", "no primary answered");
+    resp.metadata.response_code = ResponseCode::ServFail;
+    ctx.finish(req, resp, Source::Forward, Some("UPDATE forwarding: no primary answered"))
 }
 
 fn handle_update(ctx: &Ctx<'_>, req: &Message, mut resp: Message) -> Reply {

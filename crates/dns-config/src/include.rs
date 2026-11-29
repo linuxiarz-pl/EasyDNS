@@ -8,8 +8,9 @@
 //! forward_zones: [...] # optional
 //! include: [...]       # optional, relative to this file
 //! ```
-//! or simply a list of zone definitions (`- name: example.com ...`), or a BIND-format key
-//! file (`key "name" { algorithm hmac-sha512; secret "..."; };`, see `bindconf`).
+//! or simply a list of zone definitions (`- name: example.com ...`), a BIND-format key
+//! file (`key "name" { algorithm hmac-sha512; secret "..."; };`, see `bindconf`), or a
+//! BIND `named.conf` with `zone`, `acl`, `primaries` … statements (see `bindzones`).
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -25,6 +26,9 @@ pub(crate) struct IncludeFile {
     pub acls: BTreeMap<String, Vec<String>>,
     pub forward_zones: Vec<ForwardZoneConfig>,
     pub include: Vec<String>,
+    /// Options of a BIND file that were not translated.
+    #[serde(skip)]
+    pub warnings: Vec<String>,
 }
 
 fn perr(file: &str, line: Option<usize>, message: String) -> ConfigError {
@@ -35,6 +39,13 @@ pub(crate) fn parse(text: &str, file: &str) -> Result<IncludeFile, ConfigError> 
     let t = text.trim_start();
     if t.is_empty() {
         return Ok(IncludeFile::default());
+    }
+    // a BIND named.conf (zones, ACLs, primaries lists, includes …)
+    if crate::bindzones::looks_like_named_conf(text) {
+        let mut warnings = Vec::new();
+        let mut inc = crate::bindzones::parse(text, Path::new(file), &mut warnings).map_err(|(line, m)| perr(file, Some(line), m))?;
+        inc.warnings = warnings.into_iter().map(|w| format!("{file}: {w}")).collect();
+        return Ok(inc);
     }
     // key files copied from BIND: `key "name" { algorithm ...; secret "..."; };`
     if crate::bindconf::looks_like_bind_keys(text) {

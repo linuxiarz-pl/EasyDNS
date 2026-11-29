@@ -6,6 +6,21 @@ rollback.** Commands use the long tool names; short names (`ed`, `ediff`, …) w
 
 ## 0. Inventory and translation table
 
+**Shortcut:** zone definitions can be taken over unchanged. Copy the file with your `zone`
+statements (e.g. `named.conf.local`) next to `config.yaml` and include it:
+
+```yaml
+include: ["named.conf.local", "zones.d/*.yaml", "keys.d/*.conf"]
+```
+
+`zone` (master/primary, slave/secondary, forward), `acl`, `key`, `masters`/`primaries`
+lists, `include` and `options { directory }` are read directly: `file`, `masters`/`primaries`
+(with `port` and `key`), `allow-transfer`, `also-notify`, `allow-notify`, `allow-update`,
+`update-policy`, `allow-update-forwarding`, `forwarders`/`forward only`. Options without an
+EasyDNS equivalent are listed by `easydns check-config` as warnings; constructs whose
+meaning cannot be kept (negated ACL elements `!x`, `localnets`, `view`) stop the load with
+an error instead of being widened silently. The table below is for writing YAML by hand.
+
 ```bash
 named-checkconf -p > /tmp/named.full.conf        # flattened BIND config (all includes)
 rndc zonestatus example.com                      # type, serial, files, signing
@@ -173,16 +188,13 @@ Every update is in `<data_dir>/audit.log`.
 
 ## 8. RPZ (response policy zones)
 
-RPZ is not implemented. Convert the policy zone to a block list: every
-`name CNAME .` (NXDOMAIN) or `name CNAME *.` (NODATA) entry becomes a line `name`, and
-`*.name` lines become `*.name`. Set `policy.block_action` (`nxdomain`, `refused`, `null`,
-`address`). Example conversion:
-
-```bash
-easyzone canonical rpz.zone --origin rpz | awk '$4=="CNAME" {n=$1; sub(/\.rpz\.$/,"",n); print n}' > /etc/easydns/blocklists/rpz.txt
-```
-
-Feeds (`url:`) are refreshed by the built-in scheduler (`policy.update_interval`) or by `easydns blocklists update` (systemd timer in `deploy/systemd`).
+RPZ zones are supported: keep the zone (file or secondary feed) and list it in
+`policy.rpz` – `response-policy { zone "rpz.local"; };` becomes
+`policy: { rpz: [ { zone: rpz.local } ] }`, `policy nxdomain` etc. become `policy: nxdomain`.
+QNAME, client-IP and response-IP triggers work; NSDNAME/NSIP triggers do not. Details:
+[policy.md](policy.md). Plain block lists (`policy.blocklists`, hosts or domain lists) are
+an alternative; feeds (`url:`) are refreshed by the built-in scheduler
+(`policy.update_interval`) or by `easydns blocklists update`.
 
 ## 9. Final checklist
 

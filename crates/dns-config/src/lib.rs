@@ -12,6 +12,7 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
 mod bindconf;
+mod bindzones;
 pub mod duration;
 mod include;
 pub mod update_policy;
@@ -29,6 +30,9 @@ pub struct Config {
     /// relative to this file's directory, e.g. `["zones.d/*.yaml"]`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub include: Vec<String>,
+    /// Untranslated options found in included BIND files (reported by check-config).
+    #[serde(skip)]
+    pub import_warnings: Vec<String>,
     pub server: ServerConfig,
     pub logging: LoggingConfig,
     /// Named TSIG keys (`keys:` in BIND).
@@ -321,6 +325,10 @@ pub struct ZoneConfig {
     pub update_acl: Vec<String>,
     #[serde(default)]
     pub update_policy: Vec<update_policy::UpdateRule>,
+    /// Secondary: clients whose UPDATE messages are relayed unchanged to the primaries
+    /// (BIND `allow-update-forwarding`); the primary authenticates them. Empty = NOTIMP.
+    #[serde(default)]
+    pub allow_update_forwarding: Vec<String>,
     #[serde(default)]
     pub serial_strategy: dns_core::serial::SerialStrategy,
     /// Views (by name) in which this zone is visible; empty = all.
@@ -972,6 +980,7 @@ impl Config {
                 }
                 self.keys.extend(inc.keys);
                 self.forward_zones.extend(inc.forward_zones);
+                self.import_warnings.extend(inc.warnings);
                 for (name, list) in inc.acls {
                     if self.acls.contains_key(&name) {
                         return Err(ConfigError::Io { file: fname.clone(), message: format!("ACL '{name}' is already defined") });

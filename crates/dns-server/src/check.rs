@@ -56,6 +56,9 @@ pub fn check_config(cfg: &Config) -> Vec<Finding> {
         .into_iter()
         .map(|i| Finding { severity: if i.is_error() { "error" } else { "warning" }, location: i.path, message: i.message })
         .collect();
+    for w in &cfg.import_warnings {
+        out.push(Finding { severity: "warning", location: "include".into(), message: w.clone() });
+    }
     for z in &cfg.zones {
         if z.zone_type == ZoneType::Primary
             && let Some(f) = &z.file

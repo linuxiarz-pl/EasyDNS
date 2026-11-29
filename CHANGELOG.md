@@ -22,6 +22,8 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
 - **Response policy zones (RPZ)** (`policy.rpz`): QNAME and wildcard, client-IP and response-IP triggers; NXDOMAIN, NODATA, PASSTHRU, DROP, TCP-only and local-data actions; per-zone overrides; zones from files or feeds (AXFR/IXFR) applied within seconds. Guide: `docs/policy.md`.
 - **Per-subnet and per-record-type policies**: `policy.client_policies` (lists, blocked types, action, exempt per client group), `policy.block_types`, per-list `types`, block action `nodata`.
 - **Response rate limiting** (`rate_limit.responses`, BIND-style RRL with slip, per response class and client prefix; also on cached answers).
+- **UPDATE forwarding** on secondaries (`allow_update_forwarding` per zone): UPDATE messages are relayed unchanged (TSIG included) to the primaries over TCP; the secondary needs no update key and refreshes the zone right after a successful update.
+- **BIND `named.conf` includes**: `zone`, `acl`, `key`, `masters`/`primaries`, `include` and `options { directory }` statements are read directly (`include: [named.conf.local]`); untranslated options are reported by `check-config`, unsafe constructs (negated ACL elements, views) are errors.
 - **`easydns backup create | verify | restore | list`**: tar.gz archive with a SHA-256 manifest of the configuration and data directories (keys optional); restore validates paths, checksums and the configuration, saves the current state first and reloads the server.
 
 ## [0.1.2]

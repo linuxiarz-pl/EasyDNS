@@ -26,6 +26,15 @@ Life cycle:
 5. **NOTIFY** from allowed sources (or signed with the zone's TSIG key) triggers an
    immediate refresh. `easydns zones sync <zone>` / `POST /api/v1/zones/{zone}/sync` too.
 
+**Dynamic updates sent to a secondary** (clients that only know the secondary, e.g. a DHCP
+server in a branch office) are relayed to the primary with
+`allow_update_forwarding: ["10.20.0.0/16"]`: the UPDATE goes unchanged over TCP to the
+first primary that answers, so its TSIG signature is checked by the primary (the secondary
+does not need the key), and the primary's answer is returned to the client. After a
+successful update the secondary refreshes the zone at once. Without the setting a
+secondary answers UPDATE with NOTIMP. Do not let two secondaries list each other as
+primaries – an update would bounce between them until it times out.
+
 Status (serial, source, last/next refresh, expiry, last error):
 `easydns zones show <zone>`, `GET /api/v1/zones/{zone}`, metrics `dns_zone_serial`,
 `dns_zone_expired`, `dns_zone_last_sync_timestamp_seconds`.

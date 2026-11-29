@@ -14,7 +14,7 @@
 use crate::KeyConfig;
 
 #[derive(Debug, Clone, PartialEq)]
-enum Tok {
+pub(crate) enum Tok {
     Word(String),
     Str(String),
     Open,
@@ -22,7 +22,7 @@ enum Tok {
     Semi,
 }
 
-fn tokenize(text: &str) -> Result<Vec<(Tok, usize)>, (usize, String)> {
+pub(crate) fn tokenize(text: &str) -> Result<Vec<(Tok, usize)>, (usize, String)> {
     let b: Vec<char> = text.chars().collect();
     let (mut i, mut line) = (0usize, 1usize);
     let mut out = Vec::new();
