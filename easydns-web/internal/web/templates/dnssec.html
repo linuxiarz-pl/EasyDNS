@@ -1,0 +1,17 @@
+{{define "content"}}
+<p class="sub">Automated ZSK/KSK rollover (pre-publish for ZSK, double-DS for KSK), CDS/CDNSKEY publication and NSEC3 signing, per zone.</p>
+{{range .Data.Zones}}
+<div class="card"><h2><a href="/zones/{{.Zone}}?tab=dnssec">{{.Zone}}</a> <span class="pill ok">{{.Denial}}</span> <span class="pill">DS {{.DSAtParent}}</span></h2>
+<table><thead><tr><th>Tag</th><th>Role</th><th>Algorithm</th><th>State</th><th>Next event</th></tr></thead><tbody>
+{{range .Keys}}<tr><td class="n">{{.Tag}}</td><td>{{.Role}}</td><td>{{.Algorithm}}</td><td><span class="pill{{if eq .State "active"}} ok{{else}} warn{{end}}">{{.State}}</span></td><td>{{.NextEvent}} · {{rel .NextAt}}</td></tr>{{end}}
+</tbody></table></div>
+{{end}}
+<form class="card form" method="post" action="/action/dnssec-policy"><h2>Default signing policy</h2>
+<input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="back" value="/dnssec">
+<label>Algorithm <select name="alg"><option>ECDSAP256SHA256</option><option>ED25519</option><option>ED448</option><option>RSASHA256</option></select></label>
+<label>Denial <select name="denial"><option>nsec3</option><option>nsec</option></select></label>
+<label>ZSK lifetime <input name="zsk" value="90d"></label><label>KSK lifetime <input name="ksk" value="365d"></label>
+<label>Publish CDS/CDNSKEY <select name="cds"><option>yes</option><option>no</option></select></label>
+<button class="primary">Save</button></form>
+{{template "anchors" .Data.Anchors}}
+{{end}}

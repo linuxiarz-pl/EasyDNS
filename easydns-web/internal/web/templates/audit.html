@@ -1,0 +1,5 @@
+{{define "content"}}
+<div class="card"><table><thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>Result</th></tr></thead><tbody>
+{{range .Data.Entries}}<tr><td>{{date .Time}}</td><td>{{.Actor}}</td><td>{{.Action}}</td><td class="mono">{{.Target}}</td><td>{{if eq .Result "ok"}}<span class="pill ok">ok</span>{{else}}<span class="pill bad">{{.Result}}</span>{{end}}</td></tr>{{end}}
+</tbody></table></div>
+{{end}}

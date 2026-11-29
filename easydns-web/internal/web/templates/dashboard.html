@@ -1,0 +1,31 @@
+{{define "content"}}{{$s := .Data.Stats}}
+<section class="tiles">
+  <div class="tile"><span>Queries now</span><b>{{qps (last $s.QPSHistory)}}/s</b>
+    <svg class="spark" viewBox="0 0 240 48" role="img" aria-label="Queries per second, last 60 minutes"><polyline points="{{spark $s.QPSHistory 240 48}}"/></svg></div>
+  <div class="tile"><span>Cache hit rate</span><b>{{pct $s.CacheHitRate}}</b><small>answers served without upstream work</small></div>
+  <div class="tile"><span>Latency p50 / p99</span><b>{{ms $s.LatencyP50}}</b><small>p95 {{ms $s.LatencyP95}} · p99 {{ms $s.LatencyP99}}</small></div>
+  <div class="tile"><span>Total queries</span><b>{{num $s.QueriesTotal}}</b><small>blocked {{num $s.Blocked}} · rate-limited {{num $s.RateLimited}}</small></div>
+</section>
+<section class="grid2">
+  <div class="card"><h2>Answer source</h2>
+    <table class="bars">{{range share $s.Sources}}<tr><th>{{.Key}}</th><td><svg viewBox="0 0 100 8" preserveAspectRatio="none" class="bar"><rect width="{{.Width}}" height="8"/></svg></td><td class="n">{{pct .Frac}}</td></tr>{{end}}</table></div>
+  <div class="card"><h2>Response codes</h2>
+    <table class="bars">{{range share $s.Responses}}<tr><th>{{.Key}}</th><td><svg viewBox="0 0 100 8" preserveAspectRatio="none" class="bar alt"><rect width="{{.Width}}" height="8"/></svg></td><td class="n">{{num .Value}}</td></tr>{{end}}</table></div>
+</section>
+<section class="grid2">
+  <div class="card"><h2>Zones</h2>
+    <table><thead><tr><th>Zone</th><th>Kind</th><th>Serial</th><th>State</th></tr></thead><tbody>
+    {{range .Status.Zones}}<tr><td><a href="/zones/{{.Name}}">{{.Name}}</a></td><td>{{.Kind}}</td><td class="n">{{.Serial}}</td>
+      <td>{{if .Expired}}<span class="pill bad">expired</span>{{else if .Loaded}}<span class="pill ok">loaded</span>{{else}}<span class="pill warn">loading</span>{{end}}{{if .Signed}} <span class="pill">{{.Denial}}</span>{{end}}</td></tr>{{end}}
+    </tbody></table></div>
+  <div class="card"><h2>Attention</h2><ul class="events">
+    {{range .Data.Blocklists}}{{if not .LastOK}}<li class="bad">Block list <b>{{.Name}}</b>: {{.Message}} ({{rel .LastRun}})</li>{{end}}{{end}}
+    {{range .Data.Upstreams}}{{if not .Healthy}}<li class="bad">Upstream <b>{{.Address}}</b> ({{.Transport}}) is failing</li>{{end}}{{end}}
+    {{range .Status.Zones}}{{if .Expired}}<li class="bad">Secondary zone <b>{{.Name}}</b> expired</li>{{end}}{{end}}
+    <li class="warn">ZSK 47511 of example.com. retires in 2 days (successor 51002 published)</li>
+    <li>Root trust anchor 38696 in RFC 5011 add-hold-down</li>
+  </ul>
+  <h2>Recent changes</h2><ul class="events">{{range .Data.Audit}}<li><span class="muted">{{rel .Time}}</span> {{.Actor}} · {{.Action}} · {{.Target}}</li>{{end}}</ul>
+  </div>
+</section>
+{{end}}

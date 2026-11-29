@@ -1,0 +1,17 @@
+{{define "content"}}
+<form class="filters" method="get" action="/zones">
+  <input name="q" value="{{.Data.Q}}" placeholder="name contains…" aria-label="Name filter">
+  <select name="kind" aria-label="Kind"><option value="">all kinds</option><option value="primary"{{if eq .Data.Kind "primary"}} selected{{end}}>primary</option><option value="secondary"{{if eq .Data.Kind "secondary"}} selected{{end}}>secondary</option></select>
+  <button>Filter</button>
+  <span class="spacer"></span>
+  {{template "act" (act $.CSRF "zone-create" "/zones" "New zone…")}}
+  {{template "act" (act $.CSRF "import-bind-named-conf" "/zones" "Import from named.conf…")}}
+</form>
+<div class="card">
+<table><thead><tr><th>Zone</th><th>Kind</th><th>Views</th><th class="n">Records</th><th class="n">Serial</th><th>DNSSEC</th><th>Catalog</th><th>Storage</th><th>State</th></tr></thead><tbody>
+{{range .Data.Zones}}<tr><td><a href="/zones/{{.Name}}">{{.Name}}</a></td><td>{{.Kind}}</td><td>{{join .Views ", "}}</td><td class="n">{{num .Records}}</td><td class="n">{{.Serial}}</td>
+<td>{{if .Signed}}<span class="pill ok">{{.Denial}}</span>{{else}}<span class="muted">unsigned</span>{{end}}</td><td>{{.Catalog}}</td><td>{{.Storage}}</td>
+<td>{{if .Expired}}<span class="pill bad">expired</span>{{else}}<span class="pill ok">loaded</span>{{end}}</td></tr>
+{{else}}<tr><td colspan="9" class="muted">No zones match.</td></tr>{{end}}
+</tbody></table></div>
+{{end}}

@@ -1,0 +1,8 @@
+{{define "content"}}
+<div class="card"><h2>Views</h2><table><thead><tr><th>View</th><th>Clients</th><th class="n">Zones</th><th>Recursion</th><th>Forwarding</th></tr></thead><tbody>
+{{range .Data.Views}}<tr><td>{{.Name}}</td><td>{{join .Clients ", "}}</td><td class="n">{{.Zones}}</td><td>{{if .Recursion}}<span class="pill ok">allowed</span>{{else}}<span class="pill">refused</span>{{end}}</td><td>{{join .Forwarders "; "}}</td></tr>{{end}}
+</tbody></table></div>
+<div class="card"><h2>Catalog zones (RFC 9432)</h2><table><thead><tr><th>Catalog</th><th>Role</th><th>Primary</th><th>Members</th><th class="n">Serial</th></tr></thead><tbody>
+{{range .Data.Catalogs}}<tr><td>{{.Name}}</td><td><span class="pill">{{.Role}}</span></td><td>{{.Primary}}</td><td>{{join .Members ", "}}</td><td class="n">{{.Serial}}</td></tr>{{end}}
+</tbody></table><p class="muted">A producer lists the primary's zones; a consumer (secondary) adds and removes zones as members change.</p></div>
+{{end}}

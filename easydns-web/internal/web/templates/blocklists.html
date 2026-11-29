@@ -1,0 +1,10 @@
+{{define "content"}}
+<div class="card"><h2>Lists and update schedule</h2><table><thead><tr><th>Name</th><th>Source</th><th class="n">Rules</th><th>Every</th><th>Last run</th><th>Next run</th><th>Result</th><th></th></tr></thead><tbody>
+{{range .Data.Lists}}<tr><td>{{.Name}}</td><td class="wrap">{{.URL}}</td><td class="n">{{num .Rules}}</td><td>{{.Interval}}</td><td>{{rel .LastRun}}</td><td>{{rel .NextRun}}</td>
+<td>{{if .LastOK}}<span class="pill ok">ok</span>{{else}}<span class="pill bad">error</span>{{end}} <span class="muted">{{.Message}}</span></td><td>{{template "act" (act $.CSRF "blocklist-update-now" "/blocklists" "Update now")}}</td></tr>{{end}}
+</tbody></table><p class="muted">The built-in scheduler downloads lists in the background with conditional requests (ETag / If-Modified-Since); a failed download keeps the previous copy.</p></div>
+<form class="card form" method="post" action="/action/blocklist-rule"><h2>Add a rule</h2>
+<input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="back" value="/blocklists">
+<label class="grow">Domain <input name="domain" placeholder="ads.example"></label>
+<label>Types <input name="types" placeholder="any"></label><button class="primary">Block</button></form>
+{{end}}

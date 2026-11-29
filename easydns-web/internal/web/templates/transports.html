@@ -1,0 +1,14 @@
+{{define "content"}}
+<div class="card"><h2>Listeners</h2><table><thead><tr><th>Transport</th><th>Address</th><th class="n">Open connections</th></tr></thead><tbody>
+{{range .Data.Listeners}}<tr><td><span class="pill">{{.Transport}}</span></td><td>{{.Address}}</td><td class="n">{{.Clients}}</td></tr>{{end}}
+</tbody></table><p class="muted">DoQ (RFC 9250) and DoH3 use QUIC on UDP; they share the DoT/DoH certificate.</p></div>
+<div class="card"><h2>Upstreams</h2><table><thead><tr><th>Group</th><th>Address</th><th>Transport</th><th>SPKI pins</th><th class="n">RTT</th><th class="n">Queries</th><th class="n">Failures</th><th>Health</th></tr></thead><tbody>
+{{range .Data.Upstreams}}<tr><td>{{.Group}}</td><td class="wrap">{{.Address}}</td><td><span class="pill">{{.Transport}}</span></td><td class="mono wrap">{{range .Pins}}{{.}}<br>{{else}}<span class="muted">CA only</span>{{end}}</td>
+<td class="n">{{printf "%.1f" .RTTms}} ms</td><td class="n">{{num .Queries}}</td><td class="n">{{num .Failures}}</td><td>{{if .Healthy}}<span class="pill ok">up</span>{{else}}<span class="pill bad">down</span>{{end}}</td></tr>{{end}}
+</tbody></table></div>
+<form class="card form" method="post" action="/action/upstream-add"><h2>Add upstream</h2>
+<input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="back" value="/transports">
+<label>Transport <select name="transport"><option>udp</option><option>dot</option><option>doh</option><option>doq</option><option>doh3</option></select></label>
+<label class="grow">Address <input name="address" placeholder="tls://dns.example@192.0.2.53:853"></label>
+<label class="grow">SPKI pin (sha256/base64) <input name="pin" placeholder="sha256/…"></label><button class="primary">Add</button></form>
+{{end}}
