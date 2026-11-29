@@ -172,14 +172,36 @@ fn cache_hit(shared: &Shared, raw: &[u8], profile: u64, transport: Transport, st
 /// no parsing. Anything else goes to [`handle_with`].
 pub fn udp_fast_path(shared: &Shared, raw: &[u8], client: SocketAddr) -> FastPath {
     let rt = shared.rt();
-    if !shared.packet_cache.enabled() || rt.cfg.logging.query_log {
+    if rt.cfg.logging.query_log || (!shared.packet_cache.enabled() && !rt.cfg.server.authoritative_fast_path) {
         return FastPath::Miss(None);
     }
     let decision = rt.ratelimit.check(client.ip());
     if decision == RateDecision::Allow {
+        let start = Instant::now();
         let profile = rt.client_profile(client.ip(), false);
-        if let Some(b) = cache_hit(shared, raw, profile, Transport::Udp, Instant::now()) {
+        if shared.packet_cache.enabled()
+            && let Some(b) = cache_hit(shared, raw, profile, Transport::Udp, start)
+        {
             return FastPath::Hit(b);
+        }
+        // Authoritative answers need no I/O: build them right here, without a task, and
+        // send them in the receive loop's batch.
+        if let Some(p) = crate::fastpath::parse(raw) {
+            let generation = shared.packet_cache.current_generation();
+            let limit = p.edns.map_or(512, |(payload, _)| payload.max(512)).min(rt.cfg.server.max_udp_payload.max(512)) as usize;
+            if let Some((bytes, rcode)) = crate::fastpath::answer(&rt, &p, dns_policy::canonical_ip(client.ip()), Some(limit)) {
+                let qtype: &'static str = p.qtype.into();
+                shared.metrics.query(Transport::Udp.as_str(), qtype);
+                shared.metrics.response(rcode, Source::Authoritative.as_str(), start.elapsed());
+                let meta = crate::packet_cache::StoreMeta {
+                    kind: crate::packet_cache::Kind::Authoritative,
+                    generation,
+                    rcode,
+                    source: Source::Authoritative.as_str(),
+                };
+                shared.packet_cache.store(raw, profile, &bytes, meta);
+                return FastPath::Hit(bytes);
+            }
         }
     }
     FastPath::Miss(Some(decision))
@@ -254,6 +276,25 @@ async fn handle_inner(
     slot: &CacheSlot,
     start: Instant,
 ) -> Reply {
+    // Authoritative fast path: no Message decode/encode for plain queries to local zones.
+    let decision = if transport == Transport::Udp { rl.unwrap_or_else(|| rt.ratelimit.check(client.ip())) } else { RateDecision::Allow };
+    let rl = Some(decision);
+    if decision == RateDecision::Allow
+        && let Some(p) = crate::fastpath::parse(raw)
+    {
+        let ip = dns_policy::canonical_ip(client.ip());
+        let limit = (transport == Transport::Udp).then(|| {
+            let client_max = p.edns.map_or(512, |(payload, _)| payload.max(512));
+            client_max.min(rt.cfg.server.max_udp_payload.max(512)) as usize
+        });
+        if let Some((bytes, rcode)) = crate::fastpath::answer(&rt, &p, ip, limit) {
+            let qtype: &'static str = p.qtype.into();
+            shared.metrics.query(transport.as_str(), qtype);
+            shared.metrics.response(rcode, Source::Authoritative.as_str(), start.elapsed());
+            let _ = slot.info.set((Source::Authoritative, rcode));
+            return Reply::One(bytes);
+        }
+    }
     let req = match Message::from_vec(raw) {
         Ok(m) => m,
         Err(_) => {

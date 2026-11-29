@@ -503,3 +503,84 @@ async fn catalog_zones_provision_secondaries() {
     c.shutdown().await;
     p.shutdown().await;
 }
+
+/// The authoritative fast path answers exactly like the full path.
+#[tokio::test(flavor = "multi_thread")]
+async fn fast_path_matches_full_path() {
+    let dir = tmpdir("fastpath");
+    write(
+        &dir,
+        "z.zone",
+        "$TTL 300\n@ IN SOA ns hm 5 3600 600 86400 60\n@ IN NS ns\n@ IN MX 10 mail\nns IN A 192.0.2.1\nmail IN A 192.0.2.25\nmail IN AAAA 2001:db8::25\n\
+         www IN A 192.0.2.80\nwww IN TXT \"hello world\"\n*.w IN A 192.0.2.7\nalias IN CNAME www\nout IN CNAME www.example.net.\n\
+         a.b.c IN A 192.0.2.9\nsub IN NS ns.sub\nns.sub IN A 192.0.2.53\n_sip._tcp IN SRV 0 5 5060 mail\nold IN DNAME www\n",
+    );
+    let mk = |fast: bool, signed: bool, tag: &str| {
+        format!(
+            "server: {{ listen: [\"127.0.0.1:0\"], data_dir: data-{tag}, authoritative_fast_path: {fast} }}\napi: {{ enabled: false }}\nrate_limit: {{ enabled: false }}\ncache: {{ answer_entries: 0 }}\n\
+             zones: [ {{ name: example.test, type: primary, file: z.zone{} }} ]\n",
+            if signed { ", dnssec: { keys_dir: keys, denial: nsec3 }" } else { "" }
+        )
+    };
+    for signed in [false, true] {
+        let fast = start(&dir, &mk(true, signed, &format!("f{signed}"))).await;
+        let slow = start(&dir, &mk(false, signed, &format!("s{signed}"))).await;
+        let names = [
+            "example.test.",
+            "WWW.Example.Test.",
+            "nope.example.test.",
+            "x.w.example.test.",
+            "c.example.test.",
+            "b.c.example.test.",
+            "mail.example.test.",
+            "alias.example.test.",
+            "out.example.test.",
+            "host.sub.example.test.",
+            "_sip._tcp.example.test.",
+            "q.old.example.test.",
+        ];
+        let types = [
+            RecordType::A,
+            RecordType::AAAA,
+            RecordType::MX,
+            RecordType::TXT,
+            RecordType::NS,
+            RecordType::SOA,
+            RecordType::SRV,
+            RecordType::DS,
+            RecordType::CNAME,
+        ];
+        let mut compared = 0;
+        for name in names {
+            for t in types {
+                for (edns, dnssec) in [(false, false), (true, false), (true, true)] {
+                    let o = QueryOptions { edns, dnssec_ok: dnssec, recursion_desired: false, ..Default::default() };
+                    let msg = dns_core::client::build_query(&n(name), t, &o);
+                    let a = exchange(fast.bound.dns[0], msg.clone(), &o).await.unwrap().message;
+                    let b = exchange(slow.bound.dns[0], msg, &o).await.unwrap().message;
+                    let ctx = format!("{name} {t} edns={edns} do={dnssec} signed={signed}");
+                    assert_eq!(a.metadata.response_code, b.metadata.response_code, "{ctx}");
+                    assert_eq!(
+                        (a.metadata.authoritative, a.metadata.recursion_available, a.metadata.truncation, a.metadata.recursion_desired),
+                        (b.metadata.authoritative, b.metadata.recursion_available, b.metadata.truncation, b.metadata.recursion_desired),
+                        "{ctx}"
+                    );
+                    assert_eq!(a.queries, b.queries, "{ctx}");
+                    assert_eq!(a.answers, b.answers, "{ctx}");
+                    assert_eq!(a.authorities, b.authorities, "{ctx}");
+                    assert_eq!(a.additionals, b.additionals, "{ctx}");
+                    assert_eq!(
+                        a.edns.as_ref().map(|e| (e.max_payload(), e.flags().dnssec_ok)),
+                        b.edns.as_ref().map(|e| (e.max_payload(), e.flags().dnssec_ok)),
+                        "{ctx}"
+                    );
+                    compared += 1;
+                }
+            }
+        }
+        assert_eq!(compared, 12 * 9 * 3);
+        // the fast path was really used
+        fast.shutdown().await;
+        slow.shutdown().await;
+    }
+}

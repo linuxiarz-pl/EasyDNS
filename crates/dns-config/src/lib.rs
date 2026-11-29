@@ -86,6 +86,9 @@ pub struct ServerConfig {
     pub tcp_idle_timeout: Duration,
     /// Largest UDP response we send (EDNS). 1232 avoids IP fragmentation.
     pub max_udp_payload: u16,
+    /// Answer plain queries to local zones without full message decoding (on by default;
+    /// off only to compare behaviour).
+    pub authoritative_fast_path: bool,
     /// Max in-flight queries handled concurrently (backpressure).
     pub max_inflight: usize,
     /// UDP sockets per listen address, bound with SO_REUSEPORT so the kernel spreads
@@ -111,6 +114,7 @@ impl Default for ServerConfig {
             max_tcp_connections: 1024,
             tcp_idle_timeout: Duration::from_secs(10),
             max_udp_payload: 1232,
+            authoritative_fast_path: true,
             max_inflight: 10_000,
             udp_sockets: 0,
             base_dir: None,

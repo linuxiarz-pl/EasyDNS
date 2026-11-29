@@ -18,6 +18,7 @@ pub mod blocklists;
 pub mod catalog;
 pub mod check;
 pub mod coalesce;
+pub mod fastpath;
 pub mod handler;
 pub mod hosts;
 pub mod listener;
