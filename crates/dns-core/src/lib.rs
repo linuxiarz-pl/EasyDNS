@@ -30,6 +30,8 @@ pub mod prelude {
 
 pub mod answer;
 pub mod dnssec;
+pub mod pin;
+pub mod quic;
 pub mod tls;
 pub mod tls_pool;
 

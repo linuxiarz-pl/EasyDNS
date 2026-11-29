@@ -2,6 +2,14 @@
 
 All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and SemVer.
 
+## [Unreleased]
+
+### Added
+
+- **DNS over QUIC** (RFC 9250) and **DNS over HTTP/3**, server and client: `tls.doq_listen`, `tls.doh3_listen` (same certificate as DoT/DoH, reloaded on change); upstreams `quic://ip#name` and `h3://ip/dns-query#name` keep one QUIC connection and open a stream per query. DoH over HTTP/1.1/2 advertises HTTP/3 with `Alt-Svc`. 0-RTT is off; DoQ queries with a non-zero message ID close the connection with `DOQ_PROTOCOL_ERROR`. Metrics: `dns_queries_total{transport="doq"|"doh3"}`.
+- **Upstream certificate pinning**: `tls://ip#name;pin-sha256=BASE64` (repeatable; also for `https://`, `quic://`, `h3://`). The certificate must pass the CA check *and* a key in its chain must match a pin.
+- `edot --quic`, `edoh --http3`, `--pin` for both.
+
 ## [0.1.2]
 
 ### Changed

@@ -121,6 +121,9 @@ pub struct Shared {
     pub version: &'static str,
     /// Encoded answers for repeated queries (see `packet_cache`).
     pub packet_cache: crate::packet_cache::PacketCache,
+    /// `Alt-Svc` advertised by DoH (HTTP/1.1, HTTP/2) when a DoH3 listener exists.
+    /// Set once the DoH3 listener is bound (its real port).
+    pub alt_svc: std::sync::OnceLock<hyper::header::HeaderValue>,
 }
 
 impl Shared {
@@ -128,6 +131,7 @@ impl Shared {
         let audit = AuditLog::new(Some(rt.cfg.data_dir().join("audit.log")));
         let packet_cache = crate::packet_cache::PacketCache::new(rt.cfg.cache.answer_entries, rt.cfg.cache.answer_max_age);
         Self {
+            alt_svc: std::sync::OnceLock::new(),
             packet_cache,
             metrics,
             cache,

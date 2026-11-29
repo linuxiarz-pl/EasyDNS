@@ -611,6 +611,10 @@ pub struct TlsConfig {
     pub doh_listen: Vec<SocketAddr>,
     /// Serve DoH over plain HTTP (only behind a TLS-terminating reverse proxy!).
     pub doh_plaintext_behind_proxy: bool,
+    /// DNS-over-QUIC listeners (RFC 9250, UDP, e.g. `0.0.0.0:853`).
+    pub doq_listen: Vec<SocketAddr>,
+    /// DNS-over-HTTP/3 listeners (UDP, e.g. `0.0.0.0:443`).
+    pub doh3_listen: Vec<SocketAddr>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

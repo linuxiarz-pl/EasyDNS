@@ -23,6 +23,8 @@ pub struct Bound {
     pub dns: Vec<SocketAddr>,
     pub dot: Vec<SocketAddr>,
     pub doh: Vec<SocketAddr>,
+    pub doq: Vec<SocketAddr>,
+    pub doh3: Vec<SocketAddr>,
 }
 
 /// Running server.
@@ -80,9 +82,10 @@ impl Server {
             bound.dns.push(port_addr);
             tracing::info!(%port_addr, "DNS listener started");
         }
-        if !cfg.tls.dot_listen.is_empty() || (!cfg.tls.doh_listen.is_empty() && !cfg.tls.doh_plaintext_behind_proxy) {
+        let quic = !cfg.tls.doq_listen.is_empty() || !cfg.tls.doh3_listen.is_empty();
+        if !cfg.tls.dot_listen.is_empty() || (!cfg.tls.doh_listen.is_empty() && !cfg.tls.doh_plaintext_behind_proxy) || quic {
             let (Some(c), Some(k)) = (&cfg.tls.cert_file, &cfg.tls.key_file) else {
-                return Err("tls.cert_file and tls.key_file are required for DoT/DoH".into());
+                return Err("tls.cert_file and tls.key_file are required for DoT/DoH/DoQ/DoH3".into());
             };
             let (c, k) = (cfg.resolve_path(c), cfg.resolve_path(k));
             let certs = crate::tls::CertStore::load(&c, &k)?;
@@ -93,7 +96,31 @@ impl Server {
                 bound.dot.push(l.local_addr().map_err(|e| e.to_string())?);
                 tasks.push(tokio::spawn(crate::tls::serve_dot(Arc::clone(&shared), l, tls, rx.clone())));
             }
+            let idle = cfg.server.tcp_idle_timeout;
+            for addr in &cfg.tls.doq_listen {
+                let ep = crate::quic::bind(*addr, Arc::clone(&certs), crate::quic::ALPN_DOQ, idle)?;
+                bound.doq.push(ep.local_addr().map_err(|e| e.to_string())?);
+                tracing::info!(%addr, "DoQ listener started");
+                tasks.push(tokio::spawn(crate::quic::serve_doq(Arc::clone(&shared), ep, rx.clone())));
+            }
+            for addr in &cfg.tls.doh3_listen {
+                let ep = crate::quic::bind(*addr, Arc::clone(&certs), crate::quic::ALPN_H3, idle)?;
+                let local = ep.local_addr().map_err(|e| e.to_string())?;
+                if let Ok(v) = hyper::header::HeaderValue::from_str(&format!("h3=\":{}\"; ma=86400", local.port())) {
+                    let _ = shared.alt_svc.set(v);
+                }
+                bound.doh3.push(local);
+                tracing::info!(%addr, "DoH3 listener started");
+                tasks.push(tokio::spawn(crate::quic::serve_doh3(Arc::clone(&shared), ep, rx.clone())));
+            }
             for addr in &cfg.tls.doh_listen {
+                if cfg.tls.doh_plaintext_behind_proxy {
+                    let l = crate::listener::bind_tcp(*addr).map_err(|e| format!("bind DoH {addr}: {e}"))?;
+                    bound.doh.push(l.local_addr().map_err(|e| e.to_string())?);
+                    tracing::warn!(%addr, "DoH served WITHOUT TLS (doh_plaintext_behind_proxy)");
+                    tasks.push(tokio::spawn(crate::tls::serve_doh(Arc::clone(&shared), l, None, rx.clone())));
+                    continue;
+                }
                 let tls = crate::tls::server_config_with(Arc::clone(&certs), crate::tls::DOH_ALPN)?;
                 let l = crate::listener::bind_tcp(*addr).map_err(|e| format!("bind DoH {addr}: {e}"))?;
                 bound.doh.push(l.local_addr().map_err(|e| e.to_string())?);

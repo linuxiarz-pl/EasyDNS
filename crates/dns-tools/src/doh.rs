@@ -35,6 +35,12 @@ pub struct Args {
     /// Use HTTP/2 (as browsers do) instead of HTTP/1.1; reports whether h2 was negotiated
     #[arg(long)]
     pub http2: bool,
+    /// Use HTTP/3 (QUIC)
+    #[arg(long, conflicts_with = "http2")]
+    pub http3: bool,
+    /// Require this SPKI pin (sha256/BASE64; repeatable)
+    #[arg(long = "pin")]
+    pub pins: Vec<String>,
 }
 
 pub fn main() -> ExitCode {
@@ -63,7 +69,7 @@ pub async fn run(a: Args) -> ExitCode {
         },
         None => None,
     };
-    let cfg = match dns_core::tls::client_config(ca.as_deref(), a.insecure, &[b"http/1.1"]) {
+    let cfg = match tool_tls_config(ca.as_deref(), a.insecure, &a.pins, &[b"http/1.1"]) {
         Ok(c) => c,
         Err(e) => return fail("edoh", EXIT_USAGE, e),
     };
@@ -72,8 +78,21 @@ pub async fn run(a: Args) -> ExitCode {
     let Ok(bytes) = q.to_vec() else { return fail("edoh", EXIT_INTERNAL, "encode") };
     let method = if a.method == "get" { DohMethod::Get } else { DohMethod::Post };
     let timeout = parse_duration(&a.timeout).unwrap_or(Duration::from_secs(5));
+    if a.http3 {
+        let c = match dns_core::quic::Doh3Client::new(addr, &sni, path, &cfg) {
+            Ok(c) => c,
+            Err(e) => return fail("edoh", EXIT_USAGE, e),
+        };
+        let start = std::time::Instant::now();
+        return match c.exchange(&bytes, timeout).await {
+            Ok(raw) => {
+                print_quic_answer("edoh", &format!("DoH POST {} over HTTP/3", a.url), &raw, start.elapsed().as_secs_f64() * 1000.0, a.json)
+            }
+            Err(e) => net_error("edoh", &e),
+        };
+    }
     if a.http2 {
-        let base = match dns_core::tls::client_config(ca.as_deref(), a.insecure, &[]) {
+        let base = match tool_tls_config(ca.as_deref(), a.insecure, &a.pins, &[]) {
             Ok(c) => c,
             Err(e) => return fail("edoh", EXIT_USAGE, e),
         };

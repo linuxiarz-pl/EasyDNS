@@ -173,7 +173,8 @@ policy: { blocklists: [ { name, file|url, category, enabled } ], allowlist: [], 
           block_address_v4: 0.0.0.0, block_address_v6: "::", block_ttl: 60, exempt_clients: [], log_blocked: true }
 hosts: { files: [], ttl: 0, domain: null, reload_interval: 5s }   # /etc/hosts-format files answered first (dnsmasq style), see hosts.md
 rate_limit: { enabled: true, per_client_qps: 200, burst: 400, global_qps: 0, slip: 2, exempt_clients: [loopback] }  # global_qps 0 = no server-wide cap
-tls: { cert_file, key_file, dot_listen: [], doh_listen: [], doh_plaintext_behind_proxy: false }   # certificate files re-read within 60 s of a change
+tls: { cert_file, key_file, dot_listen: [], doh_listen: [], doh_plaintext_behind_proxy: false,
+       doq_listen: [], doh3_listen: [] }   # DoQ/DoH3 are UDP; certificate files re-read within 60 s of a change
 api: { enabled: true, listen: 127.0.0.1:9953, auth_required: true, local_token: true, tokens: [], allowed_clients: [loopback], requests_per_minute: 600 }
 metrics: { enabled: true, listen: 127.0.0.1:9090 }
 ```
@@ -209,8 +210,10 @@ change. Details and a dnsmasq translation table: [hosts.md](hosts.md).
 ## Upstream syntax
 
 `1.1.1.1`, `1.1.1.1:53`, `[2606:4700::1111]:53`, `tcp://1.1.1.1`,
-`tls://1.1.1.1#cloudflare-dns.com`, `https://1.1.1.1/dns-query#cloudflare-dns.com`
-(`#name` is the TLS certificate name and is mandatory for TLS upstreams).
+`tls://1.1.1.1#cloudflare-dns.com`, `https://1.1.1.1/dns-query#cloudflare-dns.com`,
+`quic://94.140.14.14#dns.adguard-dns.com` (DoQ, port 853), `h3://1.1.1.1/dns-query#cloudflare-dns.com`
+(DoH over HTTP/3, port 443). `#name` is the TLS certificate name and is mandatory for
+encrypted upstreams; `;pin-sha256=BASE64` after it pins the server key (repeatable).
 DoT upstreams use a pool of persistent connections; DoH upstreams use one persistent,
 multiplexed HTTP/2 connection (HTTP/1.1 if the server lacks h2). Certificates are checked
 against the built-in Mozilla roots plus `upstreams.tls_ca_file`. See

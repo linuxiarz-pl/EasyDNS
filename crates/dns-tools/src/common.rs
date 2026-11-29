@@ -219,6 +219,43 @@ pub fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+/// TLS client config for the diagnostics tools: CA (+ extra roots) and optional SPKI pins,
+/// or no verification with `--insecure`.
+pub fn tool_tls_config(
+    ca: Option<&[u8]>,
+    insecure: bool,
+    pins: &[String],
+    alpn: &[&[u8]],
+) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+    if insecure {
+        return dns_core::tls::client_config(ca, true, alpn).map_err(|e| e.to_string());
+    }
+    let pins = pins.iter().map(|p| dns_core::pin::parse_pin(p)).collect::<Result<Vec<_>, _>>()?;
+    dns_core::pin::pinned_client_config(ca, &pins, alpn).map_err(|e| e.to_string())
+}
+
+/// Print a DoQ / DoH3 answer in the tools' common style.
+pub fn print_quic_answer(tool: &str, what: &str, raw: &[u8], total_ms: f64, json: bool) -> std::process::ExitCode {
+    let m = match dns_core::proto::op::Message::from_vec(raw) {
+        Ok(m) => m,
+        Err(e) => return fail(tool, EXIT_INTERNAL, format!("invalid DNS response: {e}")),
+    };
+    if json {
+        print_structured(
+            &serde_json::json!({ "transport": what, "total_ms": total_ms, "status": rcode_str(m.metadata.response_code),
+                "answer": m.answers.iter().map(rr_json).collect::<Vec<_>>() }),
+            false,
+        );
+    } else {
+        println!(";; {what}, total {total_ms:.1} ms");
+        println!(";; status {}  flags: {}", rcode_str(m.metadata.response_code), flags_str(&m));
+        for r in &m.answers {
+            println!("{}", rr_line(r));
+        }
+    }
+    std::process::ExitCode::SUCCESS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -389,11 +389,14 @@ pub(crate) fn validate(c: &Config) -> Vec<ValidationIssue> {
     }
 
     // TLS
-    let needs_tls = !c.tls.dot_listen.is_empty() || (!c.tls.doh_listen.is_empty() && !c.tls.doh_plaintext_behind_proxy);
+    let needs_tls = !c.tls.dot_listen.is_empty()
+        || (!c.tls.doh_listen.is_empty() && !c.tls.doh_plaintext_behind_proxy)
+        || !c.tls.doq_listen.is_empty()
+        || !c.tls.doh3_listen.is_empty();
     if needs_tls {
         for (f, val) in [("tls.cert_file", &c.tls.cert_file), ("tls.key_file", &c.tls.key_file)] {
             match val {
-                None => v.err(f, "required when DoT/DoH listeners are configured"),
+                None => v.err(f, "required when DoT/DoH/DoQ/DoH3 listeners are configured"),
                 Some(p) if !c.resolve_path(p).is_file() => v.err(f, format!("file not found: {}", c.resolve_path(p).display())),
                 _ => {}
             }

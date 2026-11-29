@@ -31,6 +31,12 @@ data-encoding.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.30", default-features = false, features = ["socket", "uio", "net"] }
 
+quinn.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
+http.workspace = true
+ring.workspace = true
+
 [dev-dependencies]
 rcgen.workspace = true
 

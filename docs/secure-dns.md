@@ -1,4 +1,4 @@
-# Encrypted DNS: DNS-over-TLS and DNS-over-HTTPS
+# Encrypted DNS: DoT, DoH, DoQ and DoH3
 
 EasyDNS speaks encrypted DNS in both directions:
 
@@ -6,6 +6,9 @@ EasyDNS speaks encrypted DNS in both directions:
 |---|---|---|
 | **Server** – your clients → EasyDNS | port 853, ALPN `dot`, many queries per connection (RFC 7766) | GET and POST on `/dns-query`, **HTTP/2** (multiplexed) and HTTP/1.1 (keep-alive), ALPN `h2`, `http/1.1` |
 | **Client** – EasyDNS → upstream resolvers | pool of persistent connections per upstream | one persistent **HTTP/2** connection per upstream carrying all concurrent queries; HTTP/1.1 fallback |
+
+DNS over QUIC (RFC 9250, ALPN `doq`, UDP 853) and DNS over HTTP/3 (ALPN `h3`, UDP 443) are
+supported in both directions too – see [section 4](#4-dns-over-quic-and-http3).
 
 TLS is rustls (TLS 1.2/1.3, no legacy ciphers). Server certificates are reloaded
 automatically within 60 s after the files change (Let's Encrypt renewals need no
@@ -117,3 +120,58 @@ trips (e.g. 40–60 ms to a resolver 20 ms away).
 | 443/tcp | DoH | as needed |
 | 127.0.0.1:9953 | REST API / CLI | loopback only |
 | 127.0.0.1:9090 | Prometheus metrics | loopback / monitoring network |
+
+## 4. DNS over QUIC and HTTP/3
+
+```yaml
+tls:
+  cert_file: /etc/easydns/tls/fullchain.pem
+  key_file:  /etc/easydns/tls/privkey.pem
+  doq_listen:  ["0.0.0.0:853", "[::]:853"]     # UDP; can share the port number with DoT (TCP)
+  doh3_listen: ["0.0.0.0:443", "[::]:443"]     # UDP; DoH on TCP 443 then sends Alt-Svc: h3=":443"
+```
+
+* QUIC carries every query on its own stream: one lost packet delays only that query
+  (no head-of-line blocking as in DoT/DoH over TCP), and the handshake is one round trip.
+* Same policies and limits as DoT/DoH: recursion ACL, rate limits, block lists, views;
+  connections count against `server.max_tcp_connections`; 100 concurrent streams per
+  connection; a query must arrive within 10 s; idle timeout `server.tcp_idle_timeout`
+  (minimum 30 s).
+* Security: QUIC address validation and the 3× anti-amplification limit apply, 0-RTT is
+  disabled (no replayed queries), a DoQ query with a non-zero message ID closes the
+  connection with `DOQ_PROTOCOL_ERROR` (RFC 9250 §4.2.1). Zone transfers over DoQ are
+  allowed for clients permitted by `allow_transfer` (RFC 9103 recommends TLS for XFR).
+* Firewall: open **UDP** 853/443 in addition to TCP.
+
+Upstreams:
+
+```yaml
+upstreams:
+  servers:
+    - "quic://94.140.14.14#dns.adguard-dns.com"
+    - "h3://1.1.1.1/dns-query#cloudflare-dns.com"
+```
+
+Check: `edot 192.0.2.53 example.com --quic --tls-name dns.example.com`,
+`edoh https://192.0.2.53/dns-query example.com --http3 --tls-name dns.example.com`.
+
+## 5. Upstream certificate pinning
+
+A pin fixes the upstream's public key in addition to the CA check, so a wrongly issued
+certificate for the same name is not accepted:
+
+```yaml
+upstreams:
+  servers:
+    - "tls://192.0.2.53#dns.example.com;pin-sha256=YLh1dUR9y6Kja30RrAn7JKnbQG/uEtLMkBgFF2Fuihg="
+```
+
+* Format: RFC 7469 (`pin-sha256=`, or `sha256/…`), the SHA-256 of the DER
+  SubjectPublicKeyInfo; repeat it for a backup key. Works for `tls://`, `https://`,
+  `quic://`, `h3://`.
+* Any certificate of the presented chain may match: pinning your intermediate CA survives
+  leaf key changes; pinning the leaf key survives renewals that keep the key
+  (certbot `--reuse-key`).
+* Compute a pin:
+  `openssl x509 -in cert.pem -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64`
+* Test before deploying: `edot 192.0.2.53 example.com --tls-name dns.example.com --pin sha256/…`.

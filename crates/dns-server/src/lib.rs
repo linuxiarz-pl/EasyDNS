@@ -20,6 +20,7 @@ pub mod handler;
 pub mod hosts;
 pub mod listener;
 pub mod packet_cache;
+pub mod quic;
 pub mod router;
 pub mod runtime;
 pub mod server;

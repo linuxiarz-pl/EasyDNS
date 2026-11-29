@@ -23,6 +23,10 @@ pub enum Transport {
     Tcp,
     Dot,
     Doh,
+    /// DNS over QUIC (RFC 9250).
+    Doq,
+    /// DNS over HTTP/3.
+    Doh3,
 }
 
 impl Transport {
@@ -32,6 +36,8 @@ impl Transport {
             Transport::Tcp => "tcp",
             Transport::Dot => "dot",
             Transport::Doh => "doh",
+            Transport::Doq => "doq",
+            Transport::Doh3 => "doh3",
         }
     }
     fn stream(self) -> bool {

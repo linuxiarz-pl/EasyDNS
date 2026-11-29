@@ -243,3 +243,127 @@ zones: [ { name: example.test, type: primary, file: z.zone } ]
     );
     h.shutdown().await;
 }
+
+fn spki_pin_of(pem: &[u8]) -> String {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let der = CertificateDer::pem_slice_iter(pem).next().unwrap().unwrap();
+    dns_core::pin::format_pin(&dns_core::pin::spki_sha256(&der).unwrap())
+}
+
+/// DoQ (RFC 9250) and DoH3 listeners, the matching clients, and SPKI pinning.
+#[tokio::test(flavor = "multi_thread")]
+async fn doq_and_doh3() {
+    use dns_core::quic::{Doh3Client, DoqClient};
+    let dir = tmpdir("quic");
+    let ca = cert(&dir);
+    write(&dir, "z.zone", "$TTL 60\n@ IN SOA ns hm 1 3600 600 86400 60\n@ IN NS ns\nns IN A 127.0.0.1\nwww IN A 192.0.2.80\n");
+    let h = start(
+        &dir,
+        r#"
+server: { listen: ["127.0.0.1:0"], data_dir: data }
+api: { enabled: false }
+rate_limit: { enabled: false }
+tls: { cert_file: cert.pem, key_file: key.pem, doq_listen: ["127.0.0.1:0"], doh3_listen: ["127.0.0.1:0"], doh_listen: ["127.0.0.1:0"] }
+zones: [ { name: example.net, type: primary, file: z.zone } ]
+"#,
+    )
+    .await;
+    let (doq, doh3) = (h.bound.doq[0], h.bound.doh3[0]);
+    let q = build_query(&n("www.example.net."), RecordType::A, &QueryOptions::default()).to_vec().unwrap();
+    let good_pin = dns_core::pin::parse_pin(&spki_pin_of(&ca)).unwrap();
+    let base = dns_core::pin::pinned_client_config(Some(&ca), &[good_pin], &[]).unwrap();
+
+    // DoQ: one connection, many concurrent streams; the caller's message ID is kept.
+    let c = std::sync::Arc::new(DoqClient::new(doq, "dns.test", &base).unwrap());
+    let raw = c.exchange(&q, Duration::from_secs(3)).await.unwrap();
+    assert_eq!(&raw[..2], &q[..2]);
+    assert_eq!(answers(&Message::from_vec(&raw).unwrap()), vec!["A 192.0.2.80"]);
+    let mut tasks = Vec::new();
+    for _ in 0..50 {
+        let (c, q) = (c.clone(), q.clone());
+        tasks.push(tokio::spawn(async move { c.exchange(&q, Duration::from_secs(5)).await.is_ok() }));
+    }
+    for t in tasks {
+        assert!(t.await.unwrap());
+    }
+
+    // DoH3 (POST) over one HTTP/3 connection.
+    let h3 = Doh3Client::new(doh3, "dns.test", "/dns-query", &base).unwrap();
+    for _ in 0..5 {
+        let raw = h3.exchange(&q, Duration::from_secs(3)).await.unwrap();
+        assert_eq!(answers(&Message::from_vec(&raw).unwrap()), vec!["A 192.0.2.80"]);
+    }
+
+    // A wrong pin is rejected even though the CA is trusted.
+    let bad = dns_core::pin::pinned_client_config(Some(&ca), &[[9u8; 32]], &[]).unwrap();
+    assert!(DoqClient::new(doq, "dns.test", &bad).unwrap().exchange(&q, Duration::from_secs(3)).await.is_err());
+    assert!(Doh3Client::new(doh3, "dns.test", "/dns-query", &bad).unwrap().exchange(&q, Duration::from_secs(3)).await.is_err());
+    // An untrusted CA is rejected even with the right pin.
+    let untrusted = dns_core::pin::pinned_client_config(None, &[good_pin], &[]).unwrap();
+    assert!(DoqClient::new(doq, "dns.test", &untrusted).unwrap().exchange(&q, Duration::from_secs(3)).await.is_err());
+
+    // A DoQ query with a non-zero message ID is a protocol error (RFC 9250 §4.2.1).
+    {
+        let mut tls = (*base).clone();
+        tls.alpn_protocols = vec![b"doq".to_vec()];
+        let qc = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+        let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        ep.set_default_client_config(quinn::ClientConfig::new(std::sync::Arc::new(qc)));
+        let conn = ep.connect(doq, "dns.test").unwrap().await.unwrap();
+        let (mut s, mut r) = conn.open_bi().await.unwrap();
+        let mut framed = (q.len() as u16).to_be_bytes().to_vec();
+        framed.extend_from_slice(&q); // original, non-zero ID
+        s.write_all(&framed).await.unwrap();
+        s.finish().unwrap();
+        assert!(r.read_to_end(70_000).await.is_err());
+        assert!(matches!(conn.closed().await, quinn::ConnectionError::ApplicationClosed(c) if c.error_code == quinn::VarInt::from_u32(2)));
+    }
+
+    // DoH over HTTP/2 advertises HTTP/3.
+    let hcfg = client_config(Some(&ca), false, &[b"http/1.1"]).unwrap();
+    let doh = h.bound.doh[0];
+    let mut tls = dns_core::tls::connect_tls_stream(doh, "dns.test", hcfg).await.unwrap();
+    let b64 = data_encoding::BASE64URL_NOPAD.encode(&q);
+    tls.write_all(format!("GET /dns-query?dns={b64} HTTP/1.1\r\nHost: dns.test\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    tls.read_to_end(&mut resp).await.ok();
+    let text = String::from_utf8_lossy(&resp).to_lowercase();
+    assert!(text.contains(&format!("alt-svc: h3=\":{}\"", doh3.port())), "{text}");
+
+    // The forwarder uses quic:// and h3:// upstreams with a pin.
+    let pin = spki_pin_of(&ca);
+    for (label, server) in [("doq", format!("quic://{doq}#dns.test;{pin}")), ("doh3", format!("h3://{doh3}/dns-query#dns.test;{pin}"))] {
+        let fwd = start(
+            &dir,
+            &format!(
+                r#"
+server: {{ mode: forwarder, listen: ["127.0.0.1:0"], data_dir: data-{label} }}
+api: {{ enabled: false }}
+rate_limit: {{ enabled: false }}
+cache: {{ enabled: false }}
+upstreams: {{ strategy: failover, timeout: 3s, servers: ["{server}"], tls_ca_file: cert.pem }}
+resolution: {{ default: forward }}
+"#
+            ),
+        )
+        .await;
+        for _ in 0..5 {
+            let m = q_udp(fwd.bound.dns[0], "www.example.net.").await;
+            assert_eq!(
+                answers(&m),
+                vec!["A 192.0.2.80"],
+                "{label}: {:?}",
+                fwd.shared.rt().router.default_pool.as_ref().map(|p| p.upstreams[0].stats())
+            );
+        }
+        fwd.shutdown().await;
+    }
+    let st = h.shared.metrics.render("");
+    assert!(st.contains("dns_queries_total{transport=\"doq\"}") && st.contains("dns_queries_total{transport=\"doh3\"}"));
+    h.shutdown().await;
+}
+
+async fn q_udp(server: std::net::SocketAddr, name: &str) -> Message {
+    let msg = build_query(&n(name), RecordType::A, &QueryOptions::default());
+    dns_core::client::exchange(server, msg, &QueryOptions::default()).await.unwrap().message
+}

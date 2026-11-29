@@ -26,6 +26,12 @@ pub struct Args {
     /// Skip certificate verification (diagnostics only!)
     #[arg(long)]
     pub insecure: bool,
+    /// Use DNS over QUIC (RFC 9250) instead of DNS over TLS
+    #[arg(long)]
+    pub quic: bool,
+    /// Require this SPKI pin (sha256/BASE64; repeatable)
+    #[arg(long = "pin")]
+    pub pins: Vec<String>,
     #[arg(long, default_value = "5s")]
     pub timeout: String,
     #[arg(long)]
@@ -50,7 +56,7 @@ pub async fn run(a: Args) -> ExitCode {
         },
         None => None,
     };
-    let cfg = match dns_core::tls::client_config(ca.as_deref(), a.insecure, &[b"dot"]) {
+    let cfg = match tool_tls_config(ca.as_deref(), a.insecure, &a.pins, &[b"dot"]) {
         Ok(c) => c,
         Err(e) => return fail("edot", EXIT_USAGE, e),
     };
@@ -61,6 +67,16 @@ pub async fn run(a: Args) -> ExitCode {
         Err(e) => return fail("edot", EXIT_INTERNAL, e),
     };
     let start = std::time::Instant::now();
+    if a.quic {
+        let c = match dns_core::quic::DoqClient::new(addr, &sni, &cfg) {
+            Ok(c) => c,
+            Err(e) => return fail("edot", EXIT_USAGE, e),
+        };
+        return match c.exchange(&bytes, timeout).await {
+            Ok(raw) => print_quic_answer("edot", &format!("DoQ {addr} (SNI {sni})"), &raw, start.elapsed().as_secs_f64() * 1000.0, a.json),
+            Err(e) => net_error("edot", &e),
+        };
+    }
     match dns_core::tls::dot_exchange(addr, &sni, &bytes, timeout, cfg).await {
         Ok((raw, info)) => {
             let total = start.elapsed().as_secs_f64() * 1000.0;

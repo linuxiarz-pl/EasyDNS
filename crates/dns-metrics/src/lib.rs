@@ -8,7 +8,7 @@ use std::fmt::Write;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
-pub const TRANSPORTS: [&str; 4] = ["udp", "tcp", "dot", "doh"];
+pub const TRANSPORTS: [&str; 6] = ["udp", "tcp", "dot", "doh", "doq", "doh3"];
 pub const QTYPES: [&str; 13] = ["A", "AAAA", "CNAME", "MX", "NS", "PTR", "SOA", "SRV", "TXT", "HTTPS", "SVCB", "ANY", "OTHER"];
 pub const RCODES: [&str; 7] = ["NOERROR", "FORMERR", "SERVFAIL", "NXDOMAIN", "NOTIMP", "REFUSED", "OTHER"];
 pub const SOURCES: [&str; 7] = ["authoritative", "cache", "recursive", "forward", "blocked", "local", "refused"];
@@ -72,7 +72,7 @@ fn arr<const N: usize>() -> [AtomicU64; N] {
 
 /// Global metrics registry.
 pub struct Metrics {
-    pub queries: [AtomicU64; 4],
+    pub queries: [AtomicU64; 6],
     pub qtypes: [AtomicU64; 13],
     pub rcodes: [AtomicU64; 7],
     pub sources: [AtomicU64; 7],
@@ -135,7 +135,7 @@ fn idx(list: &[&str], v: &str) -> usize {
 
 impl Metrics {
     pub fn query(&self, transport: &str, qtype: &str) {
-        self.queries[idx(&TRANSPORTS, transport).min(3)].fetch_add(1, Relaxed);
+        self.queries[idx(&TRANSPORTS, transport)].fetch_add(1, Relaxed);
         self.qtypes[idx(&QTYPES, qtype)].fetch_add(1, Relaxed);
     }
     pub fn response(&self, rcode: &str, source: &str, elapsed: Duration) {

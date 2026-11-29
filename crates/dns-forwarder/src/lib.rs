@@ -45,6 +45,8 @@ struct State {
 enum Encrypted {
     Dot(dns_core::tls_pool::DotPool),
     Doh(dns_core::tls_pool::DohClient),
+    Doq(dns_core::quic::DoqClient),
+    Doh3(dns_core::quic::Doh3Client),
 }
 
 /// Idle DoT connections kept per upstream.
@@ -60,19 +62,29 @@ pub struct Upstream {
 }
 
 impl Upstream {
-    fn new(addr: UpstreamAddr, priority: usize, tls: Option<&Arc<rustls::ClientConfig>>) -> Self {
+    fn new(addr: UpstreamAddr, priority: usize, extra_roots_pem: Option<&[u8]>) -> Result<Self, String> {
         let name = addr.tls_name.clone().unwrap_or_default();
-        let enc = match (addr.proto, tls) {
+        let tls = if addr.proto.is_encrypted() {
+            Some(dns_core::pin::pinned_client_config(extra_roots_pem, &addr.pins, &[]).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        let e = |e: dns_core::CoreError| format!("upstream {}: {e}", addr.original);
+        let enc = match (addr.proto, tls.as_ref()) {
             (UpstreamProto::Tls, Some(c)) => Some(Encrypted::Dot(dns_core::tls_pool::DotPool::new(addr.addr, &name, c, DOT_POOL_SIZE))),
             (UpstreamProto::Https, Some(c)) => Some(Encrypted::Doh(dns_core::tls_pool::DohClient::new(addr.addr, &name, &addr.path, c))),
+            (UpstreamProto::Quic, Some(c)) => Some(Encrypted::Doq(dns_core::quic::DoqClient::new(addr.addr, &name, c).map_err(e)?)),
+            (UpstreamProto::H3, Some(c)) => {
+                Some(Encrypted::Doh3(dns_core::quic::Doh3Client::new(addr.addr, &name, &addr.path, c).map_err(e)?))
+            }
             _ => None,
         };
-        Self {
+        Ok(Self {
             addr,
             priority,
             state: Mutex::new(State { stats: UpstreamStats { healthy: true, ..Default::default() }, open_until: None, opens: 0 }),
             enc,
-        }
+        })
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -156,10 +168,8 @@ impl Pool {
         if addrs.is_empty() {
             return Err(format!("pool {name}: no upstreams"));
         }
-        let needs_tls = addrs.iter().any(|a| matches!(a.proto, UpstreamProto::Tls | UpstreamProto::Https));
-        let tls =
-            if needs_tls { Some(dns_core::tls::client_config(extra_roots_pem, false, &[]).map_err(|e| e.to_string())?) } else { None };
-        let ups: Vec<Arc<Upstream>> = addrs.into_iter().enumerate().map(|(i, a)| Arc::new(Upstream::new(a, i, tls.as_ref()))).collect();
+        let ups: Vec<Arc<Upstream>> =
+            addrs.into_iter().enumerate().map(|(i, a)| Upstream::new(a, i, extra_roots_pem).map(Arc::new)).collect::<Result<_, _>>()?;
         Ok(Self { name: name.into(), strategy, upstreams: ups, timeout, rr: AtomicUsize::new(0) })
     }
 
@@ -205,7 +215,7 @@ impl Pool {
                 o.retries = 0;
                 exchange(u.addr.addr, msg.clone(), &o).await.map(|e| e.message).map_err(|e| e.to_string())
             }
-            UpstreamProto::Tls | UpstreamProto::Https => {
+            UpstreamProto::Tls | UpstreamProto::Https | UpstreamProto::Quic | UpstreamProto::H3 => {
                 let bytes = msg.to_vec().map_err(|e| e.to_string())?;
                 let raw = match &u.enc {
                     Some(Encrypted::Dot(p)) => p.exchange(&bytes, self.timeout).await,
@@ -214,6 +224,8 @@ impl Pool {
                             if st == 200 { Ok(body) } else { Err(dns_core::CoreError::Proto(format!("HTTP status {st}"))) }
                         })
                     }
+                    Some(Encrypted::Doq(c)) => c.exchange(&bytes, self.timeout).await,
+                    Some(Encrypted::Doh3(c)) => c.exchange(&bytes, self.timeout).await,
                     None => return Err("TLS not configured".into()),
                 }
                 .map_err(|e| e.to_string())?;

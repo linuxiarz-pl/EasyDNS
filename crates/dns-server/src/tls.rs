@@ -25,10 +25,10 @@ use crate::listener::serve_stream;
 use crate::runtime::Shared;
 
 const MAX_HTTP_HEADER: usize = 8 * 1024;
-const MAX_HTTP_BODY: usize = 65_535;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const MAX_HTTP_BODY: usize = 65_535;
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time allowed to receive a DoH request body.
-const BODY_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Concurrent HTTP/2 streams (queries in flight) per DoH connection.
 const MAX_H2_STREAMS: u32 = 100;
 
@@ -167,9 +167,9 @@ pub async fn serve_dot(shared: Arc<Shared>, listener: TcpListener, tls: Arc<Serv
     }
 }
 
-type DohResponse = hyper::Response<Full<Bytes>>;
+pub(crate) type DohResponse = hyper::Response<Full<Bytes>>;
 
-fn reply(status: u16, ctype: &str, body: impl Into<Bytes>) -> DohResponse {
+pub(crate) fn reply(status: u16, ctype: &str, body: impl Into<Bytes>) -> DohResponse {
     let mut r = hyper::Response::new(Full::new(body.into()));
     *r.status_mut() = hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
     if let Ok(v) = hyper::header::HeaderValue::from_str(ctype) {
@@ -191,16 +191,10 @@ async fn doh_request(shared: &Shared, req: hyper::Request<hyper::body::Incoming>
         return reply(404, "text/plain", "not found\n");
     }
     let msg: Vec<u8> = match *req.method() {
-        hyper::Method::GET => {
-            let q = req.uri().query().unwrap_or("");
-            let Some(v) = q.split('&').find_map(|kv| kv.strip_prefix("dns=")) else {
-                return reply(400, "text/plain", "missing dns parameter\n");
-            };
-            match BASE64URL_NOPAD.decode(v.trim_end_matches('=').as_bytes()) {
-                Ok(b) if b.len() <= MAX_HTTP_BODY => b,
-                _ => return reply(400, "text/plain", "invalid base64url\n"),
-            }
-        }
+        hyper::Method::GET => match dns_param(req.uri().query()) {
+            Ok(b) => b,
+            Err(why) => return reply(400, "text/plain", why),
+        },
         hyper::Method::POST => {
             let ct = req.headers().get(hyper::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
             if !ct.trim().eq_ignore_ascii_case("application/dns-message") {
@@ -233,10 +227,31 @@ async fn doh_request(shared: &Shared, req: hyper::Request<hyper::body::Incoming>
             return r;
         }
     };
+    let mut r = doh_answer(shared, &msg, peer, Transport::Doh).await;
+    if let Some(v) = shared.alt_svc.get() {
+        r.headers_mut().insert(hyper::header::ALT_SVC, v.clone());
+    }
+    r
+}
+
+/// Decode the `dns` parameter of a DoH GET request.
+pub(crate) fn dns_param(query: Option<&str>) -> Result<Vec<u8>, &'static str> {
+    let q = query.unwrap_or("");
+    let Some(v) = q.split('&').find_map(|kv| kv.strip_prefix("dns=")) else {
+        return Err("missing dns parameter\n");
+    };
+    match BASE64URL_NOPAD.decode(v.trim_end_matches('=').as_bytes()) {
+        Ok(b) if b.len() <= MAX_HTTP_BODY => Ok(b),
+        _ => Err("invalid base64url\n"),
+    }
+}
+
+/// Answer one decoded DoH message (shared by HTTP/1.1, HTTP/2 and HTTP/3).
+pub(crate) async fn doh_answer(shared: &Shared, msg: &[u8], peer: SocketAddr, transport: Transport) -> DohResponse {
     if msg.len() < 12 {
         return reply(400, "text/plain", "DNS message too short\n");
     }
-    match handle(shared, &msg, peer, Transport::Doh).await {
+    match handle(shared, msg, peer, transport).await {
         Reply::One(b) => {
             let ttl = min_ttl(&b);
             let mut r = reply(200, "application/dns-message", b);
