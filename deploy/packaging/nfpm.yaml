@@ -1,6 +1,6 @@
 # Build .deb and .rpm with nfpm (https://nfpm.goreleaser.com):
-#   ARCH=amd64 VERSION=0.1.2 nfpm pkg -f deploy/packaging/nfpm.yaml -p deb
-#   ARCH=arm64 VERSION=0.1.2 nfpm pkg -f deploy/packaging/nfpm.yaml -p rpm
+#   ARCH=amd64 VERSION=0.1.3 nfpm pkg -f deploy/packaging/nfpm.yaml -p deb
+#   ARCH=arm64 VERSION=0.1.3 nfpm pkg -f deploy/packaging/nfpm.yaml -p rpm
 name: easydns
 arch: "${ARCH}"
 platform: linux

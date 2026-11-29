@@ -1,4 +1,4 @@
-# Performance: EasyDNS vs BIND 9 (estimates)
+# Performance: EasyDNS vs BIND 9 (estimates and measurements)
 
 > **These are estimates, not benchmark results.** Only one EasyDNS figure below was
 > measured; all BIND figures come from ISC's published Perflab results, and the comparison
@@ -115,7 +115,7 @@ machines and methods, so they are **not directly comparable**; the realistic rea
 | Traffic | Before round 2 | Now (estimate) |
 |---|---|---|
 | Repeated queries (typical authoritative traffic, popular names) | ~70 % of BIND per core | **about BIND's level, possibly above** on few cores |
-| Unique names / random-subdomain floods (cache misses) | ~65–70 % | unchanged: ~65–70 % (full parse + lookup + encode) |
+| Unique names / random-subdomain floods (cache misses) | ~65–70 % | 0.1.3: fast path, see below |
 | Scaling to 8–16 cores | estimated 65–70 % (SO_REUSEPORT, round 1) | similar or better; shared structures are sharded, but contention was not measured |
 
 To replace these estimates with facts run `scripts/bench-vs-bind.sh` on a machine with
@@ -124,16 +124,50 @@ cores and drives both with `dnsperf` (80 % existing names, 10 % MX, 10 % random
 NXDOMAIN), reporting QPS, latency, loss and RSS for BIND, EasyDNS and EasyDNS with the
 answer cache off.
 
+## Round 3 (0.1.3): cache-miss fast path, large zones, RFC 8198
+
+Same 2-vCPU container and method (server CPU time per answered query from
+`/proc/<pid>/stat`, `ebench -c 50`, release build, answer cache **off** so that every query
+is a miss):
+
+| Path | µs per query | ≈ QPS per core |
+|---|---|---|
+| 0.1.2 full path (decode `Message` → lookup → build `Message` → encode) | ~17 | ~60 k |
+| 0.1.3 fast path (question read from the wire, answer written into the buffer, inline in the receive loop) | **~9–10** | **~100–110 k** |
+| encoded-answer cache hit (for comparison) | ~8 | ~125 k |
+
+So unique names and random-subdomain floods against authoritative zones now cost about the
+same as cache hits; the estimate vs BIND for that traffic moves from ~65–70 % to roughly
+BIND's level per core (still not measured on multi-core hardware). The fast path takes
+plain questions only; everything else, and every answer it cannot produce exactly, goes the
+full path (`fast_path_matches_full_path` compares both byte for byte).
+
+**Large zones** (1 000 000 records: 500 000 names with A + TXT; `crates/dns-authoritative/tests/bigzone.rs`, ignored by default):
+
+| | 0.1.2 | 0.1.3 |
+|---|---|---|
+| start-up (parse + validate + index) | ~20 s | **~14 s** |
+| peak memory while parsing | 1.15 GB | **0.61 GB** |
+| resident memory when serving | ~1.6 GB | ~1.6 GB |
+
+Resident memory per record is unchanged (~1.6 kB); bringing it to the 300–500 B range
+needs wire-format or trie storage and is on the roadmap. An allocator swap (mimalloc) was
+tried: faster lookups but higher RSS, so it was not adopted.
+
+**Resolver, cache misses against signed zones**: with `aggressive_nsec` (RFC 8198) a
+random-subdomain flood against a DNSSEC-signed zone costs one upstream query per NSEC/NSEC3
+gap instead of one per name; the rest is answered from validated proofs at cache speed.
+
 ## Other workloads (estimates)
 
 | Workload | Comparison | Reason |
 |---|---|---|
 | Recursive, **cache hit** | 0.1.0: ~50–70 % of BIND on 1–4 cores, falling behind on more cores. 0.1.1: sharded cache, expected to scale with cores | 0.1 had a single-lock cache |
-| Recursive, **cache miss** | latency similar (dominated by network RTT); EasyDNS sends more upstream queries (0.1.0: ~10–30 %; coalescing now removes duplicates for identical concurrent questions) | no prefetch, no aggressive NSEC use (RFC 8198), simpler server selection; coalescing covers whole client questions, not the resolver's internal NS-address lookups |
+| Recursive, **cache miss** | latency similar (dominated by network RTT); EasyDNS sends more upstream queries (0.1.0: ~10–30 %; coalescing removes duplicates for identical concurrent questions, RFC 8198 removes most queries for non-existent names in signed zones) | simpler server selection; coalescing covers whole client questions, not the resolver's internal NS-address lookups |
 | DNSSEC validation | similar per-signature cost (ring); EasyDNS caches zone key states 300 s | key cache with fixed TTL |
 | Zone transfers (AXFR/IXFR) | comparable for small and medium zones | 16 KiB messages, journal-based IXFR on both sides |
-| Large zones (≥ 1 M records): load time | EasyDNS ~2–4× slower | text parser + per-record allocation |
-| Large zones: memory | EasyDNS ~2–3× BIND (≈ 300–500 B/record vs ≈ 150–250 B) | `Record` objects with owned names in hash maps (BIND 9.20: qp-trie) |
+| Large zones (≥ 1 M records): load time | EasyDNS ~1.5–3× slower (14 s per million records measured, 0.1.3) | text parser + per-record allocation |
+| Large zones: memory | EasyDNS several times BIND (~1.6 kB/record measured vs ≈ 150–250 B) | `Record` objects with owned names in hash maps (BIND 9.20: qp-trie) |
 | Idle memory | EasyDNS ~10–20 MB, BIND ~30–80 MB | small runtime, no preallocated pools |
 | DoT | comparable per connection | rustls; TCP_NODELAY fixed (0.1.1: new connection 44 ms → 0.5 ms on loopback) |
 | DoH | comparable (0.1.1) | HTTP/2 multiplexing like BIND; 0.1.0 had HTTP/1.1 only |
@@ -144,13 +178,12 @@ answer cache off.
 
 Done: SO_REUSEPORT socket group, sharded cache and rate limiter, query coalescing
 (round 1); encoded-answer cache with UDP fast path, batched UDP on Linux, resolver
-prefetch (round 2).
+prefetch (round 2); cache-miss fast path, chunked zone loading, RFC 8198 (round 3).
 
 1. Measure on 8–32 cores with `scripts/bench-vs-bind.sh` and update the tables above.
-2. Cache-miss path: allocation-free parsing of plain queries and pre-encoded RRsets in
-   zones (helps unique names and random-subdomain floods) – needs a fuzzing campaign.
-3. Compact zone storage (name interning or trie) for large zones.
-4. Resolver: aggressive use of NSEC/NSEC3 (RFC 8198), coalescing of internal lookups.
+2. Fuzz the fast path (`fuzz/`) as part of the 0.1.4 campaign.
+3. Compact zone storage (wire format or trie) to cut resident memory of large zones.
+4. Resolver: coalescing of internal lookups (NS addresses, DNSKEY/DS).
 
 ## How to measure
 

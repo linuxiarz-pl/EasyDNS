@@ -8,13 +8,15 @@ resolver**, a **Forwarder** and any **Hybrid** combination of them – and comes
 
 > Migration from BIND: [docs/migration-from-bind.md](docs/migration-from-bind.md) · Feature status and gaps: [docs/spec-gaps.md](docs/spec-gaps.md)
 
-## Project status: 0.1.2 – beta
+## Project status: 0.1.3 – beta
 
 All DNS roles listed below are implemented and covered by automated
-tests (unit, integration with real servers on loopback, DNSSEC chains, DoT/DoH, API, CLI,
-robustness – 113 test cases, `cargo clippy -D warnings` clean). **It has not yet been
-verified in production conditions.** Before it can be called production-ready, the items
-in [Production readiness](#production-readiness) must be completed. Until then use it:
+tests (unit, integration with real servers on loopback, DNSSEC chains, DoT/DoH/DoQ/DoH3,
+API, CLI, robustness – 158 test cases, `cargo clippy -D warnings` clean). Version 0.1.2
+runs in production in the author's network (hybrid node: own zones with DDNS, LAN
+resolver); the features added in 0.1.3 ([changelog](CHANGELOG.md)) are **beta**: covered by
+tests, not yet run in production. Before EasyDNS can be called production-ready (1.0), the
+items in [Production readiness](#production-readiness) must be completed. Until then use it:
 
 * in labs, staging and internal networks;
 * in production **next to** an existing DNS server (extra secondary, a resolver for part of
@@ -26,8 +28,9 @@ in [Production readiness](#production-readiness) must be completed. Until then u
 
 ### Authoritative – Primary (master)
 
-* BIND-format zone files (`$ORIGIN`, `$TTL`, `$INCLUDE`, parentheses, all common types,
-  DNSKEY/RRSIG/NSEC/NSEC3 and RFC 3597 `\#` generic records)
+* BIND-format zone files (`$ORIGIN`, `$TTL`, `$INCLUDE`, `$GENERATE`, parentheses, all
+  common types incl. **DNAME**, DNSKEY/RRSIG/NSEC/NSEC3/CDS/CDNSKEY and RFC 3597 `\#` generic
+  records); zones of millions of records load in chunks with bounded memory
 * validation on load: SOA/NS at apex, CNAME conflicts, out-of-zone data, duplicates; lint
   warnings (missing glue, MX/NS → CNAME, SOA timers)
 * wildcards (RFC 4592), empty non-terminals, delegations with glue, DS at the cut,
@@ -42,8 +45,12 @@ in [Production readiness](#production-readiness) must be completed. Until then u
 * **BIND key files** (`key "…" { algorithm …; secret "…"; };`) included unchanged
 * `easydns zone create` – a valid minimal zone (SOA, NS, glue) and its definition in one command
 * serial strategies: increment, unixtime, date (RFC 1982 arithmetic everywhere)
-* **online DNSSEC signing**: Ed25519 / ECDSA P-256/P-384, KSK/ZSK/CSK, NSEC chain,
-  automatic re-signing, stable signatures across restarts, `easydns dnssec keygen|ds`
+* **online DNSSEC signing**: Ed25519 / Ed448 / ECDSA P-256/P-384, KSK/ZSK/CSK, **NSEC or
+  NSEC3** (RFC 9276 parameters, opt-out), automatic re-signing, stable signatures across
+  restarts, **automated ZSK/KSK rollover** with parent DS checks, **CDS/CDNSKEY**,
+  `easydns dnssec keygen|ds|ds-seen`
+* **catalog zones** (RFC 9432) as producer
+* BIND `named.conf` `zone`/`acl`/`key`/`masters` statements read directly
 
 ### Authoritative – Secondary (slave)
 
@@ -53,6 +60,8 @@ in [Production readiness](#production-readiness) must be completed. Until then u
 * complete validation of every transfer before an atomic swap; persistent snapshot,
   restart without the primary; chaining (secondary of a secondary)
 * status per zone (serial, source, last/next refresh, expiry, last error) in CLI, API, metrics
+* **UPDATE forwarding** to the primary (TSIG passed through unchanged)
+* **catalog zone consumer** (RFC 9432): member zones added and removed without a restart
 
 ### Recursive resolver
 
@@ -61,7 +70,11 @@ in [Production readiness](#production-readiness) must be completed. Until then u
 * QNAME minimisation (RFC 9156), EDNS(0), UDP→TCP fallback, budgets and timeouts
 * positive and negative cache (RFC 2308) with LRU bound, TTL clamping, optional serve-stale
 * **DNSSEC validation**: chain of trust from the IANA root KSKs (or own anchors),
-  NSEC and NSEC3 proofs, secure / insecure / bogus / indeterminate, AD and CD bits
+  NSEC and NSEC3 proofs, secure / insecure / bogus / indeterminate, AD and CD bits,
+  algorithms 8/10/13/14/15/16, **RFC 5011** automated trust anchor updates
+* **aggressive use of validated NSEC/NSEC3** (RFC 8198): answers inside proven gaps
+  without asking upstream; DNAME chain following
+* optional **persistent cache** across restarts
 * recursion only for allowed clients (default: `192.168.0.0/16`, `10.0.0.0/8`, loopback) – no open resolver
 
 ### Forwarder and hybrid routing
@@ -72,17 +85,23 @@ in [Production readiness](#production-readiness) must be completed. Until then u
 * conditional forwarding per domain (and per client network), fallback to recursion
 * hybrid: local zones → policy → forward zones → recursion/forwarding, with separate cache
   namespaces; private names never leak to the Internet (RFC 6761/6303 local-only names)
-* split-horizon **views**, block/allow lists (exact, suffix, wildcard, regex, hosts files)
+* split-horizon **views** with their own recursion/forwarding policy, block/allow lists
+  (exact, suffix, wildcard, regex, hosts files) downloaded by a **built-in scheduler**
+* **RPZ** (response policy zones; QNAME, client-IP, response-IP triggers, from files or
+  AXFR/IXFR feeds), **per-subnet and per-record-type policies** – [docs/policy.md](docs/policy.md)
 * **local names from `/etc/hosts`** (and other hosts-format files) answered first, like
   dnsmasq: A/AAAA/PTR, optional domain for bare names, re-read automatically on change –
   [docs/hosts.md](docs/hosts.md)
 
 ### Transport and security
 
-* UDP/TCP (SO_REUSEPORT socket group per core), **DNS-over-TLS** and **DNS-over-HTTPS**
-  (GET/POST, **HTTP/2** and HTTP/1.1, h2c behind a proxy) listeners on rustls;
+* UDP/TCP (SO_REUSEPORT socket group per core), **DNS-over-TLS**, **DNS-over-HTTPS**
+  (GET/POST, **HTTP/2** and HTTP/1.1, h2c behind a proxy), **DNS-over-QUIC** (RFC 9250)
+  and **DoH over HTTP/3** listeners on rustls/quinn; the same four transports for upstreams,
+  with optional **certificate pinning** (`pin-sha256`);
   certificates reloaded automatically after renewal – guide: [docs/secure-dns.md](docs/secure-dns.md)
-* per-client and optional global rate limiting with RRL-style slip, connection and in-flight limits
+* per-client and optional global rate limiting, **response rate limiting** (BIND-style RRL
+  with slip), connection and in-flight limits
 * secure defaults: no open recursion, transfers denied by default, API/metrics on loopback,
   secrets only as `env:`/`file:` references, no `unsafe`, robustness test with 30 000
   malformed packets, hardened systemd unit and non-root container
@@ -97,7 +116,7 @@ in [Production readiness](#production-readiness) must be completed. Until then u
 * **Prometheus** metrics (low cardinality), JSON logs, optional privacy-friendly query log,
   audit log, Grafana dashboard
 * `easydns` / `edns` CLI: run, check-config, status, zone create, zones, cache, upstreams,
-  block lists, root hints, DNSSEC keys, completions, man page – works locally **without
+  block lists, root hints, DNSSEC keys, **backup create/verify/restore**, completions, man page – works locally **without
   generating or passing an API key** (local control token, API on `127.0.0.1:9953`)
 * one directory for everything: `/etc/easydns` (config, `zones.d/`, `keys.d/`; data in
   `data/zones/primary/`, `data/zones/secondary/`, `data/zones/signed/`)
@@ -119,7 +138,7 @@ in [Production readiness](#production-readiness) must be completed. Until then u
 | `econf` | `easyconf` | named-checkconf |
 | `ebench` | `easybench` | dnsperf |
 | `ewhois` | `easywhois` | whois (RDAP first) |
-| `edoh` / `edot` | `easydoh` / `easydot` | DoH / DoT diagnostics |
+| `edoh` / `edot` | `easydoh` / `easydot` | DoH (incl. HTTP/3) / DoT (incl. DoQ) diagnostics |
 | `ediff` | `easydiff` | compare resolvers (order-insensitive) |
 
 Short names are installed only when they do not collide with existing commands.
@@ -192,47 +211,74 @@ documented in [docs/testing.md](docs/testing.md):
 * [ ] validating resolver tested on the real Internet (DNSSEC test domains, broken chains)
 * [ ] 72-hour soak test at sustained load: no growth of memory, tasks or file descriptors
 * [ ] `cargo fuzz` campaign (≥ 24 h per target) without findings
-* [ ] packages installed on Debian 12 / Ubuntu 22.04 & 24.04 / Rocky 9 / openSUSE, amd64 and arm64;
+* [ ] packages installed on Debian 12 / Ubuntu 22.04 & 24.04 / Rocky 9 / openSUSE (amd64);
       systemd hardening verified; upgrade and rollback tested
-* [ ] CI running (fmt, clippy, tests, cargo-deny, ARM64, musl)
+* [ ] CI running (fmt, clippy, tests, cargo-deny, musl)
 * [ ] external security review of the parser, TSIG and the API
 * [ ] at least one month as an additional secondary / partial resolver in a real network
 
 ## Roadmap
 
-**0.X – verification and hardening** (the list above), plus fixes found on the way.
+Versions stay in 0.1.x while the [production readiness](#production-readiness) checklist is
+worked through; each release keeps configuration compatibility (new options default to the
+old behaviour or to a safe, documented change).
 
-**0.X – performance** ([measurements and estimates vs BIND](docs/performance.md))
+### Done in 0.1.3
 
-* multi-core benchmark against BIND: `scripts/bench-vs-bind.sh` (to be run on 8+ cores)
-* cache-miss path: allocation-free parsing, pre-encoded RRsets
-* compact zone storage for large zones (faster loading, less memory)
-* resolver: aggressive NSEC/NSEC3 (RFC 8198)
+Every item of the previous roadmap except the API and benchmark items below – details in the
+[changelog](CHANGELOG.md):
 
-**0.X – DNS features**
+* **transports**: DNS-over-QUIC (RFC 9250), DoH over HTTP/3, upstream certificate pinning
+* **operations**: persistent cache, built-in block list scheduler, `easydns backup`
+* **DNSSEC**: NSEC3 signing, automated ZSK/KSK rollover, CDS/CDNSKEY, RFC 5011 trust anchors,
+  Ed448
+* **zone data**: DNAME, `$GENERATE`; BIND `zone { … }` statements read directly
+* **policy**: RPZ, per-subnet and per-record-type policies, response rate limiting
+* **secondary**: UPDATE forwarding, catalog zones (RFC 9432); per-view recursion/forwarding
+* **performance**: allocation-free fast path for authoritative UDP queries (≈ 45 % less CPU
+  per query on a cache miss), zone loading in chunks (1 M records: 14 s instead of 20 s,
+  half the peak memory while parsing), aggressive NSEC/NSEC3 in the resolver (RFC 8198)
 
-* NSEC3 signing, automated key rollover (ZSK/KSK), CDS/CDNSKEY, RFC 5011 trust anchors
-* DNAME, `$GENERATE`, Ed448
-* RPZ (response policy zones), per-subnet and per-record-type policies, response RRL
-* UPDATE forwarding from secondaries; reading BIND `zone { … }` statements directly
-* per-view recursion/forwarding policy, catalog zones (RFC 9432) for provisioning secondaries
+### 0.1.4 – verification
 
-**0.X – transports and operations**
+The goal of this release is evidence, not features:
 
-* DNS-over-QUIC (RFC 9250), DoH3, upstream certificate pinning
-* API: token management endpoints, JWT/mTLS, users; UNIX socket for the CLI
-* persistent cache, built-in block list scheduler, backup/restore commands
-* message translations (i18n), man pages for every tool, arm64 packages
+* run `scripts/bench-vs-bind.sh` on 8+ cores and replace the estimates in
+  [performance.md](docs/performance.md) with measurements
+* interoperability runs: BIND/Knot primary → EasyDNS secondary and back (AXFR, IXFR,
+  NOTIFY, TSIG, signed zones, UPDATE forwarding, catalog zones)
+* validating resolver on the real Internet (DNSSEC test domains, broken chains, NSEC3 zones,
+  RFC 8198 synthesis), `scripts/e2e.sh` against `dig`/`host`/`nslookup`
+* a 72-hour soak test and a `cargo fuzz` campaign (new parsers: QUIC framing, RPZ,
+  `named.conf`, `$GENERATE`, the fast path)
+* fixes for whatever these find
 
-What 0.1.1 already contains (SO_REUSEPORT socket groups, the encoded-answer cache,
-prefetch, `update-policy` rules, DoH over HTTP/2, pooled DoT/DoH upstreams, ...) is listed in
-the [changelog](CHANGELOG.md).
+### 0.1.5 – API and operations
 
-**Later**
+* API token management endpoints (create, rotate, revoke) instead of configuration edits
+* JWT or mTLS authentication, named users with roles, audit per user
+* UNIX socket for the local CLI (no TCP listener needed for administration)
+* hot change of listeners, TLS settings and cache size without a restart
 
-* web panel (separate project, on top of the REST API)
+### 0.1.x – completing partial features
+
+* **compact zone storage**: names and RRsets kept in wire format (or a trie) to bring memory
+  for very large zones from ~1.6 kB to ~300 B per record; 0.1.3 only made loading cheaper
+* RPZ `NSDNAME` and `NSIP` triggers (need resolver hooks per delegation)
+* catalog zone properties (`group`, `coo` change of ownership) – members are provisioned
+  with one template today
+* automated DNSSEC **algorithm** rollover (key rollover within one algorithm is automated)
+* coalescing of the resolver's internal lookups (NS addresses, DNSKEY/DS)
+* conditional forwarding per record type
+* `ed`: `ixfr=SERIAL`, several queries per invocation, real `+multiline`
+
+### Later
+
 * database backends (PostgreSQL/SQLite) for very large or multi-tenant deployments
 * clustering helpers (multi-primary with catalog zones), anycast health integration
+
+The web panel is developed as a separate project on top of the REST API; a mockup is in
+[`easydns-web/`](easydns-web/README.md) and is not part of the packages.
 
 ## Query flow
 

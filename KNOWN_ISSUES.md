@@ -1,49 +1,49 @@
-# Known issues and limitations (0.1.0)
+# Known issues and limitations (0.1.3)
 
 Items that are **not** implemented are listed explicitly; none of them is faked by a stub.
 
 ## Not implemented
-- **Web panel** – out of scope for the first versions (spec §15); the REST API covers all operations.
-- **DNS-over-QUIC / DNS-over-HTTP/3** – the listener architecture (one task per transport
-  feeding `handler::handle`) is ready, the transports are not implemented.
-- **NSEC3 signing** – the signer produces an NSEC chain. NSEC3 *validation* is implemented.
-- **DNAME** – not supported by the zone parser or the resolver's chain following.
-- **RFC 5011 automated trust-anchor rollover** – anchors are built in (IANA KSK-2017 and
-  KSK-2024) or loaded from `recursion.trust_anchors`; updating is manual.
-- **Ed448** DNSSEC algorithm – zones signed only with Ed448 validate as *insecure*.
-- **Persistent cache across restarts** (optional in the spec) – not implemented.
-- **`$GENERATE`** in zone files, **RPZ** – see docs/migration-from-bind.md.
+- **Web panel** – developed as a separate project on top of the REST API (mockup in
+  `easydns-web/`, not packaged).
+- **RPZ `NSDNAME` / `NSIP` triggers** – zones using them load; those rules are reported and
+  ignored. QNAME, client-IP and response-IP triggers work.
+- **Catalog zone properties** (`group`, `coo`) – producers do not write them, consumers
+  ignore them; every member is provisioned with the consumer's template.
+- **DNSSEC algorithm rollover** – key rollover within one algorithm is automated; changing
+  the algorithm is a manual procedure (docs/dnssec.md).
+- **Compact zone storage** – very large zones need ~1.6 kB of memory per record.
 - `update_policy` rule types for Kerberos/GSS identities (`krb5-*`, `ms-*`), `tcp-self`,
   `6to4-self`, `external` – reported as configuration errors.
-- BIND `zone { … }` statements cannot be included directly (BIND **key** files can);
-  zone definitions are translated to YAML (docs/primary.md has a worked example).
-- Upstream certificate pinning (SPKI hashes) for DoT/DoH – only CA-based verification.
-- **Internationalised messages** – messages and documentation are English only; there is no translation catalogue.
+- BIND `view` statements in included `named.conf` files – an error; translate views to
+  `resolution.views` (docs/migration-from-bind.md).
+- Conditional forwarding per record type.
+- API token management endpoints, JWT/mTLS, user accounts; UNIX socket for the CLI.
 
 ## Limitations
 - Zone files changed through the API/DDNS are rewritten in canonical form; comments and
   `$INCLUDE` structure of the original file are not preserved (a backup is advisable).
 - `$INCLUDE`d files are parsed by the base parser only: DNSKEY/RRSIG/NSEC*/RFC 3597 records
   must be in the main zone file.
-- Views select which zones a client sees; recursion/forwarding policy is global (plus
-  per-forward-rule client ACLs), not per view.
 - Changes of listen addresses, TLS settings, API/metrics listen and cache size need a
   restart; a reload reports them in `restart_required` instead of silently ignoring them.
-- Remote block lists are downloaded by `easydns blocklists update` (schedule it with the
-  provided systemd timer); the server never fetches URLs itself.
+- Remote block lists are fetched by the server only when `policy.update_interval` (or a
+  per-list `update_interval`) is set; otherwise by `easydns blocklists update` and its timer.
+- The persistent cache snapshot is ignored after an upgrade or a change of the routing
+  configuration (by design: answers could otherwise come from the wrong route).
+- DoQ/DoH3 do not accept 0-RTT data (replay protection); clients fall back to 1-RTT.
 - IP-only dynamic updates (`update_acl` without keys) trust the UDP source address, which
   can be spoofed on networks without ingress filtering – keep such lists to single hosts.
 - DoH behind a TLS-terminating proxy sees the proxy's address (no `X-Forwarded-For`/PROXY
   protocol support), so ACLs and rate limits apply to the proxy.
-- Rate limiting is per client prefix (IPv4 /32, IPv6 /56) and optionally global; response-based RRL
-  (per qname/response) is not implemented.
+- Rate limiting is per client prefix (IPv4 /32, IPv6 /56) and optionally global; response RRL
+  (`rate_limit.responses`) is off by default.
 - Query coalescing covers whole client questions; the resolver's internal lookups (NS addresses, DNSKEY/DS) are not de-duplicated.
 - Multi-core throughput gains of SO_REUSEPORT, the sharded caches and the encoded-answer cache are estimated, not measured (only a 2-vCPU container was available); `scripts/bench-vs-bind.sh` was not run (no dnsperf/BIND in the development environment).
 - Batched `recvmmsg`/`sendmmsg` showed no measurable gain at the low batch sizes the test generator produces; its benefit under real heavy load is expected, not measured.
 - With `logging.query_log: true` the encoded-answer cache is bypassed (every query is logged), so query logging costs the full per-query path.
 - Load figures in docs/testing.md come from a 2-vCPU container and are indicative only.
-- Packages are published for amd64 only (repo.linuxiarz.pl); the Docker image, the CI workflow
-  and ARM64/musl/macOS/Windows builds are untested. `scripts/e2e.sh` (comparison with BIND tools)
+- Packages are published for amd64 (repo.linuxiarz.pl); the Docker image, the CI workflow
+  and musl builds are untested. `scripts/e2e.sh` (comparison with BIND tools)
   has not been run.
 - The default `listen: ["0.0.0.0:53", "[::1]:53"]` fails with "Address already in use" while
   systemd-resolved's stub listens on `127.0.0.53:53` (or any other DNS server holds port 53);
@@ -53,4 +53,7 @@ Items that are **not** implemented are listed explicitly; none of them is faked 
   keep the original if you rely on its layout or comments.
 - Non-ASCII bytes in TXT data that are not valid UTF-8 are written as `\DDD` escapes and may be
   read back incorrectly by the zone parser (values above 127); valid UTF-8 is written as is.
+- Features new in 0.1.3 (DoQ/DoH3, RPZ feeds, catalog zones, UPDATE forwarding, automated
+  KSK rollover with a real registry) are tested on loopback only; interoperability runs with
+  BIND/Knot are planned for 0.1.4.
 - Full list of missing and partial features: docs/spec-gaps.md.

@@ -2,9 +2,32 @@
 
 All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and SemVer.
 
-## [Unreleased]
+## [0.1.3] – 2026-11-29
+
+Beta. Every item of the 0.1.2 roadmap except the API work and the multi-core benchmark.
+Configuration files of 0.1.2 load unchanged; see *Upgrading from 0.1.2* for the defaults
+that change behaviour.
+
+### Upgrading from 0.1.2
+
+- `recursion.rfc5011: true` (new, default on): a validating resolver keeps its trust anchors in
+  `<data_dir>/managed-keys.json` and refreshes them from the root zone. Set `false` to keep the
+  anchors strictly static as before.
+- `recursion.aggressive_nsec: true` (new, default on): validated NSEC/NSEC3 records answer
+  questions inside proven gaps without upstream queries (RFC 8198). Only active together with
+  `dnssec_validation: true`.
+- `dnssec.publish_cds: true` (new, default on): signed zones publish CDS/CDNSKEY for the KSK.
+  Registries that scan CDS (e.g. .ch, .cz, .se) may then update the DS automatically. Set
+  `false` if the DS must only ever be changed by hand.
+- Automated key rollover is **off** unless `zsk_lifetime` / `ksk_lifetime` are set; existing
+  keys are adopted as they are.
+- Persistent cache, the block list scheduler, RPZ, response RRL, DoQ/DoH3, catalog zones and
+  UPDATE forwarding are all off until configured.
+- `easydns blocklists update` + the systemd timer keep working; with `policy.update_interval`
+  set the timer can be disabled.
 
 ### Added
+
 
 - **DNS over QUIC** (RFC 9250) and **DNS over HTTP/3**, server and client: `tls.doq_listen`, `tls.doh3_listen` (same certificate as DoT/DoH, reloaded on change); upstreams `quic://ip#name` and `h3://ip/dns-query#name` keep one QUIC connection and open a stream per query. DoH over HTTP/1.1/2 advertises HTTP/3 with `Alt-Svc`. 0-RTT is off; DoQ queries with a non-zero message ID close the connection with `DOQ_PROTOCOL_ERROR`. Metrics: `dns_queries_total{transport="doq"|"doh3"}`.
 - **Upstream certificate pinning**: `tls://ip#name;pin-sha256=BASE64` (repeatable; also for `https://`, `quic://`, `h3://`). The certificate must pass the CA check *and* a key in its chain must match a pin.
@@ -27,6 +50,20 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
 - **Per-view resolution policy**: `resolution.views[]` can set `recursion` (allow/refuse for the view, overriding `recursion.allowed_clients`), `resolution` (default route), `upstreams` (own forwarders) and `forward_zones` (own conditional forwarding).
 - **Catalog zones** (RFC 9432, schema version 2): `catalog: producer` generates a catalog from the primaries with `catalog_member`; `catalog: consumer` turns the members into secondary zones, added and removed without a restart.
 - **`easydns backup create | verify | restore | list`**: tar.gz archive with a SHA-256 manifest of the configuration and data directories (keys optional); restore validates paths, checksums and the configuration, saves the current state first and reloads the server.
+- **Fast path for authoritative UDP queries**: plain questions (one question, class IN, at most an OPT record, no TSIG) are read straight from the wire and the answer is written straight into the output buffer, without building `Message` objects; CNAMEs leaving the zone, referrals, truncation, EDNS versions > 0, hosts files and query logging take the full path. Server CPU per query on a cache miss: ~17 µs → ~9–10 µs (2-vCPU container), close to the encoded-answer cache (~8 µs). Answers are byte-identical to the full path (test `fast_path_matches_full_path`).
+- **Large zones**: zone files are parsed in chunks of 20 000 lines and records are de-duplicated per RRset instead of per zone; a 1 000 000-record zone loads in ~14 s instead of ~20 s and the parser's peak memory halves (1.15 GB → 0.61 GB). Test `bigzone` (ignored by default; `cargo test -- --ignored`).
+- **Aggressive use of the DNSSEC-validated cache** (RFC 8198, `recursion.aggressive_nsec`): NXDOMAIN and NODATA answers synthesised from validated NSEC/NSEC3 records (bounded: 10 000 zones × 2 000 records; never from opt-out NSEC3 or for DS). Metric `dns_resolver_aggressive_answers_total`.
+- Metrics `dns_rrl_dropped_total`, `dns_rrl_slipped_total`.
+- `easydns-web/`: mockup of the web panel as a separate Go project (standard library only, talks to the REST API, strict CSP and CSRF protection). Not built or packaged with EasyDNS.
+
+### Changed
+
+- `edoh` / `edot`: `--http3`, `--quic` and `--pin`; `ednssec` and `etrace` never answer from aggressive NSEC data, so they always show the real chain.
+- Packaging examples and Docker build default to `VERSION=0.1.3`.
+
+### Fixed
+
+- `dns_recursion_queries_sent_total` was always 0; it now reports the resolver's counter.
 
 ## [0.1.2]
 
