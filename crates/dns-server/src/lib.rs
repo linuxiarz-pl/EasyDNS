@@ -24,6 +24,7 @@ pub mod packet_cache;
 pub mod persist;
 pub mod quic;
 pub mod router;
+pub mod rpz;
 pub mod runtime;
 pub mod server;
 pub mod tls;

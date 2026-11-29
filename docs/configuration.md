@@ -171,12 +171,15 @@ cache: { enabled: true, max_entries: 100000, min_ttl: 0, max_ttl: 86400, max_neg
          prefetch: true,          # refresh popular resolver entries before they expire
          persist: false,          # keep the cache across restarts (<data_dir>/cache.snapshot)
          persist_interval: 10m }  # snapshot interval while running (also written at shutdown)
-policy: { blocklists: [ { name, file|url, category, enabled, update_interval } ], allowlist: [], block_action: nxdomain|refused|null|address,
+policy: { blocklists: [ { name, file|url, category, enabled, types, update_interval } ], allowlist: [],
+          block_action: nxdomain|refused|null|address|nodata,
+          block_address_v4: 0.0.0.0, block_address_v6: "::", block_ttl: 60, exempt_clients: [], log_blocked: true,
           update_interval: 0s,          # built-in downloader for `url` lists (e.g. 6h); 0 = off
           update_ca_file: null,         # extra CA for private list servers
-          block_address_v4: 0.0.0.0, block_address_v6: "::", block_ttl: 60, exempt_clients: [], log_blocked: true }
+          block_types: [], client_policies: [], rpz: [] }   # see policy.md
 hosts: { files: [], ttl: 0, domain: null, reload_interval: 5s }   # /etc/hosts-format files answered first (dnsmasq style), see hosts.md
-rate_limit: { enabled: true, per_client_qps: 200, burst: 400, global_qps: 0, slip: 2, exempt_clients: [loopback] }  # global_qps 0 = no server-wide cap
+rate_limit: { enabled: true, per_client_qps: 200, burst: 400, global_qps: 0, slip: 2, exempt_clients: [loopback],  # global_qps 0 = no server-wide cap
+              responses: { enabled: false, responses_per_second: 10, window: 15, slip: 2 } }  # response RRL, see policy.md
 tls: { cert_file, key_file, dot_listen: [], doh_listen: [], doh_plaintext_behind_proxy: false,
        doq_listen: [], doh3_listen: [] }   # DoQ/DoH3 are UDP; certificate files re-read within 60 s of a change
 api: { enabled: true, listen: 127.0.0.1:9953, auth_required: true, local_token: true, tokens: [], allowed_clients: [loopback], requests_per_minute: 600 }

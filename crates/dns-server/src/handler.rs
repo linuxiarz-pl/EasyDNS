@@ -185,6 +185,19 @@ pub fn udp_fast_path(shared: &Shared, raw: &[u8], client: SocketAddr) -> FastPat
     FastPath::Miss(Some(decision))
 }
 
+/// Response rate limiting of an encoded UDP reply: the reply, a truncated copy, or nothing.
+pub fn rrl_filter(shared: &Shared, client: SocketAddr, reply: Vec<u8>) -> Option<Vec<u8>> {
+    let rt = shared.rt();
+    if !rt.rrl.enabled() {
+        return Some(reply);
+    }
+    match rt.rrl.check(client.ip(), &reply) {
+        dns_policy::RrlAction::Send => Some(reply),
+        dns_policy::RrlAction::Truncate => wire::truncated_copy(&reply),
+        dns_policy::RrlAction::Drop => None,
+    }
+}
+
 /// Handle one raw request.
 pub async fn handle(shared: &Shared, raw: &[u8], client: SocketAddr, transport: Transport) -> Reply {
     handle_with(shared, raw, client, transport, None).await
@@ -418,18 +431,34 @@ async fn handle_query(ctx: &Ctx<'_>, req: &Message, mut resp: Message) -> Reply 
         resp.metadata.response_code = ResponseCode::NXDomain;
         return ctx.finish(req, resp, Source::Local, Some("local-only name"));
     }
-    // 4. Policy.
-    if let Some(m) = rt.policy.check(&qname, ip) {
+    // 4. Policy: response policy zones, then block lists.
+    let mut passthru = false;
+    if !rt.rpz.is_empty()
+        && let Some(hit) = rt.rpz.check_query(&qname, ip)
+    {
+        match apply_rpz(ctx, req, &resp, &hit, &qname, q.query_type, dnssec_ok, view).await {
+            Some(reply) => return reply,
+            None => passthru = hit.action == crate::rpz::Action::Passthru,
+        }
+    }
+    if !passthru && let Some(m) = rt.policy.check(&qname, q.query_type, ip) {
         ctx.shared.metrics.blocked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if rt.policy.log {
             tracing::info!(target: "policy", qname = %qname, list = %m.list, rule = %m.rule, category = m.category.as_deref().unwrap_or(""), "blocked");
         }
-        apply_block(rt, &q.name, q.query_type, &mut resp);
+        apply_block(rt, m.action, &q.name, q.query_type, &mut resp);
         let note = format!("blocked by {} ({})", m.list, m.rule);
         return ctx.finish(req, resp, Source::Blocked, Some(&note));
     }
     // 5. Forwarding / recursion.
     let a = rt.router.resolve(&qname, q.query_type, ip, dnssec_ok, req.metadata.checking_disabled).await;
+    if !passthru
+        && !rt.rpz.is_empty()
+        && let Some(hit) = rt.rpz.check_answer(&a.answers)
+        && let Some(reply) = apply_rpz(ctx, req, &resp, &hit, &qname, q.query_type, dnssec_ok, view).await
+    {
+        return reply;
+    }
     finish_answer(ctx, req, resp, a)
 }
 
@@ -495,7 +524,7 @@ async fn resolve_target(
             break;
         }
     }
-    if ctx.rt.local_only.matches(&cur) || ctx.rt.policy.check(&cur, ip).is_some() {
+    if ctx.rt.local_only.matches(&cur) || ctx.rt.policy.check(&cur, qtype, ip).is_some() {
         out.rcode = ResponseCode::NXDomain;
         return out;
     }
@@ -506,13 +535,58 @@ async fn resolve_target(
     out
 }
 
-fn apply_block(rt: &Runtime, name: &Name, qtype: RecordType, resp: &mut Message) {
+/// Carry out an RPZ action; `None` = continue normally (passthru, log-only).
+#[allow(clippy::too_many_arguments)]
+async fn apply_rpz(
+    ctx: &Ctx<'_>,
+    req: &Message,
+    resp: &Message,
+    hit: &crate::rpz::Hit,
+    qname: &Name,
+    qtype: RecordType,
+    dnssec_ok: bool,
+    view: Option<&str>,
+) -> Option<Reply> {
+    use crate::rpz::Action;
+    if hit.log {
+        tracing::info!(target: "rpz", client = %ctx.client.ip(), qname = %qname, zone = %hit.zone, trigger = %hit.trigger, action = ?hit.action, "rpz match");
+    }
+    let mut out = resp.clone(); // `resp` stays untouched for passthru / log-only
+    match &hit.action {
+        Action::Passthru | Action::Log => return None,
+        Action::Drop => {
+            ctx.shared.metrics.blocked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some(Reply::None);
+        }
+        Action::TcpOnly if ctx.transport == Transport::Udp => out.metadata.truncation = true,
+        Action::TcpOnly => return None,
+        Action::NxDomain => out.metadata.response_code = ResponseCode::NXDomain,
+        Action::NoData => {}
+        Action::Local(records) => {
+            let (answers, target) = crate::rpz::local_answer(records, qname, qtype);
+            out.answers = answers;
+            if let Some(t) = target
+                && qtype != RecordType::CNAME
+            {
+                let a = resolve_target(ctx, &t, qtype, ctx.ip(), dnssec_ok, req.metadata.checking_disabled, view).await;
+                out.answers.extend(a.answers);
+                out.metadata.response_code = a.rcode;
+            }
+        }
+    }
+    ctx.shared.metrics.blocked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let note = format!("rpz {} ({})", hit.zone, hit.trigger);
+    Some(ctx.finish(req, out, Source::Blocked, Some(&note)))
+}
+
+fn apply_block(rt: &Runtime, action: BlockAction, name: &Name, qtype: RecordType, resp: &mut Message) {
     let ttl = rt.policy.ttl;
-    match rt.policy.action {
+    match action {
         BlockAction::Nxdomain => resp.metadata.response_code = ResponseCode::NXDomain,
         BlockAction::Refused => resp.metadata.response_code = ResponseCode::Refused,
+        BlockAction::Nodata => {}
         BlockAction::Null | BlockAction::Address => {
-            let (v4, v6) = if rt.policy.action == BlockAction::Null {
+            let (v4, v6) = if action == BlockAction::Null {
                 (std::net::Ipv4Addr::UNSPECIFIED, std::net::Ipv6Addr::UNSPECIFIED)
             } else {
                 (rt.policy.v4.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED), rt.policy.v6.unwrap_or(std::net::Ipv6Addr::UNSPECIFIED))

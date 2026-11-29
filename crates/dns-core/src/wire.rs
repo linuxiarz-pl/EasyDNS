@@ -127,3 +127,162 @@ mod tests {
         assert!(formerr_from_raw(&raw).is_none());
     }
 }
+
+/// Response class for response rate limiting (BIND RRL categories).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RrlClass {
+    /// Positive answer: keyed by query name and type.
+    Answer,
+    /// NXDOMAIN: keyed by the zone (SOA owner), so random names do not evade the limit.
+    NxDomain,
+    /// NOERROR without answers: keyed by the zone and query type.
+    NoData,
+    /// Delegation: keyed by the delegation point.
+    Referral,
+    /// SERVFAIL / REFUSED / FORMERR …: keyed by client prefix only.
+    Error,
+}
+
+/// Read a (possibly compressed) name at `pos`, lower-cased in wire form; returns the
+/// name and the position after it in the original record.
+fn read_name(b: &[u8], mut pos: usize) -> Option<(Vec<u8>, usize)> {
+    let mut out = Vec::with_capacity(32);
+    let mut end = None;
+    for _ in 0..128 {
+        let len = *b.get(pos)? as usize;
+        match len {
+            0 => {
+                out.push(0);
+                return Some((out, end.unwrap_or(pos + 1)));
+            }
+            l if l & 0xc0 == 0xc0 => {
+                let ptr = ((l & 0x3f) << 8) | *b.get(pos + 1)? as usize;
+                end.get_or_insert(pos + 2);
+                if ptr >= pos {
+                    return None; // pointers must go backwards
+                }
+                pos = ptr;
+            }
+            l if l < 64 => {
+                let label = b.get(pos + 1..pos + 1 + l)?;
+                out.push(l as u8);
+                out.extend(label.iter().map(u8::to_ascii_lowercase));
+                if out.len() > 255 {
+                    return None;
+                }
+                pos += 1 + l;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Skip one resource record at `pos`.
+fn skip_rr(b: &[u8], pos: usize) -> Option<usize> {
+    let (_, p) = read_name(b, pos)?;
+    let rdlen = u16::from_be_bytes([*b.get(p + 8)?, *b.get(p + 9)?]) as usize;
+    let end = p + 10 + rdlen;
+    (end <= b.len()).then_some(end)
+}
+
+/// Classify an encoded response for RRL: (class, key name in wire form, query type).
+/// `None` for messages that cannot be classified (no single question, truncated, …).
+pub fn rrl_info(b: &[u8]) -> Option<(RrlClass, Vec<u8>, u16)> {
+    if b.len() < 12 || u16::from_be_bytes([b[4], b[5]]) != 1 {
+        return None;
+    }
+    let rcode = b[3] & 0x0f;
+    let an = u16::from_be_bytes([b[6], b[7]]);
+    let ns = u16::from_be_bytes([b[8], b[9]]);
+    let (qname, p) = read_name(b, 12)?;
+    let qtype = u16::from_be_bytes([*b.get(p)?, *b.get(p + 1)?]);
+    let mut pos = p + 4;
+    if rcode != 0 && rcode != 3 {
+        return Some((RrlClass::Error, Vec::new(), 0));
+    }
+    if rcode == 0 && an > 0 {
+        return Some((RrlClass::Answer, qname, qtype));
+    }
+    for _ in 0..an {
+        pos = skip_rr(b, pos)?;
+    }
+    // first authority record: SOA (negative) or NS (referral)
+    let auth = if ns > 0 {
+        let (owner, p) = read_name(b, pos)?;
+        let t = u16::from_be_bytes([*b.get(p)?, *b.get(p + 1)?]);
+        Some((owner, t))
+    } else {
+        None
+    };
+    Some(match (rcode, auth) {
+        (3, Some((owner, _))) => (RrlClass::NxDomain, owner, 0),
+        (3, None) => (RrlClass::NxDomain, qname, 0),
+        (_, Some((owner, 2))) => (RrlClass::Referral, owner, 0), // NS
+        (_, Some((owner, _))) => (RrlClass::NoData, owner, qtype),
+        (_, None) => (RrlClass::NoData, qname, qtype),
+    })
+}
+
+/// A minimal truncated reply (TC=1, question only) for RRL "slip": legitimate clients
+/// retry over TCP, a spoofed victim receives no amplification.
+pub fn truncated_copy(b: &[u8]) -> Option<Vec<u8>> {
+    if b.len() < 12 {
+        return None;
+    }
+    let qd = u16::from_be_bytes([b[4], b[5]]);
+    let mut end = 12;
+    for _ in 0..qd.min(1) {
+        let (_, p) = read_name(b, end)?;
+        end = p + 4;
+    }
+    let mut out = b.get(..end)?.to_vec();
+    out[2] |= 0x02; // TC
+    out[4] = 0;
+    out[5] = qd.min(1) as u8;
+    out[6..12].fill(0);
+    Some(out)
+}
+
+#[cfg(test)]
+mod rrl_tests {
+    use super::*;
+    use crate::proto::op::{Message, MessageType, Query, ResponseCode};
+    use crate::proto::rr::rdata::{A, NS, SOA};
+    use crate::proto::rr::{Name, RData, Record, RecordType};
+
+    fn resp(rcode: ResponseCode, answers: Vec<Record>, auth: Vec<Record>) -> Vec<u8> {
+        let mut m = Message::new(7, MessageType::Response, crate::proto::op::OpCode::Query);
+        m.add_query(Query::query(Name::from_ascii("WWW.Example.COM.").unwrap(), RecordType::A));
+        m.metadata.response_code = rcode;
+        m.answers = answers;
+        m.authorities = auth;
+        m.to_vec().unwrap()
+    }
+
+    #[test]
+    fn classification() {
+        let n = |s: &str| Name::from_ascii(s).unwrap();
+        let a = Record::from_rdata(n("www.example.com."), 60, RData::A(A::new(192, 0, 2, 1)));
+        let soa = Record::from_rdata(n("example.com."), 60, RData::SOA(SOA::new(n("ns.example.com."), n("h.example.com."), 1, 1, 1, 1, 1)));
+        let ns = Record::from_rdata(n("sub.example.com."), 60, RData::NS(NS(n("ns.sub.example.com."))));
+        let (c, k, t) = rrl_info(&resp(ResponseCode::NoError, vec![a], vec![])).unwrap();
+        assert_eq!((c, t), (RrlClass::Answer, 1));
+        assert_eq!(k, b"\x03www\x07example\x03com\x00".to_vec(), "lower-cased");
+        let (c, k, _) = rrl_info(&resp(ResponseCode::NXDomain, vec![], vec![soa.clone()])).unwrap();
+        assert_eq!((c, k), (RrlClass::NxDomain, b"\x07example\x03com\x00".to_vec()));
+        assert_eq!(rrl_info(&resp(ResponseCode::NoError, vec![], vec![soa])).unwrap().0, RrlClass::NoData);
+        assert_eq!(rrl_info(&resp(ResponseCode::NoError, vec![], vec![ns])).unwrap().0, RrlClass::Referral);
+        assert_eq!(rrl_info(&resp(ResponseCode::Refused, vec![], vec![])).unwrap().0, RrlClass::Error);
+        let full = resp(ResponseCode::NXDomain, vec![], vec![]);
+        let tc = truncated_copy(&full).unwrap();
+        let m = Message::from_vec(&tc).unwrap();
+        assert!(m.metadata.truncation && m.answers.is_empty() && m.queries.len() == 1 && m.metadata.id == 7);
+        // garbage never panics
+        for n in 0..full.len() {
+            let _ = rrl_info(&full[..n]);
+            let _ = truncated_copy(&full[..n]);
+        }
+        assert!(read_name(&[0xc0, 0x00], 0).is_none(), "self pointer");
+    }
+}

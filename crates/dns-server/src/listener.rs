@@ -114,7 +114,7 @@ fn dispatch(shared: &Arc<Shared>, sock: &Arc<UdpSocket>, inflight: &Arc<Semaphor
         return None;
     }
     let pre = match crate::handler::udp_fast_path(shared, pkt, peer) {
-        crate::handler::FastPath::Hit(b) => return Some(b),
+        crate::handler::FastPath::Hit(b) => return crate::handler::rrl_filter(shared, peer, b),
         crate::handler::FastPath::Miss(d) => d,
     };
     let Ok(permit) = Arc::clone(inflight).try_acquire_owned() else {
@@ -127,7 +127,9 @@ fn dispatch(shared: &Arc<Shared>, sock: &Arc<UdpSocket>, inflight: &Arc<Semaphor
     let sock = Arc::clone(sock);
     tokio::spawn(async move {
         shared.metrics.inflight.fetch_add(1, Ordering::Relaxed);
-        if let Reply::One(b) = crate::handler::handle_with(&shared, &pkt, peer, Transport::Udp, pre).await {
+        if let Reply::One(b) = crate::handler::handle_with(&shared, &pkt, peer, Transport::Udp, pre).await
+            && let Some(b) = crate::handler::rrl_filter(&shared, peer, b)
+        {
             let _ = sock.send_to(&b, peer).await;
         }
         shared.metrics.inflight.fetch_sub(1, Ordering::Relaxed);

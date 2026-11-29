@@ -675,6 +675,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ipnet",
  "lru",
  "nix",
  "quinn",

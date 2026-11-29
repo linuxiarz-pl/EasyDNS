@@ -542,6 +542,29 @@ pub enum BlockAction {
     Null,
     /// Configured `block_address_v4/v6` for A/AAAA, NODATA otherwise.
     Address,
+    /// NOERROR without data.
+    Nodata,
+}
+
+/// Blocking rules for a group of clients (first matching entry wins).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ClientPolicyConfig {
+    pub name: String,
+    /// Addresses, networks or `acl:` names.
+    pub clients: Vec<String>,
+    /// Block lists that apply to these clients (names); empty = all lists.
+    #[serde(default)]
+    pub blocklists: Vec<String>,
+    /// Query types answered with the block action for these clients (e.g. `ANY`, `AAAA`).
+    #[serde(default)]
+    pub block_types: Vec<String>,
+    /// Override of `policy.block_action`.
+    #[serde(default)]
+    pub action: Option<BlockAction>,
+    /// No blocking at all for these clients.
+    #[serde(default)]
+    pub exempt: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -558,6 +581,9 @@ pub struct BlocklistConfig {
     pub category: Option<String>,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// Only queries of these types are blocked by this list (empty = all types).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub types: Vec<String>,
     /// Download interval of this list (overrides `policy.update_interval`).
     #[serde(default, with = "duration::option", skip_serializing_if = "Option::is_none")]
     pub update_interval: Option<Duration>,
@@ -622,6 +648,41 @@ pub struct PolicyConfig {
     pub update_interval: Duration,
     /// Extra CA certificate(s) trusted for list downloads (private list servers).
     pub update_ca_file: Option<PathBuf>,
+    /// Query types blocked for every client (e.g. `ANY`).
+    pub block_types: Vec<String>,
+    /// Per-subnet rules (lists, types, action); first match wins.
+    pub client_policies: Vec<ClientPolicyConfig>,
+    /// Response policy zones, checked in this order before block lists.
+    pub rpz: Vec<RpzConfig>,
+}
+
+/// A response policy zone (a zone from `zones:`, primary file or secondary feed).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RpzConfig {
+    pub zone: String,
+    /// `given` (the zone's own actions), or override: `nxdomain`, `nodata`, `passthru`,
+    /// `drop`, `tcp-only`, `cname` (with `cname_target`), `disabled` (log only).
+    #[serde(default)]
+    pub policy: RpzPolicy,
+    #[serde(default)]
+    pub cname_target: Option<String>,
+    #[serde(default = "yes")]
+    pub log: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum RpzPolicy {
+    #[default]
+    Given,
+    Nxdomain,
+    Nodata,
+    Passthru,
+    Drop,
+    TcpOnly,
+    Cname,
+    Disabled,
 }
 
 impl Default for PolicyConfig {
@@ -637,6 +698,9 @@ impl Default for PolicyConfig {
             log_blocked: true,
             update_interval: Duration::ZERO,
             update_ca_file: None,
+            block_types: Vec::new(),
+            client_policies: Vec::new(),
+            rpz: Vec::new(),
         }
     }
 }
@@ -653,6 +717,51 @@ pub struct RateLimitConfig {
     /// Every Nth limited UDP query gets a truncated answer (RRL "slip"), others dropped.
     pub slip: u32,
     pub exempt_clients: Vec<String>,
+    /// Response rate limiting (BIND RRL): limits identical responses per client prefix,
+    /// against reflection/amplification with spoofed sources. Off by default.
+    pub responses: ResponseRateLimitConfig,
+}
+
+/// Response rate limiting (UDP only), per (client prefix, response class, name, type).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct ResponseRateLimitConfig {
+    pub enabled: bool,
+    /// Positive answers per second for one name/type to one prefix.
+    pub responses_per_second: u32,
+    /// NXDOMAIN per second per zone and prefix (0 = as `responses_per_second`).
+    pub nxdomains_per_second: u32,
+    /// NODATA per second per zone, type and prefix (0 = as `responses_per_second`).
+    pub nodata_per_second: u32,
+    /// Referrals per second per delegation and prefix (0 = as `responses_per_second`).
+    pub referrals_per_second: u32,
+    /// SERVFAIL/REFUSED/FORMERR per second per prefix (0 = as `responses_per_second`).
+    pub errors_per_second: u32,
+    /// Seconds over which excess is remembered (a limited prefix recovers after this long).
+    pub window: u32,
+    /// Every Nth limited response is sent truncated (TC=1) instead of dropped; 0 = drop all.
+    pub slip: u32,
+    pub ipv4_prefix_length: u8,
+    pub ipv6_prefix_length: u8,
+    pub exempt_clients: Vec<String>,
+}
+
+impl Default for ResponseRateLimitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            responses_per_second: 10,
+            nxdomains_per_second: 0,
+            nodata_per_second: 0,
+            referrals_per_second: 0,
+            errors_per_second: 0,
+            window: 15,
+            slip: 2,
+            ipv4_prefix_length: 24,
+            ipv6_prefix_length: 56,
+            exempt_clients: vec!["127.0.0.0/8".into(), "::1/128".into()],
+        }
+    }
 }
 
 impl Default for RateLimitConfig {
@@ -664,6 +773,7 @@ impl Default for RateLimitConfig {
             global_qps: 0,
             slip: 2,
             exempt_clients: vec!["127.0.0.0/8".into(), "::1/128".into()],
+            responses: ResponseRateLimitConfig::default(),
         }
     }
 }
@@ -917,6 +1027,7 @@ impl Config {
                 url: None,
                 category: Some("api".into()),
                 enabled: true,
+                types: Vec::new(),
                 update_interval: None,
             });
         }

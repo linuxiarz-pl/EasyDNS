@@ -199,6 +199,28 @@ impl Server {
                 }
             }));
         }
+        // Response policy zones: rebuild indexes when a zone's serial changes.
+        {
+            let shared = Arc::clone(&shared);
+            let mut rx = rx.clone();
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        _ = rx.changed() => return,
+                    }
+                    let rt = shared.rt();
+                    if rt.rpz.is_empty() {
+                        continue;
+                    }
+                    let sh = Arc::clone(&shared);
+                    let changed = tokio::task::spawn_blocking(move || rt.rpz.refresh()).await.unwrap_or(false);
+                    if changed {
+                        sh.packet_cache.invalidate();
+                    }
+                }
+            }));
+        }
         // RFC 5011 trust anchor maintenance.
         {
             let shared = Arc::clone(&shared);

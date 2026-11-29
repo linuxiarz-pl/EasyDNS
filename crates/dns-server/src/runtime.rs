@@ -22,6 +22,10 @@ pub struct Runtime {
     pub recursion_acl: Acl,
     pub views: Views,
     pub ratelimit: RateLimiter,
+    /// Response rate limiting (RRL) of UDP answers.
+    pub rrl: dns_policy::ResponseLimiter,
+    /// Response policy zones.
+    pub rpz: crate::rpz::RpzSet,
     pub policy: BlockPolicy,
     pub local_only: SuffixSet,
     pub router: Router,
@@ -78,13 +82,26 @@ impl Runtime {
         let recursion_acl = Acl(cfg.expand_acl(&cfg.recursion.allowed_clients)?);
         let cfg = Arc::new(cfg);
         let hosts = crate::hosts::HostsStore::build(Arc::clone(&cfg))?;
+        let rrl = dns_policy::ResponseLimiter::from_config(&cfg)?;
+        for r in &cfg.policy.rpz {
+            let n = dns_core::names::parse_lower(&r.zone).map_err(|e| format!("rpz {}: {e}", r.zone))?;
+            if !cfg.zones.iter().any(|z| dns_core::names::parse_lower(&z.name).is_ok_and(|zn| zn == n)) {
+                return Err(format!("policy.rpz: {} is not a configured zone", r.zone));
+            }
+            if r.policy == dns_config::RpzPolicy::Cname && r.cname_target.is_none() {
+                return Err(format!("policy.rpz {}: policy cname needs cname_target", r.zone));
+            }
+        }
         // Zones last: building the store has side effects (stopping removed secondaries).
         let (zones, fresh) = ZoneStore::build(&cfg, &ring, previous.map(|p| p.zones.as_ref()))?;
+        let rpz = crate::rpz::RpzSet::build(&cfg.policy.rpz, &zones)?;
         let rt = Runtime {
             hosts,
             recursion_acl,
             views,
             ratelimit,
+            rrl,
+            rpz,
             policy,
             local_only: SuffixSet::new(local),
             router,
@@ -108,6 +125,10 @@ impl Runtime {
         self.views.classify(ip).hash(&mut h);
         self.recursion_acl.contains(ip).hash(&mut h);
         self.policy.exempt.contains(ip).hash(&mut h);
+        self.policy.client_group(ip).hash(&mut h);
+        if !self.rpz.is_empty() {
+            self.rpz.client_key(ip).hash(&mut h);
+        }
         for r in self.router.rules.iter().filter(|r| !r.clients.is_empty()) {
             r.clients.contains(ip).hash(&mut h);
         }

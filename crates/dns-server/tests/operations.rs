@@ -168,3 +168,96 @@ policy:
     assert_eq!(q(dns, "new.example.", RecordType::A).await.metadata.response_code, ResponseCode::NXDomain);
     h.shutdown().await;
 }
+
+/// Response rate limiting: a flood of identical answers to one prefix is cut down to the
+/// configured rate; every 2nd limited response is truncated (TC=1), the rest dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn response_rate_limiting() {
+    let dir = tmpdir("rrl");
+    write(&dir, "z.zone", "$TTL 60\n@ IN SOA ns hm 1 3600 600 86400 60\n@ IN NS ns\nns IN A 127.0.0.1\nwww IN A 192.0.2.80\n");
+    let h = start(
+        &dir,
+        r#"
+server: { listen: ["127.0.0.1:0"], data_dir: data }
+api: { enabled: false }
+metrics: { enabled: false }
+rate_limit: { enabled: false, responses: { enabled: true, responses_per_second: 5, window: 2, slip: 2, exempt_clients: [] } }
+zones: [ { name: example.test, type: primary, file: z.zone } ]
+"#,
+    )
+    .await;
+    let s = h.bound.dns[0];
+    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let q = dns_core::client::build_query(&n("www.example.test."), RecordType::A, &Default::default()).to_vec().unwrap();
+    for _ in 0..40 {
+        sock.send_to(&q, s).await.unwrap();
+    }
+    let (mut full, mut tc) = (0, 0);
+    let mut buf = [0u8; 4096];
+    while let Ok(Ok((n, _))) = tokio::time::timeout(std::time::Duration::from_millis(300), sock.recv_from(&mut buf)).await {
+        let m = dns_core::proto::op::Message::from_vec(&buf[..n]).unwrap();
+        if m.metadata.truncation { tc += 1 } else { full += 1 }
+    }
+    assert!((5..=7).contains(&full), "full answers: {full}");
+    assert!((15..=19).contains(&tc), "truncated: {tc}");
+    // a different name is not affected
+    assert_eq!(answers(&q_(s, "ns.example.test.").await), vec!["A 127.0.0.1"]);
+    assert!(h.shared.rt().rrl.dropped.load(Ordering::Relaxed) >= 15);
+    h.shutdown().await;
+}
+
+async fn q_(s: std::net::SocketAddr, name: &str) -> dns_core::proto::op::Message {
+    q(s, name, RecordType::A).await
+}
+
+/// Response policy zones: QNAME, wildcard, passthru, local data, response-IP triggers.
+#[tokio::test(flavor = "multi_thread")]
+async fn response_policy_zones() {
+    let dir = tmpdir("rpz");
+    write(
+        &dir,
+        "up.zone",
+        "$TTL 60\n@ IN SOA ns hm 1 3600 600 86400 60\n@ IN NS ns\nns IN A 127.0.0.1\nwww IN A 192.0.2.80\nads IN A 192.0.2.81\nok.ads IN A 192.0.2.82\nevil IN A 198.51.100.66\nshop IN A 192.0.2.83\n",
+    );
+    let up = start(&dir, "server: { listen: [\"127.0.0.1:0\"], data_dir: data-up }\napi: { enabled: false }\nmetrics: { enabled: false }\nrate_limit: { enabled: false }\nzones: [ { name: example.net, type: primary, file: up.zone } ]\n").await;
+    write(
+        &dir,
+        "rpz.zone",
+        "$TTL 60\n@ SOA ns hm 1 3600 600 86400 60\n@ NS ns\nns A 127.0.0.1\n\
+        ads.example.net CNAME .\n*.ads.example.net CNAME .\nok.ads.example.net CNAME rpz-passthru.\n\
+        shop.example.net A 192.0.2.99\n32.66.100.51.198.rpz-ip CNAME *.\n",
+    );
+    let yaml = format!(
+        r#"
+server: {{ mode: forwarder, listen: ["127.0.0.1:0"], data_dir: data }}
+api: {{ enabled: false }}
+metrics: {{ enabled: false }}
+rate_limit: {{ enabled: false }}
+cache: {{ enabled: false }}
+upstreams: {{ servers: ["{}"] }}
+resolution: {{ default: forward }}
+zones: [ {{ name: rpz.local, type: primary, file: rpz.zone }} ]
+policy: {{ rpz: [ {{ zone: rpz.local }} ] }}
+"#,
+        up.bound.dns[0]
+    );
+    let h = start(&dir, &yaml).await;
+    let s = h.bound.dns[0];
+    let rc = |m: &dns_core::proto::op::Message| m.metadata.response_code;
+    assert_eq!(answers(&q(s, "www.example.net.", RecordType::A).await), vec!["A 192.0.2.80"]);
+    assert_eq!(rc(&q(s, "ads.example.net.", RecordType::A).await), ResponseCode::NXDomain);
+    assert_eq!(rc(&q(s, "x.y.ads.example.net.", RecordType::A).await), ResponseCode::NXDomain);
+    assert_eq!(answers(&q(s, "ok.ads.example.net.", RecordType::A).await), vec!["A 192.0.2.82"], "passthru");
+    assert_eq!(answers(&q(s, "shop.example.net.", RecordType::A).await), vec!["A 192.0.2.99"], "local data");
+    // response IP trigger: the real answer contains a listed address → NODATA
+    let m = q(s, "evil.example.net.", RecordType::A).await;
+    assert_eq!((rc(&m), m.answers.len()), (ResponseCode::NoError, 0));
+    // the feed changes: the new rule applies without a reload
+    write(&dir, "rpz.zone", "$TTL 60\n@ SOA ns hm 2 3600 600 86400 60\n@ NS ns\nns A 127.0.0.1\nwww.example.net CNAME .\n");
+    h.reload().unwrap();
+    eventually("rpz reloaded", || async { q(s, "www.example.net.", RecordType::A).await.metadata.response_code == ResponseCode::NXDomain })
+        .await;
+    assert_eq!(answers(&q(s, "ads.example.net.", RecordType::A).await), vec!["A 192.0.2.81"], "old rule gone");
+    h.shutdown().await;
+    up.shutdown().await;
+}

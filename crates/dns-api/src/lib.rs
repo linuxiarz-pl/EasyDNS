@@ -88,6 +88,13 @@ pub async fn serve_metrics(server: Arc<ServerHandle>, addr: SocketAddr, mut shut
                     let mut extra = shared.cache.render_metrics();
                     extra.push_str(&handlers::zone_metrics(&shared.rt()));
                     extra.push_str(&shared.packet_cache.render_metrics());
+                    let rt = shared.rt();
+                    extra.push_str(&format!(
+                        "# HELP dns_rrl_dropped_total Responses dropped by response rate limiting\n# TYPE dns_rrl_dropped_total counter\ndns_rrl_dropped_total {}\n\
+                         # HELP dns_rrl_slipped_total Responses truncated by response rate limiting\n# TYPE dns_rrl_slipped_total counter\ndns_rrl_slipped_total {}\n",
+                        rt.rrl.dropped.load(std::sync::atomic::Ordering::Relaxed),
+                        rt.rrl.slipped.load(std::sync::atomic::Ordering::Relaxed)
+                    ));
                     ([(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")], shared.metrics.render(&extra))
                 }
             }),

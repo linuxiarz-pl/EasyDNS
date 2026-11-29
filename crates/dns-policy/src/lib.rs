@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use dns_config::{BlockAction, Config};
-use dns_core::proto::rr::{LowerName, Name};
+use dns_core::proto::rr::{LowerName, Name, RecordType};
 use ipnet::IpNet;
 
 /// Normalise v4-mapped v6 addresses.
@@ -200,19 +200,118 @@ impl RateLimiter {
     }
 }
 
-/// Why a name was blocked.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlockMatch {
-    pub list: String,
-    pub rule: String,
-    pub category: Option<String>,
+/// Response rate limiting (BIND-style RRL) on encoded UDP responses.
+///
+/// Each (client prefix, response class, key name, query type) has a token bucket of one
+/// second of responses; limited responses still consume tokens down to `-window` seconds
+/// worth, so a flood keeps being limited until it has stopped for a while. Every
+/// `slip`-th limited response is replaced by a truncated (TC=1) reply.
+pub struct ResponseLimiter {
+    enabled: bool,
+    rates: [f64; 5],
+    window: f64,
+    slip: u32,
+    v4: u8,
+    v6: u8,
+    exempt: Acl,
+    shards: Box<[Mutex<HashMap<u64, Bucket>>]>,
+    hasher: RandomState,
+    pub dropped: AtomicU64,
+    pub slipped: AtomicU64,
 }
+
+/// What to do with a response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RrlAction {
+    Send,
+    Truncate,
+    Drop,
+}
+
+fn mask_ip(ip: IpAddr, v4: u8, v6: u8) -> IpAddr {
+    match canonical_ip(ip) {
+        IpAddr::V4(a) => {
+            let bits = u32::from(a) & (!0u32).checked_shl(32 - u32::from(v4.min(32))).unwrap_or(0);
+            IpAddr::V4(bits.into())
+        }
+        IpAddr::V6(a) => {
+            let bits = u128::from(a) & (!0u128).checked_shl(128 - u32::from(v6.min(128))).unwrap_or(0);
+            IpAddr::V6(bits.into())
+        }
+    }
+}
+
+impl ResponseLimiter {
+    pub fn from_config(cfg: &Config) -> Result<Self, String> {
+        let r = &cfg.rate_limit.responses;
+        let base = f64::from(r.responses_per_second.max(1));
+        let or = |v: u32| if v == 0 { base } else { f64::from(v) };
+        Ok(Self {
+            enabled: r.enabled,
+            // Answer, NxDomain, NoData, Referral, Error
+            rates: [base, or(r.nxdomains_per_second), or(r.nodata_per_second), or(r.referrals_per_second), or(r.errors_per_second)],
+            window: f64::from(r.window.max(1)),
+            slip: r.slip,
+            v4: r.ipv4_prefix_length,
+            v6: r.ipv6_prefix_length,
+            exempt: Acl(cfg.expand_acl(&r.exempt_clients)?),
+            shards: (0..RL_SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            hasher: RandomState::new(),
+            dropped: AtomicU64::new(0),
+            slipped: AtomicU64::new(0),
+        })
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Decide for one encoded UDP response to `client`.
+    pub fn check(&self, client: IpAddr, response: &[u8]) -> RrlAction {
+        if !self.enabled || self.exempt.contains(client) {
+            return RrlAction::Send;
+        }
+        let Some((class, name, qtype)) = dns_core::wire::rrl_info(response) else { return RrlAction::Send };
+        let ci = class as usize;
+        let key = self.hasher.hash_one((mask_ip(client, self.v4, self.v6), ci, name, qtype));
+        let rate = self.rates[ci];
+        let now = Instant::now();
+        let shard = &self.shards[(key as usize) & (RL_SHARDS - 1)];
+        let mut map = shard.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_TRACKED / RL_SHARDS && !map.contains_key(&key) {
+            map.retain(|_, b| now.duration_since(b.last).as_secs_f64() < self.window);
+            if map.len() >= MAX_TRACKED / RL_SHARDS {
+                map.clear();
+            }
+        }
+        let b = map.entry(key).or_insert(Bucket { tokens: rate, last: now, limited: 0 });
+        b.tokens = (b.tokens + now.duration_since(b.last).as_secs_f64() * rate).min(rate);
+        b.last = now;
+        b.tokens = (b.tokens - 1.0).max(-rate * self.window);
+        if b.tokens >= 0.0 {
+            return RrlAction::Send;
+        }
+        b.limited = b.limited.wrapping_add(1);
+        if self.slip > 0 && b.limited.is_multiple_of(self.slip) {
+            self.slipped.fetch_add(1, Ordering::Relaxed);
+            RrlAction::Truncate
+        } else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            RrlAction::Drop
+        }
+    }
+}
+
+/// Bit mask of block lists (bit i = list i); at most [`MAX_LISTS`] lists.
+type ListMask = u64;
+/// Most block lists that can be enabled at once (one bit each in a rule's mask).
+pub const MAX_LISTS: usize = 64;
 
 #[derive(Debug, Default)]
 struct RuleSet {
-    exact: HashMap<LowerName, usize>,
-    suffix: HashMap<LowerName, usize>,
-    regex: Vec<(regex::Regex, usize)>,
+    exact: HashMap<LowerName, ListMask>,
+    suffix: HashMap<LowerName, ListMask>,
+    regex: Vec<(regex::Regex, ListMask)>,
 }
 
 /// Maximum compiled regex size (resource limit).
@@ -221,7 +320,7 @@ const REGEX_SIZE_LIMIT: usize = 1 << 16;
 impl RuleSet {
     /// Add a rule. Syntax: `example.com` (exact + subdomains), `=example.com` (exact only),
     /// `*.example.com` (subdomains only), `/regex/`, hosts-file lines (`0.0.0.0 example.com`).
-    fn add(&mut self, line: &str, meta: usize) -> Result<(), String> {
+    fn add(&mut self, line: &str, mask: ListMask) -> Result<(), String> {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.is_empty() || line.starts_with('!') {
             return Ok(());
@@ -237,51 +336,56 @@ impl RuleSet {
             first
         };
         if let Some(re) = rule.strip_prefix('/').and_then(|r| r.strip_suffix('/')) {
+            if let Some(e) = self.regex.iter_mut().find(|(r, _)| r.as_str() == re) {
+                e.1 |= mask;
+                return Ok(());
+            }
             let compiled = regex::RegexBuilder::new(re)
                 .size_limit(REGEX_SIZE_LIMIT)
                 .case_insensitive(true)
                 .build()
                 .map_err(|e| format!("invalid regex '{re}': {e}"))?;
-            self.regex.push((compiled, meta));
+            self.regex.push((compiled, mask));
         } else if let Some(exact) = rule.strip_prefix('=') {
-            self.exact.insert(dns_core::names::parse_lower(exact).map_err(|e| e.to_string())?, meta);
+            *self.exact.entry(dns_core::names::parse_lower(exact).map_err(|e| e.to_string())?).or_default() |= mask;
         } else if let Some(sub) = rule.strip_prefix("*.") {
             // subdomains only: store as suffix on the child level marker
             let n = dns_core::names::parse_name(sub).map_err(|e| e.to_string())?;
             let w = Name::from_ascii("*").and_then(|w| w.append_domain(&n)).map_err(|e| e.to_string())?;
-            self.suffix.insert(LowerName::new(&w), meta);
+            *self.suffix.entry(LowerName::new(&w)).or_default() |= mask;
         } else {
-            self.suffix.insert(dns_core::names::parse_lower(rule).map_err(|e| e.to_string())?, meta);
+            *self.suffix.entry(dns_core::names::parse_lower(rule).map_err(|e| e.to_string())?).or_default() |= mask;
         }
         Ok(())
     }
 
-    fn lookup(&self, name: &Name) -> Option<(usize, String)> {
+    /// First rule matching `name` whose lists intersect `allowed`: (matching lists, rule).
+    fn lookup(&self, name: &Name, allowed: ListMask) -> Option<(ListMask, String)> {
         let l = LowerName::new(name);
-        if let Some(m) = self.exact.get(&l) {
-            return Some((*m, l.to_string()));
+        if let Some(m) = self.exact.get(&l).map(|m| m & allowed).filter(|m| *m != 0) {
+            return Some((m, l.to_string()));
         }
         for (i, anc) in dns_core::names::ancestors(name).enumerate() {
             if anc.is_root() {
                 break;
             }
             let la = LowerName::new(&anc);
-            if let Some(m) = self.suffix.get(&la) {
-                return Some((*m, la.to_string()));
+            if let Some(m) = self.suffix.get(&la).map(|m| m & allowed).filter(|m| *m != 0) {
+                return Some((m, la.to_string()));
             }
             if i > 0
                 && let Ok(w) = Name::from_ascii("*").and_then(|w| w.append_domain(&anc))
-                && let Some(m) = self.suffix.get(&LowerName::new(&w))
+                && let Some(m) = self.suffix.get(&LowerName::new(&w)).map(|m| m & allowed).filter(|m| *m != 0)
             {
-                return Some((*m, format!("*.{la}")));
+                return Some((m, format!("*.{la}")));
             }
         }
         if !self.regex.is_empty() {
             let s = l.to_string();
             let s = s.trim_end_matches('.');
             for (re, m) in &self.regex {
-                if re.is_match(s) {
-                    return Some((*m, format!("/{}/", re.as_str())));
+                if m & allowed != 0 && re.is_match(s) {
+                    return Some((m & allowed, format!("/{}/", re.as_str())));
                 }
             }
         }
@@ -293,12 +397,46 @@ impl RuleSet {
     }
 }
 
+/// Why a name was blocked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockMatch {
+    pub list: String,
+    pub rule: String,
+    pub category: Option<String>,
+    /// Action to apply (client policy override or the global action).
+    pub action: BlockAction,
+}
+
+#[derive(Debug, Clone)]
+struct ListMeta {
+    name: String,
+    category: Option<String>,
+    /// Query types this list blocks (empty = all).
+    types: Vec<RecordType>,
+}
+
+#[derive(Debug)]
+struct ClientPolicy {
+    name: String,
+    clients: Acl,
+    lists: ListMask,
+    block_types: Vec<RecordType>,
+    action: Option<BlockAction>,
+    exempt: bool,
+}
+
+fn parse_types(v: &[String], what: &str) -> Result<Vec<RecordType>, String> {
+    v.iter().map(|t| t.to_ascii_uppercase().parse::<RecordType>().map_err(|_| format!("{what}: unknown record type '{t}'"))).collect()
+}
+
 /// Allow/block policy.
 #[derive(Debug, Default)]
 pub struct BlockPolicy {
     block: RuleSet,
     allow: RuleSet,
-    lists: Vec<(String, Option<String>)>,
+    lists: Vec<ListMeta>,
+    clients: Vec<ClientPolicy>,
+    block_types: Vec<RecordType>,
     pub action: BlockAction,
     pub v4: Option<std::net::Ipv4Addr>,
     pub v6: Option<std::net::Ipv6Addr>,
@@ -319,14 +457,23 @@ impl BlockPolicy {
             ttl: p.block_ttl,
             exempt: Acl(cfg.expand_acl(&p.exempt_clients)?),
             log: p.log_blocked,
+            block_types: parse_types(&p.block_types, "policy.block_types")?,
             ..Default::default()
         };
         for a in &p.allowlist {
-            bp.allow.add(a, 0)?;
+            bp.allow.add(a, 1)?;
         }
-        for list in p.blocklists.iter().filter(|l| l.enabled) {
+        let enabled: Vec<_> = p.blocklists.iter().filter(|l| l.enabled).collect();
+        if enabled.len() > MAX_LISTS {
+            return Err(format!("at most {MAX_LISTS} block lists can be enabled ({} are)", enabled.len()));
+        }
+        for list in enabled {
             let idx = bp.lists.len();
-            bp.lists.push((list.name.clone(), list.category.clone()));
+            bp.lists.push(ListMeta {
+                name: list.name.clone(),
+                category: list.category.clone(),
+                types: parse_types(&list.types, &format!("blocklist {}", list.name))?,
+            });
             let path = match (&list.file, &list.url) {
                 (Some(f), _) => cfg.resolve_path(f),
                 (None, Some(_)) => cfg.data_dir().join("blocklists").join(format!("{}.txt", list.name)),
@@ -336,16 +483,35 @@ impl BlockPolicy {
                 tracing::warn!(list = %list.name, "remote blocklist not downloaded yet; run `easydns blocklists update`");
                 continue;
             }
-            bp.load_file(&path, idx).map_err(|e| format!("blocklist {}: {e}", list.name))?;
+            bp.load_file(&path, 1 << idx).map_err(|e| format!("blocklist {}: {e}", list.name))?;
+        }
+        for c in &p.client_policies {
+            let mut lists: ListMask = 0;
+            for name in &c.blocklists {
+                let i = bp
+                    .lists
+                    .iter()
+                    .position(|l| &l.name == name)
+                    .ok_or_else(|| format!("client policy {}: unknown block list {name}", c.name))?;
+                lists |= 1 << i;
+            }
+            bp.clients.push(ClientPolicy {
+                name: c.name.clone(),
+                clients: Acl(cfg.expand_acl(&c.clients)?),
+                lists: if c.blocklists.is_empty() { ListMask::MAX } else { lists },
+                block_types: parse_types(&c.block_types, &format!("client policy {}", c.name))?,
+                action: c.action,
+                exempt: c.exempt,
+            });
         }
         Ok(bp)
     }
 
-    fn load_file(&mut self, path: &Path, idx: usize) -> Result<(), String> {
+    fn load_file(&mut self, path: &Path, mask: ListMask) -> Result<(), String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut bad = 0usize;
         for line in text.lines() {
-            if self.block.add(line, idx).is_err() {
+            if self.block.add(line, mask).is_err() {
                 bad += 1;
             }
         }
@@ -357,34 +523,65 @@ impl BlockPolicy {
 
     /// Add a single block rule at runtime (API).
     pub fn add_rule(&mut self, list: &str, rule: &str) -> Result<(), String> {
-        let idx = match self.lists.iter().position(|(n, _)| n == list) {
+        let idx = match self.lists.iter().position(|l| l.name == list) {
             Some(i) => i,
-            None => {
-                self.lists.push((list.to_string(), None));
+            None if self.lists.len() < MAX_LISTS => {
+                self.lists.push(ListMeta { name: list.to_string(), category: None, types: Vec::new() });
                 self.lists.len() - 1
             }
+            None => return Err(format!("at most {MAX_LISTS} block lists")),
         };
-        self.block.add(rule, idx)
+        self.block.add(rule, 1 << idx)
     }
 
     pub fn rule_count(&self) -> usize {
         self.block.len()
     }
     pub fn list_names(&self) -> Vec<String> {
-        self.lists.iter().map(|(n, _)| n.clone()).collect()
+        self.lists.iter().map(|l| l.name.clone()).collect()
     }
 
-    /// Check a name for `client`; `None` = not blocked.
-    pub fn check(&self, name: &Name, client: IpAddr) -> Option<BlockMatch> {
-        if self.block.len() == 0 || self.exempt.contains(client) {
+    /// Index of the client policy that applies to `client` (also part of the
+    /// encoded-answer cache key: answers differ between client groups).
+    pub fn client_group(&self, client: IpAddr) -> Option<usize> {
+        self.clients.iter().position(|c| c.clients.contains(client))
+    }
+
+    /// Check a query for `client`; `None` = not blocked.
+    pub fn check(&self, name: &Name, qtype: RecordType, client: IpAddr) -> Option<BlockMatch> {
+        if self.exempt.contains(client) {
             return None;
         }
-        if self.allow.lookup(name).is_some() {
+        let group = self.client_group(client).map(|i| &self.clients[i]);
+        if group.is_some_and(|g| g.exempt) {
             return None;
         }
-        let (idx, rule) = self.block.lookup(name)?;
-        let (list, category) = self.lists.get(idx).cloned().unwrap_or_default();
-        Some(BlockMatch { list, rule, category })
+        let action = group.and_then(|g| g.action).unwrap_or(self.action);
+        if self.block_types.contains(&qtype) || group.is_some_and(|g| g.block_types.contains(&qtype)) {
+            let list = group.map(|g| format!("types:{}", g.name)).unwrap_or_else(|| "types".into());
+            return Some(BlockMatch { list, rule: qtype.to_string(), category: None, action });
+        }
+        if self.block.len() == 0 || self.allow.lookup(name, ListMask::MAX).is_some() {
+            return None;
+        }
+        // lists applying to this client and this query type
+        let mut allowed = group.map_or(ListMask::MAX, |g| g.lists);
+        for (i, l) in self.lists.iter().enumerate() {
+            if !l.types.is_empty() && !l.types.contains(&qtype) {
+                allowed &= !(1 << i);
+            }
+        }
+        if allowed == 0 {
+            return None;
+        }
+        let (mask, rule) = self.block.lookup(name, allowed)?;
+        let l = self.lists.get(mask.trailing_zeros() as usize).cloned();
+        Some(BlockMatch {
+            list: l.as_ref().map(|l| l.name.clone()).unwrap_or_default(),
+            rule,
+            category: l.and_then(|l| l.category),
+            action,
+        })
     }
 }
 
@@ -447,29 +644,74 @@ mod tests {
         for l in
             ["ads.example", "=only.example", "*.sub.example", "0.0.0.0 tracker.example # comment", "/^bad[0-9]+\\.example$/", "# x", ""]
         {
-            r.add(l, 0).unwrap();
+            r.add(l, 1).unwrap();
         }
-        assert!(r.lookup(&n("ads.example.")).is_some());
-        assert!(r.lookup(&n("x.ads.example.")).is_some());
-        assert!(r.lookup(&n("only.example.")).is_some());
-        assert!(r.lookup(&n("x.only.example.")).is_none());
-        assert!(r.lookup(&n("sub.example.")).is_none());
-        assert!(r.lookup(&n("a.sub.example.")).is_some());
-        assert!(r.lookup(&n("TRACKER.example.")).is_some());
-        assert!(r.lookup(&n("bad42.example.")).is_some());
-        assert!(r.lookup(&n("good.example.")).is_none());
-        assert!(r.add("/(a+)+$/", 0).is_ok()); // regex crate guarantees linear time
-        assert!(r.add("/(/", 0).is_err());
+        assert!(r.lookup(&n("ads.example."), ListMask::MAX).is_some());
+        assert!(r.lookup(&n("x.ads.example."), ListMask::MAX).is_some());
+        assert!(r.lookup(&n("only.example."), ListMask::MAX).is_some());
+        assert!(r.lookup(&n("x.only.example."), ListMask::MAX).is_none());
+        assert!(r.lookup(&n("sub.example."), ListMask::MAX).is_none());
+        assert!(r.lookup(&n("a.sub.example."), ListMask::MAX).is_some());
+        assert!(r.lookup(&n("TRACKER.example."), ListMask::MAX).is_some());
+        assert!(r.lookup(&n("bad42.example."), ListMask::MAX).is_some());
+        assert!(r.lookup(&n("good.example."), ListMask::MAX).is_none());
+        assert!(r.add("/(a+)+$/", 1).is_ok()); // regex crate guarantees linear time
+        assert!(r.add("/(/", 1).is_err());
+    }
+
+    #[test]
+    fn client_policies_and_types() {
+        let dir = std::env::temp_dir().join(format!("edns-pol-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ads.txt"), "ads.example\nshared.example\n").unwrap();
+        std::fs::write(dir.join("adult.txt"), "adult.example\nshared.example\n").unwrap();
+        std::fs::write(dir.join("v6.txt"), "nov6.example\n").unwrap();
+        let yaml = format!(
+            r#"
+policy:
+  block_types: [ANY]
+  blocklists:
+    - {{ name: ads, file: "{d}/ads.txt" }}
+    - {{ name: adult, file: "{d}/adult.txt", category: adult }}
+    - {{ name: v6, file: "{d}/v6.txt", types: [AAAA] }}
+  client_policies:
+    - {{ name: kids, clients: ["192.168.50.0/24"], blocklists: [ads, adult], block_types: [HINFO], action: nodata }}
+    - {{ name: admin, clients: ["10.9.9.9/32"], exempt: true }}
+    - {{ name: servers, clients: ["10.0.0.0/8"], blocklists: [ads] }}
+"#,
+            d = dir.display()
+        );
+        let cfg = Config::from_str_any(&yaml, "t").unwrap();
+        let p = BlockPolicy::from_config(&cfg).unwrap();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let (kid, srv, other) = (ip("192.168.50.7"), ip("10.1.2.3"), ip("203.0.113.9"));
+        // servers only get the ads list; adult is not applied to them
+        assert!(p.check(&n("adult.example."), RecordType::A, srv).is_none());
+        assert_eq!(p.check(&n("adult.example."), RecordType::A, kid).unwrap().action, BlockAction::Nodata);
+        assert_eq!(p.check(&n("adult.example."), RecordType::A, other).unwrap().category.as_deref(), Some("adult"));
+        // a name on two lists matches for a client that only has one of them
+        assert_eq!(p.check(&n("shared.example."), RecordType::A, srv).unwrap().list, "ads");
+        // per-type lists and blocked types
+        assert!(p.check(&n("nov6.example."), RecordType::A, other).is_none());
+        assert!(p.check(&n("nov6.example."), RecordType::AAAA, other).is_some());
+        assert!(p.check(&n("nov6.example."), RecordType::AAAA, kid).is_none(), "kids do not have list v6");
+        assert_eq!(p.check(&n("anything.example."), RecordType::ANY, other).unwrap().list, "types");
+        assert!(p.check(&n("anything.example."), RecordType::HINFO, kid).is_some());
+        assert!(p.check(&n("anything.example."), RecordType::HINFO, other).is_none());
+        // exempt group; different groups give different cache profiles
+        assert!(p.check(&n("ads.example."), RecordType::A, ip("10.9.9.9")).is_none());
+        assert_ne!(p.client_group(kid), p.client_group(srv));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn allow_overrides_block() {
         let mut p = BlockPolicy::default();
         p.add_rule("ads", "ads.example").unwrap();
-        p.allow.add("good.ads.example", 0).unwrap();
+        p.allow.add("good.ads.example", 1).unwrap();
         let c: IpAddr = "192.0.2.1".parse().unwrap();
-        assert!(p.check(&n("x.ads.example."), c).is_some());
-        assert!(p.check(&n("good.ads.example."), c).is_none());
+        assert!(p.check(&n("x.ads.example."), RecordType::A, c).is_some());
+        assert!(p.check(&n("good.ads.example."), RecordType::A, c).is_none());
     }
 
     #[test]
