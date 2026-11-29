@@ -26,6 +26,8 @@ use dns_core::proto::op::ResponseCode;
 use dns_core::proto::rr::{LowerName, Name, Record, RecordType};
 use lru::LruCache;
 
+pub mod persist;
+
 /// Trust rank of cached data (higher wins).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Rank {

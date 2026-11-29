@@ -168,8 +168,12 @@ resolution: { default: refuse|recursive|forward|forwardthenrecursive, views: [ {
 cache: { enabled: true, max_entries: 100000, min_ttl: 0, max_ttl: 86400, max_negative_ttl: 3600, serve_stale: false, stale_ttl: 30,
          answer_entries: 20000,   # encoded-answer (packet) cache; 0 = off
          answer_max_age: 30s,     # max reuse of local-zone answers (zone changes invalidate at once)
-         prefetch: true }         # refresh popular resolver entries before they expire
-policy: { blocklists: [ { name, file|url, category, enabled } ], allowlist: [], block_action: nxdomain|refused|null|address,
+         prefetch: true,          # refresh popular resolver entries before they expire
+         persist: false,          # keep the cache across restarts (<data_dir>/cache.snapshot)
+         persist_interval: 10m }  # snapshot interval while running (also written at shutdown)
+policy: { blocklists: [ { name, file|url, category, enabled, update_interval } ], allowlist: [], block_action: nxdomain|refused|null|address,
+          update_interval: 0s,          # built-in downloader for `url` lists (e.g. 6h); 0 = off
+          update_ca_file: null,         # extra CA for private list servers
           block_address_v4: 0.0.0.0, block_address_v6: "::", block_ttl: 60, exempt_clients: [], log_blocked: true }
 hosts: { files: [], ttl: 0, domain: null, reload_interval: 5s }   # /etc/hosts-format files answered first (dnsmasq style), see hosts.md
 rate_limit: { enabled: true, per_client_qps: 200, burst: 400, global_qps: 0, slip: 2, exempt_clients: [loopback] }  # global_qps 0 = no server-wide cap
@@ -197,6 +201,16 @@ hits are answered directly in the receive loop (batched with `sendmmsg` on Linux
 * With `logging.query_log: true` the cache is bypassed, so every query is logged.
 * Memory: about 0.3–1 KiB per entry (20 000 entries ≈ 6–20 MB at most).
 * Metrics: `dns_answer_cache_hits_total`, `…_misses_total`, `…_inserts_total`, `dns_answer_cache_entries`.
+
+### Block list scheduler (`policy.update_interval`)
+
+With `update_interval: 6h` the server downloads every enabled `url` list itself: once at
+start if no copy exists, then every interval (per list: `update_interval` on the list).
+Requests are conditional (`If-None-Match`/`If-Modified-Since`), so unchanged lists cost a
+`304`. An HTTP error, an empty body or an HTML page keeps the previous copy and is retried
+after a quarter of the interval (at least 5 min). Changed lists are applied without a
+reload. State per list: `easydns blocklists status`, `GET /api/v1/blocklists` (`state`).
+Only `https://` URLs are fetched; `update_ca_file` trusts a private CA.
 
 ### Hosts files (`hosts`)
 

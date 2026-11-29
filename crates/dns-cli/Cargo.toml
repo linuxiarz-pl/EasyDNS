@@ -30,6 +30,11 @@ serde_json.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 clap_mangen.workspace = true
+tar.workspace = true
+flate2.workspace = true
+ring.workspace = true
+data-encoding.workspace = true
+serde.workspace = true
 
 [build-dependencies]
 

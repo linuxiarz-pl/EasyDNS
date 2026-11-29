@@ -104,6 +104,42 @@ All authentication variants: [zone-transfer-variants.md](zone-transfer-variants.
 | compare primary with secondaries | `easydiff example.com SOA @192.0.2.10 @198.51.100.20` |
 | DS for the registrar (signed zone) | `easydns dnssec ds --zone example.com --dir /etc/easydns/data/keys/example.com` |
 | audit of changes | `GET /api/v1/audit` or `<data_dir>/audit.log` |
+| backup now | `easydns backup create` (→ `<data_dir>/backups/easydns-<time>.tar.gz`) |
+
+### 1.7 Backup and restore
+
+```bash
+easydns backup create                       # config dir + data dir, DNSSEC/TLS keys included, mode 0600
+easydns backup create -o /srv/b.tar.gz --no-keys
+easydns backup verify /srv/b.tar.gz         # manifest, SHA-256 of every file, configuration loads
+easydns backup restore /srv/b.tar.gz --dry-run
+easydns backup restore /srv/b.tar.gz --yes  # writes pre-restore-<time>.tar.gz first, then reloads
+easydns backup restore /srv/b.tar.gz --to /tmp/inspect   # extract elsewhere
+easydns backup list
+```
+
+* Contents: the configuration directory (config, `include` files, TSIG key files, TLS
+  files kept there) and the data directory (zones, journals, DNSSEC keys, API overlay,
+  downloaded block lists). Not included: `cache.snapshot`, `control.token` (recreated at
+  start), temporary files, older backups.
+* Restore refuses archives with absolute paths, `..`, links or device files, files that
+  do not match the manifest checksums, and configurations that do not load. Files are
+  replaced one by one (temporary file + rename); files that exist now but not in the
+  backup stay.
+* Archives contain private keys: keep them encrypted off the host (e.g. `age`/`gpg`).
+* Schedule: a systemd timer or cron line with `easydns backup create` and a retention
+  rule (`find /etc/easydns/data/backups -mtime +14 -delete`).
+
+### 1.8 Persistent cache
+
+`cache: { persist: true, persist_interval: 10m }` writes the resolver/forwarder cache to
+`<data_dir>/cache.snapshot` (mode 0600) every 10 minutes and at shutdown, and loads it at
+start, so a restart does not start cold. Remaining TTLs are reduced by the time the server
+was down; nothing is served longer than its TTL. The snapshot is used only by the same
+EasyDNS version with the same routing configuration (resolution, forward zones,
+upstreams, recursion/trust anchors, TTL limits) – otherwise it is ignored, so data of one
+route never answers another. A damaged file is ignored. Changing `cache.persist` needs a
+restart.
 
 ---
 

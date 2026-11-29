@@ -4,6 +4,7 @@
 //! 3 cannot reach the local API.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod backup;
 mod http;
 mod zonecreate;
 
@@ -83,6 +84,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: UpstreamsCmd,
     },
+    /// Back up and restore configuration, zones, keys and data
+    Backup {
+        #[command(subcommand)]
+        cmd: BackupCmd,
+    },
     /// Block list maintenance
     Blocklists {
         #[command(subcommand)]
@@ -155,9 +161,45 @@ enum UpstreamsCmd {
 }
 
 #[derive(Subcommand)]
+enum BackupCmd {
+    /// Write an archive (default: <data_dir>/backups/easydns-<time>.tar.gz, mode 0600)
+    Create {
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Leave out DNSSEC and TLS private keys
+        #[arg(long)]
+        no_keys: bool,
+    },
+    /// Check an archive (manifest, checksums, embedded configuration)
+    Verify { file: PathBuf },
+    /// Restore an archive (an automatic backup of the current state is written first)
+    Restore {
+        file: PathBuf,
+        /// Only check, change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Extract into this directory instead of the installation
+        #[arg(long)]
+        to: Option<PathBuf>,
+        /// Confirm overwriting the installation
+        #[arg(long)]
+        yes: bool,
+    },
+    /// List archives in <data_dir>/backups
+    List,
+}
+
+#[derive(Subcommand)]
 enum BlocklistCmd {
     /// Download remote (https) lists into <data_dir>/blocklists and reload
-    Update,
+    /// (conditional requests: unchanged lists are not downloaded again)
+    Update {
+        /// Download every list in full, ignoring ETag / Last-Modified
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show the download state of every list
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -406,39 +448,206 @@ fn s(v: &Value, p: &str) -> String {
     }
 }
 
-async fn download_blocklists(cli: &Cli) -> ExitCode {
+async fn download_blocklists(cli: &Cli, force: bool) -> ExitCode {
     let cfg = match load_config(&cli.config) {
         Ok(c) => c,
         Err(e) => return e,
     };
     let mut rc = ExitCode::SUCCESS;
-    for b in cfg.policy.blocklists.iter().filter(|b| b.enabled) {
-        let Some(url) = &b.url else { continue };
-        match dns_core::tls::https_get(url, Duration::from_secs(60), 64 * 1024 * 1024).await {
-            Ok((200, body)) => {
-                let path = cfg.data_dir().join("blocklists").join(format!("{}.txt", b.name));
-                match dns_core::zonefile::atomic_write(&path, &body) {
-                    Ok(()) => println!("{}: {} bytes -> {}", b.name, body.len(), path.display()),
-                    Err(e) => {
-                        eprintln!("{}: {e}", b.name);
-                        rc = ExitCode::from(1);
-                    }
-                }
-            }
-            Ok((st, _)) => {
-                eprintln!("{}: HTTP {st}", b.name);
-                rc = ExitCode::from(1);
-            }
-            Err(e) => {
-                eprintln!("{}: {e}", b.name);
-                rc = ExitCode::from(1);
-            }
+    let mut changed = false;
+    for b in cfg.policy.blocklists.iter().filter(|b| b.enabled && b.url.is_some()) {
+        let o = dns_server::blocklists::update_list(&cfg, b, force).await;
+        changed |= o.changed;
+        if o.ok {
+            println!("{}: {}", o.name, o.message);
+        } else {
+            eprintln!("{}: {}", o.name, o.message);
+            rc = ExitCode::from(1);
         }
     }
-    if rc == ExitCode::SUCCESS {
+    if changed {
         let _ = api(cli, "POST", "/config/reload", None);
     }
     rc
+}
+
+fn blocklist_status(cli: &Cli) -> ExitCode {
+    let cfg = match load_config(&cli.config) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let fmt = |t: u64| if t == 0 { "never".to_string() } else { format!("{}s ago", now_secs().saturating_sub(t)) };
+    println!("{:<20} {:<10} {:<12} {:<12} {:>10}  RESULT", "LIST", "EVERY", "ATTEMPT", "SUCCESS", "BYTES");
+    for b in &cfg.policy.blocklists {
+        let every = dns_server::blocklists::interval_of(&cfg, b).map(|d| dns_config::duration::format(&d)).unwrap_or_else(|| "-".into());
+        if b.url.is_none() {
+            println!("{:<20} {:<10} local file", b.name, every);
+            continue;
+        }
+        let s = dns_server::blocklists::load_state(&cfg, &b.name);
+        println!("{:<20} {:<10} {:<12} {:<12} {:>10}  {}", b.name, every, fmt(s.last_attempt), fmt(s.last_success), s.bytes, s.message);
+    }
+    ExitCode::SUCCESS
+}
+
+fn backup_cmd(cli: &Cli, cmd: &BackupCmd) -> ExitCode {
+    let fail = |e: String| {
+        eprintln!("easydns: {e}");
+        ExitCode::from(1)
+    };
+    match cmd {
+        BackupCmd::Create { output, no_keys } => {
+            let cfg = match load_config(&cli.config) {
+                Ok(c) => c,
+                Err(e) => return e,
+            };
+            let roots = match backup::roots(&cli.config, &cfg) {
+                Ok(r) => r,
+                Err(e) => return fail(e),
+            };
+            let out = output.clone().unwrap_or_else(|| {
+                let t = chrono_like(now_secs());
+                cfg.data_dir().join("backups").join(format!("easydns-{t}.tar.gz"))
+            });
+            match backup::create(&roots, &cfg, &out, !no_keys) {
+                Ok(m) => {
+                    let bytes: u64 = m.files.iter().map(|f| f.size).sum();
+                    println!(
+                        "{}: {} files, {} bytes of data{}",
+                        out.display(),
+                        m.files.len(),
+                        bytes,
+                        if *no_keys { ", without private keys" } else { "" }
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        BackupCmd::Verify { file } => match backup::verify(file) {
+            Ok(v) => {
+                let staging = std::env::temp_dir().join(format!(".easydns-verify-{}", std::process::id()));
+                let cfg = backup::check_config(&v, &staging);
+                println!(
+                    "{}: format {}, EasyDNS {}, {} files, keys {}, configuration {}",
+                    file.display(),
+                    v.manifest.format,
+                    v.manifest.version,
+                    v.manifest.files.len(),
+                    if v.manifest.includes_keys { "included" } else { "not included" },
+                    match &cfg {
+                        Ok(()) => "valid".to_string(),
+                        Err(e) => e.clone(),
+                    }
+                );
+                if cfg.is_ok() { ExitCode::SUCCESS } else { ExitCode::from(1) }
+            }
+            Err(e) => fail(e),
+        },
+        BackupCmd::Restore { file, dry_run, to, yes } => {
+            let v = match backup::verify(file) {
+                Ok(v) => v,
+                Err(e) => return fail(e),
+            };
+            let staging = std::env::temp_dir().join(format!(".easydns-restore-{}", std::process::id()));
+            if let Err(e) = backup::check_config(&v, &staging) {
+                return fail(e);
+            }
+            if let Some(dir) = to {
+                return match backup::restore(
+                    &v,
+                    &backup::Roots { config_root: dir.clone(), config_file: String::new(), data_root: None },
+                    Some(dir),
+                ) {
+                    Ok(n) => {
+                        println!("{n} files extracted to {}", dir.display());
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => fail(e),
+                };
+            }
+            let cfg = match load_config(&cli.config) {
+                Ok(c) => c,
+                Err(e) => return e,
+            };
+            let roots = match backup::roots(&cli.config, &cfg) {
+                Ok(r) => r,
+                Err(e) => return fail(e),
+            };
+            println!(
+                "{}: {} files from EasyDNS {} -> {}{}",
+                file.display(),
+                v.manifest.files.len(),
+                v.manifest.version,
+                roots.config_root.display(),
+                roots.data_root.as_ref().map(|d| format!(" and {}", d.display())).unwrap_or_default()
+            );
+            if *dry_run {
+                println!("dry run: archive and configuration are valid; nothing changed");
+                return ExitCode::SUCCESS;
+            }
+            if !yes {
+                eprintln!("easydns: add --yes to overwrite the installation (an automatic backup is written first)");
+                return ExitCode::from(2);
+            }
+            let pre = cfg.data_dir().join("backups").join(format!("pre-restore-{}.tar.gz", chrono_like(now_secs())));
+            if let Err(e) = backup::create(&roots, &cfg, &pre, true) {
+                return fail(format!("could not back up the current state, nothing restored: {e}"));
+            }
+            println!("current state saved to {}", pre.display());
+            match backup::restore(&v, &roots, None) {
+                Ok(n) => {
+                    println!("{n} files restored");
+                    match api(cli, "POST", "/config/reload", None) {
+                        Ok(_) => println!("running server reloaded"),
+                        Err(_) => println!("server not reachable: start it or run `easydns reload`"),
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(format!("{e}; the previous state is in {}", pre.display())),
+            }
+        }
+        BackupCmd::List => {
+            let cfg = match load_config(&cli.config) {
+                Ok(c) => c,
+                Err(e) => return e,
+            };
+            let dir = cfg.data_dir().join("backups");
+            let mut v: Vec<_> = std::fs::read_dir(&dir).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+            v.retain(|p: &PathBuf| p.extension().is_some_and(|e| e == "gz"));
+            v.sort();
+            for p in v {
+                let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                println!("{:>12}  {}", size, p.display());
+            }
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn chrono_like_for_tests(t: u64) -> String {
+    chrono_like(t)
+}
+
+/// `YYYYmmddTHHMMSS` in UTC without a date library.
+fn chrono_like(t: u64) -> String {
+    let (days, rem) = (t / 86_400, t % 86_400);
+    // civil-from-days (H. Hinnant)
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}{m:02}{d:02}T{:02}{:02}{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 async fn update_root_hints(cli: &Cli, url: &str) -> ExitCode {
@@ -683,7 +892,9 @@ async fn async_main(cli: Cli) -> ExitCode {
             }
             Err(e) => e,
         },
-        Cmd::Blocklists { cmd: BlocklistCmd::Update } => download_blocklists(&cli).await,
+        Cmd::Blocklists { cmd: BlocklistCmd::Update { force } } => download_blocklists(&cli, *force).await,
+        Cmd::Blocklists { cmd: BlocklistCmd::Status } => blocklist_status(&cli),
+        Cmd::Backup { cmd } => backup_cmd(&cli, cmd),
         Cmd::RootHints { cmd: RootHintsCmd::Update { url } } => update_root_hints(&cli, url).await,
         Cmd::Dnssec { cmd } => dnssec_cmd(cmd),
         Cmd::Tools => {

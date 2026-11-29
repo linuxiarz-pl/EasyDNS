@@ -280,6 +280,36 @@ pub fn parse_http_response_limited(buf: &[u8], max_body: usize) -> CoreResult<Op
 /// Minimal HTTPS GET (HTTP/1.1, system resolver, webpki roots). Used for block lists,
 /// root hints updates and RDAP. Returns (status, body).
 pub async fn https_get(url: &str, timeout: Duration, max_body: usize) -> CoreResult<(u16, Vec<u8>)> {
+    https_get_with(url, timeout, max_body, &[], None).await.map(|r| (r.status, r.body))
+}
+
+/// Response of [`https_get_with`].
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    pub status: u16,
+    /// Response headers, names lower-cased.
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+}
+
+/// HTTPS GET with extra request headers (e.g. `If-None-Match`) and optional extra CA roots.
+/// Header values must not contain CR/LF (rejected).
+pub async fn https_get_with(
+    url: &str,
+    timeout: Duration,
+    max_body: usize,
+    headers: &[(&str, &str)],
+    extra_roots_pem: Option<&[u8]>,
+) -> CoreResult<HttpResponse> {
+    if headers.iter().any(|(k, v)| k.contains(['\r', '\n', ':']) || v.contains(['\r', '\n'])) {
+        return Err(CoreError::Invalid("invalid HTTP header".into()));
+    }
     let rest = url.strip_prefix("https://").ok_or_else(|| CoreError::Invalid("only https:// URLs are supported".into()))?;
     let (hostport, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
@@ -292,9 +322,13 @@ pub async fn https_get(url: &str, timeout: Duration, max_body: usize) -> CoreRes
     let fut = async {
         let addr =
             tokio::net::lookup_host((host, port)).await?.next().ok_or_else(|| CoreError::Invalid(format!("cannot resolve {host}")))?;
-        let cfg = client_config(None, false, &[b"http/1.1"])?;
+        let cfg = client_config(extra_roots_pem, false, &[b"http/1.1"])?;
         let (mut s, _, _) = connect_tls(addr, host, cfg).await?;
-        let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: EasyDNS\r\nAccept: */*\r\nConnection: close\r\n\r\n");
+        let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: EasyDNS\r\nAccept: */*\r\nConnection: close\r\n");
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
         s.write_all(req.as_bytes()).await?;
         let mut buf = Vec::new();
         let mut chunk = [0u8; 16384];
@@ -310,16 +344,25 @@ pub async fn https_get(url: &str, timeout: Duration, max_body: usize) -> CoreRes
                 return Err(CoreError::Proto("HTTP response too large".into()));
             }
         }
-        match parse_http_response_limited(&buf, max_body)? {
-            Some(r) => Ok(r),
+        let p = buf.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| CoreError::Proto("incomplete HTTP response".into()))?;
+        let head = String::from_utf8_lossy(&buf[..p]);
+        let headers: Vec<(String, String)> = head
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())))
+            .collect();
+        let (status, body) = match parse_http_response_limited(&buf, max_body)? {
+            Some(r) => r,
             None => {
                 // Connection: close without Content-Length: body is the rest of the stream.
-                let p = buf.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| CoreError::Proto("incomplete HTTP response".into()))?;
-                let status =
-                    std::str::from_utf8(&buf[..p]).ok().and_then(|h| h.split_whitespace().nth(1)).and_then(|s| s.parse().ok()).unwrap_or(0);
-                Ok((status, buf[p + 4..].to_vec()))
+                let status = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+                if buf.len() - (p + 4) > max_body {
+                    return Err(CoreError::Proto("HTTP response too large".into()));
+                }
+                (status, buf[p + 4..].to_vec())
             }
-        }
+        };
+        Ok(HttpResponse { status, headers, body })
     };
     tokio::time::timeout(timeout, fut).await.map_err(|_| CoreError::Timeout(timeout))?
 }

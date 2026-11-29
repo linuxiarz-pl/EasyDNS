@@ -633,7 +633,16 @@ pub async fn policies_put(State(st): St, Extension(c): Extension<Caller>, Json(b
 
 pub async fn blocklists_get(State(st): St) -> Response {
     let rt = st.server.shared.rt();
-    ok(json!({ "lists": rt.cfg.policy.blocklists, "loaded": rt.policy.list_names(), "rules": rt.policy.rule_count() }))
+    let state: BTreeMap<String, dns_server::blocklists::ListState> = rt
+        .cfg
+        .policy
+        .blocklists
+        .iter()
+        .filter(|l| l.url.is_some())
+        .map(|l| (l.name.clone(), dns_server::blocklists::load_state(&rt.cfg, &l.name)))
+        .collect();
+    ok(json!({ "lists": rt.cfg.policy.blocklists, "loaded": rt.policy.list_names(), "rules": rt.policy.rule_count(),
+        "update_interval": dns_config::duration::format(&rt.cfg.policy.update_interval), "state": state }))
 }
 
 #[derive(Deserialize)]

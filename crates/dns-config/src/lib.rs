@@ -456,6 +456,12 @@ pub struct CacheConfig {
     pub answer_max_age: Duration,
     /// Refresh popular entries in the background shortly before they expire.
     pub prefetch: bool,
+    /// Keep the resolver/forwarder cache across restarts (`<data_dir>/cache.snapshot`).
+    pub persist: bool,
+    /// How often the snapshot is written while running (it is also written at shutdown);
+    /// 0 = only at shutdown.
+    #[serde(with = "duration")]
+    pub persist_interval: Duration,
 }
 
 impl Default for CacheConfig {
@@ -471,6 +477,8 @@ impl Default for CacheConfig {
             answer_entries: 20_000,
             answer_max_age: Duration::from_secs(30),
             prefetch: true,
+            persist: false,
+            persist_interval: Duration::from_secs(600),
         }
     }
 }
@@ -501,6 +509,9 @@ pub struct BlocklistConfig {
     pub category: Option<String>,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// Download interval of this list (overrides `policy.update_interval`).
+    #[serde(default, with = "duration::option", skip_serializing_if = "Option::is_none")]
+    pub update_interval: Option<Duration>,
 }
 
 fn yes() -> bool {
@@ -556,6 +567,12 @@ pub struct PolicyConfig {
     /// Clients exempt from blocking.
     pub exempt_clients: Vec<String>,
     pub log_blocked: bool,
+    /// Built-in scheduler: download remote lists (`url`) this often; 0 = off (use
+    /// `easydns blocklists update` from a timer instead).
+    #[serde(with = "duration")]
+    pub update_interval: Duration,
+    /// Extra CA certificate(s) trusted for list downloads (private list servers).
+    pub update_ca_file: Option<PathBuf>,
 }
 
 impl Default for PolicyConfig {
@@ -569,6 +586,8 @@ impl Default for PolicyConfig {
             block_ttl: 60,
             exempt_clients: Vec::new(),
             log_blocked: true,
+            update_interval: Duration::ZERO,
+            update_ca_file: None,
         }
     }
 }
@@ -849,6 +868,7 @@ impl Config {
                 url: None,
                 category: Some("api".into()),
                 enabled: true,
+                update_interval: None,
             });
         }
         Ok(())

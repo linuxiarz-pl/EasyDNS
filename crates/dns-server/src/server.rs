@@ -137,6 +137,53 @@ impl Server {
         for e in fresh {
             spawn_secondary(e);
         }
+        // Persistent cache: load the snapshot, then write it periodically.
+        if cfg.cache.persist && cfg.cache.enabled {
+            let sh = Arc::clone(&shared);
+            match tokio::task::spawn_blocking(move || crate::persist::load(&sh)).await {
+                Ok(Ok(msg)) => tracing::info!("{msg}"),
+                Ok(Err(e)) => tracing::warn!(error = %e, "cache snapshot not used"),
+                Err(_) => {}
+            }
+            let shared = Arc::clone(&shared);
+            let mut rx = rx.clone();
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    let every = shared.rt().cfg.cache.persist_interval;
+                    tokio::select! {
+                        _ = tokio::time::sleep(if every.is_zero() { Duration::from_secs(3600) } else { every }) => {}
+                        _ = rx.changed() => return,
+                    }
+                    if every.is_zero() {
+                        continue;
+                    }
+                    let sh = Arc::clone(&shared);
+                    if let Ok(Err(e)) = tokio::task::spawn_blocking(move || crate::persist::save(&sh)).await {
+                        tracing::warn!(error = %e, "writing the cache snapshot failed");
+                    }
+                }
+            }));
+        }
+        // Built-in block list scheduler (checks every minute which lists are due).
+        {
+            let shared = Arc::clone(&shared);
+            let mut rx = rx.clone();
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    let scheduled = {
+                        let rt = shared.rt();
+                        rt.cfg.policy.blocklists.iter().any(|l| crate::blocklists::interval_of(&rt.cfg, l).is_some())
+                    };
+                    if scheduled {
+                        crate::blocklists::tick(&shared).await;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                        _ = rx.changed() => return,
+                    }
+                }
+            }));
+        }
         // DNSSEC re-signing (hourly check).
         {
             let shared = Arc::clone(&shared);
@@ -233,6 +280,9 @@ impl ServerHandle {
         if cfg.api.listen != old.cfg.api.listen || cfg.metrics.listen != old.cfg.metrics.listen {
             report.restart_required.push("api.listen/metrics.listen".into());
         }
+        if cfg.cache.persist != old.cfg.cache.persist {
+            report.restart_required.push("cache.persist".into());
+        }
         if cfg.cache.max_entries != old.cfg.cache.max_entries
             || cfg.cache.answer_entries != old.cfg.cache.answer_entries
             || cfg.cache.answer_max_age != old.cfg.cache.answer_max_age
@@ -265,6 +315,18 @@ impl ServerHandle {
             let _ = tokio::time::timeout(Duration::from_secs(5), t).await;
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let persist = {
+            let c = &self.shared.rt().cfg.cache;
+            c.persist && c.enabled
+        };
+        if persist {
+            let sh = Arc::clone(&self.shared);
+            match tokio::task::spawn_blocking(move || crate::persist::save(&sh)).await {
+                Ok(Ok(n)) => tracing::info!(entries = n, "cache snapshot written"),
+                Ok(Err(e)) => tracing::warn!(error = %e, "writing the cache snapshot failed"),
+                Err(_) => {}
+            }
+        }
         while self.shared.metrics.inflight.load(std::sync::atomic::Ordering::Relaxed) > 0 && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

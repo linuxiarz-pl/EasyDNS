@@ -11,7 +11,8 @@ easydns zone create ZONE [--ns NAME[=IP]]... [--ip IP]... [--email E] [--allow-t
 easydns zones list|show|sync|notify|transfers|records ZONE      (`zone` is an alias of `zones`)
 easydns cache clear [--domain D] | cache stats
 easydns upstreams list
-easydns blocklists update        easydns root-hints update
+easydns blocklists update [--force] | blocklists status        easydns root-hints update
+easydns backup create [-o FILE] [--no-keys] | verify FILE | restore FILE [--dry-run|--to DIR|--yes] | list
 easydns dnssec keygen --zone Z --dir D [--role csk|ksk|zsk] [--algorithm ed25519]
 easydns dnssec ds --zone Z --dir D
 easydns hash-token TOKEN         easydns tools

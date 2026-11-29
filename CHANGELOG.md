@@ -9,6 +9,9 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
 - **DNS over QUIC** (RFC 9250) and **DNS over HTTP/3**, server and client: `tls.doq_listen`, `tls.doh3_listen` (same certificate as DoT/DoH, reloaded on change); upstreams `quic://ip#name` and `h3://ip/dns-query#name` keep one QUIC connection and open a stream per query. DoH over HTTP/1.1/2 advertises HTTP/3 with `Alt-Svc`. 0-RTT is off; DoQ queries with a non-zero message ID close the connection with `DOQ_PROTOCOL_ERROR`. Metrics: `dns_queries_total{transport="doq"|"doh3"}`.
 - **Upstream certificate pinning**: `tls://ip#name;pin-sha256=BASE64` (repeatable; also for `https://`, `quic://`, `h3://`). The certificate must pass the CA check *and* a key in its chain must match a pin.
 - `edot --quic`, `edoh --http3`, `--pin` for both.
+- **Persistent cache** (`cache.persist`, `cache.persist_interval`): resolver/forwarder answers are written to `<data_dir>/cache.snapshot` periodically and at shutdown, and loaded at start with the downtime subtracted from the TTLs. Used only by the same version and routing configuration.
+- **Built-in block list scheduler** (`policy.update_interval`, per list `update_interval`, `policy.update_ca_file`): conditional downloads (ETag / Last-Modified), implausible downloads (HTML, empty, binary) keep the previous copy, changed lists apply without a reload. `easydns blocklists status`, `blocklists update --force`; per-list state in `GET /api/v1/blocklists`.
+- **`easydns backup create | verify | restore | list`**: tar.gz archive with a SHA-256 manifest of the configuration and data directories (keys optional); restore validates paths, checksums and the configuration, saves the current state first and reloads the server.
 
 ## [0.1.2]
 

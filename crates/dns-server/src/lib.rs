@@ -14,12 +14,14 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod audit;
+pub mod blocklists;
 pub mod check;
 pub mod coalesce;
 pub mod handler;
 pub mod hosts;
 pub mod listener;
 pub mod packet_cache;
+pub mod persist;
 pub mod quic;
 pub mod router;
 pub mod runtime;

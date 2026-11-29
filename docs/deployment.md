@@ -101,7 +101,8 @@ sudo systemctl daemon-reload && sudo systemctl enable --now easydns
 sudo systemctl reload easydns          # hot reload (SIGHUP)
 ```
 Secrets for `env:` references (optional) go to `/etc/easydns/easydns.env` (mode 0640).
-Block list updates: `deploy/systemd/easydns-blocklists.{service,timer}`.
+Block list updates: the built-in scheduler (`policy.update_interval: 6h`), or
+`deploy/systemd/easydns-blocklists.{service,timer}` when the server should not fetch URLs itself.
 
 ## Docker
 

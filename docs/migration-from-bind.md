@@ -182,7 +182,7 @@ RPZ is not implemented. Convert the policy zone to a block list: every
 easyzone canonical rpz.zone --origin rpz | awk '$4=="CNAME" {n=$1; sub(/\.rpz\.$/,"",n); print n}' > /etc/easydns/blocklists/rpz.txt
 ```
 
-Feeds (`url:`) are refreshed by `easydns blocklists update` (systemd timer in `deploy/systemd`).
+Feeds (`url:`) are refreshed by the built-in scheduler (`policy.update_interval`) or by `easydns blocklists update` (systemd timer in `deploy/systemd`).
 
 ## 9. Final checklist
 

@@ -149,6 +149,18 @@ impl Shared {
         self.runtime.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Replace the runtime only if `expected` is still the current one.
+    pub(crate) fn swap_if_current(&self, expected: &Arc<Runtime>, rt: Runtime) -> bool {
+        let mut g = self.runtime.write().unwrap_or_else(|e| e.into_inner());
+        if !Arc::ptr_eq(&g, expected) {
+            return false;
+        }
+        *g = Arc::new(rt);
+        drop(g);
+        self.packet_cache.invalidate();
+        true
+    }
+
     pub(crate) fn swap(&self, rt: Runtime) {
         *self.runtime.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rt);
         // policies, views, ACLs or forwarders may have changed
