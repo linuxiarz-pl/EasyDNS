@@ -524,12 +524,14 @@ dependencies = [
 name = "dns-recursive"
 version = "0.1.2"
 dependencies = [
+ "data-encoding",
  "dns-authoritative",
  "dns-cache",
  "dns-config",
  "dns-core",
  "rand 0.9.5",
  "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]

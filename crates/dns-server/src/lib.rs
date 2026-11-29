@@ -27,6 +27,7 @@ pub mod router;
 pub mod runtime;
 pub mod server;
 pub mod tls;
+pub mod trust_anchors;
 
 pub use runtime::{Runtime, Shared};
 pub use server::{Server, ServerHandle};

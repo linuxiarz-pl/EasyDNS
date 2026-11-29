@@ -31,7 +31,8 @@ pub enum Anchor {
 }
 
 pub struct Validator {
-    anchors: Vec<(Name, Anchor)>,
+    /// Replaceable at run time (RFC 5011 updates).
+    anchors: std::sync::RwLock<Vec<(Name, Anchor)>>,
     cache: Mutex<HashMap<Name, (KeyState, Instant)>>,
 }
 
@@ -51,7 +52,7 @@ impl Validator {
             anchors.push((Name::root(), Anchor::Key(DNSKEY::new(true, true, false, pk.clone()))));
             i += 1;
         }
-        Self { anchors, cache: Mutex::new(HashMap::new()) }
+        Self { anchors: std::sync::RwLock::new(anchors), cache: Mutex::new(HashMap::new()) }
     }
 
     /// Anchors from a zone-file formatted file with DS and/or DNSKEY records.
@@ -67,11 +68,32 @@ impl Validator {
         if anchors.is_empty() {
             return Err("trust anchor file contains no DS or DNSKEY records".into());
         }
-        Ok(Self { anchors, cache: Mutex::new(HashMap::new()) })
+        Ok(Self { anchors: std::sync::RwLock::new(anchors), cache: Mutex::new(HashMap::new()) })
+    }
+
+    fn anchors(&self) -> std::sync::RwLockReadGuard<'_, Vec<(Name, Anchor)>> {
+        self.anchors.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Current anchors (for RFC 5011 seeding and status).
+    pub fn anchor_list(&self) -> Vec<(Name, Anchor)> {
+        self.anchors().clone()
+    }
+
+    /// Replace the DNSKEY anchors of `zone` (DS anchors stay); clears the key cache.
+    pub fn set_zone_keys(&self, zone: &Name, keys: Vec<DNSKEY>) {
+        if keys.is_empty() {
+            return; // never leave a zone without anchors
+        }
+        let mut a = self.anchors.write().unwrap_or_else(|e| e.into_inner());
+        a.retain(|(n, x)| !(n.eq_ignore_root_case(zone) && matches!(x, Anchor::Key(_))));
+        a.extend(keys.into_iter().map(|k| (zone.clone(), Anchor::Key(k))));
+        drop(a);
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     pub fn anchor_names(&self) -> Vec<Name> {
-        let mut v: Vec<Name> = self.anchors.iter().map(|(n, _)| n.clone()).collect();
+        let mut v: Vec<Name> = self.anchors().iter().map(|(n, _)| n.clone()).collect();
         v.dedup();
         v
     }
@@ -91,12 +113,12 @@ impl Validator {
 
     /// Is `zone` a trust anchor point?
     pub fn is_anchor(&self, zone: &Name) -> bool {
-        self.anchors.iter().any(|(n, _)| n.eq_ignore_root_case(zone))
+        self.anchors().iter().any(|(n, _)| n.eq_ignore_root_case(zone))
     }
 
     /// Closest anchor at or above `name`.
     pub fn closest_anchor(&self, name: &Name) -> Option<Name> {
-        self.anchors.iter().filter(|(n, _)| n.zone_of(name)).map(|(n, _)| n.clone()).max_by_key(|n| n.num_labels())
+        self.anchors().iter().filter(|(n, _)| n.zone_of(name)).map(|(n, _)| n.clone()).max_by_key(|n| n.num_labels())
     }
 
     /// Validate a DNSKEY RRset for an anchored zone.
@@ -105,10 +127,12 @@ impl Validator {
             answer.iter().filter(|r| r.record_type() == RecordType::DNSKEY && r.name.eq_ignore_root_case(zone)).cloned().collect();
         let sigs: Vec<Record> = answer.iter().filter(|r| r.record_type() == RecordType::RRSIG).cloned().collect();
         let dnskeys: Vec<DNSKEY> = keys.iter().filter_map(dnskey_of).cloned().collect();
+        let anchors = self.anchors();
         let trusted: Vec<DNSKEY> = dnskeys
             .iter()
+            .filter(|k| !k.revoke())
             .filter(|k| {
-                self.anchors.iter().any(|(n, a)| {
+                anchors.iter().any(|(n, a)| {
                     n.eq_ignore_root_case(zone)
                         && match a {
                             Anchor::Key(ak) => {

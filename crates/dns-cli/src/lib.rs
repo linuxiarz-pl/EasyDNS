@@ -225,6 +225,16 @@ enum DnssecCmd {
         #[arg(long)]
         dir: PathBuf,
     },
+    /// Confirm that the parent publishes the DS of a new KSK/CSK (rollover continues;
+    /// not needed when the zone has `parental_agents`)
+    DsSeen {
+        #[arg(long)]
+        zone: String,
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        tag: u16,
+    },
 }
 
 #[derive(Subcommand)]
@@ -948,6 +958,28 @@ fn dnssec_cmd(cmd: &DnssecCmd) -> ExitCode {
             if ksk && let Ok(ds) = key.ds_record(&z, 3600) {
                 println!("DS for the parent zone:\n{} {} IN DS {}", ds.name, ds.ttl, ds.data);
             }
+            ExitCode::SUCCESS
+        }
+        DnssecCmd::DsSeen { zone, dir, tag } => {
+            let Ok(z) = dns_core::names::parse_name(zone) else { return ExitCode::from(2) };
+            let prefix = if z.is_root() { "root.".to_string() } else { z.to_ascii().to_ascii_lowercase() };
+            let file = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).find(|p| {
+                let n = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                n.starts_with(&format!("{prefix}{tag}.")) && (n.ends_with(".ksk.key") || n.ends_with(".csk.key"))
+            });
+            let Some(file) = file else {
+                eprintln!("easydns: no KSK/CSK {tag} for {z} in {}", dir.display());
+                return ExitCode::from(1);
+            };
+            let (mut t, _) = dns_authoritative::keymgr::load_timing(&file);
+            if t.ds_seen.is_none() {
+                t.ds_seen = Some(now_secs());
+                if let Err(e) = dns_authoritative::keymgr::save_timing(&file, &t) {
+                    eprintln!("easydns: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+            println!("DS of key {tag} marked as published at the parent; the old key is removed after parent_ds_ttl + propagation_delay");
             ExitCode::SUCCESS
         }
         DnssecCmd::Ds { zone, dir } => {

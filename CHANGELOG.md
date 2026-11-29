@@ -11,6 +11,10 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
 - `edot --quic`, `edoh --http3`, `--pin` for both.
 - **Persistent cache** (`cache.persist`, `cache.persist_interval`): resolver/forwarder answers are written to `<data_dir>/cache.snapshot` periodically and at shutdown, and loaded at start with the downtime subtracted from the TTLs. Used only by the same version and routing configuration.
 - **Built-in block list scheduler** (`policy.update_interval`, per list `update_interval`, `policy.update_ca_file`): conditional downloads (ETag / Last-Modified), implausible downloads (HTML, empty, binary) keep the previous copy, changed lists apply without a reload. `easydns blocklists status`, `blocklists update --force`; per-list state in `GET /api/v1/blocklists`.
+- **NSEC3 signing** (RFC 5155, parameters per RFC 9276): `dnssec.denial: nsec3`, `nsec3_iterations`, `nsec3_salt`, `nsec3_opt_out`; the server answers with closest-encloser, next-closer and opt-out proofs (verified in tests by the resolver's own NSEC3 validator).
+- **Automated DNSSEC key rollover**: `dnssec.zsk_lifetime` (pre-publication), `dnssec.ksk_lifetime` (double-KSK, also for CSKs), `propagation_delay`, `parent_ds_ttl`, `split_keys`; per-key timelines in `<zone>.<tag>.<role>.state`; old KSKs are removed only after the new DS is seen at `parental_agents` or confirmed with `easydns dnssec ds-seen`. Key states in `GET /api/v1/zones/{zone}` (`dnssec`).
+- **CDS/CDNSKEY** (RFC 7344) for the KSK the parent should trust (`dnssec.publish_cds`, default on).
+- **RFC 5011** automated trust anchor updates in the resolver (`recursion.rfc5011`, default on; `<data_dir>/managed-keys.json`).
 - **`easydns backup create | verify | restore | list`**: tar.gz archive with a SHA-256 manifest of the configuration and data directories (keys optional); restore validates paths, checksums and the configuration, saves the current state first and reloads the server.
 
 ## [0.1.2]

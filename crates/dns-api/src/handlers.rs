@@ -170,6 +170,9 @@ pub async fn zone_show(State(st): St, Path(zone): Path<String>) -> Response {
     let mut v = zone_summary(&e);
     v["config"] = serde_json::to_value(&e.config).unwrap_or(Value::Null);
     v["journal_entries"] = json!(e.journal.lock().map(|j| j.len()).unwrap_or(0));
+    if let Some(d) = e.dnssec_status() {
+        v["dnssec"] = d;
+    }
     ([(header::ETAG, etag(serial))], Json(v)).into_response()
 }
 

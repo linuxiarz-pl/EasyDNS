@@ -194,6 +194,8 @@ pub struct RecursionConfig {
     pub dnssec_validation: bool,
     /// Trust anchor file (DS or DNSKEY records, zone-file format). Built-in root KSK used if unset.
     pub trust_anchors: Option<PathBuf>,
+    /// Update DNSKEY trust anchors automatically (RFC 5011); state in `<data_dir>/managed-keys.json`.
+    pub rfc5011: bool,
     pub max_depth: u32,
     pub max_queries: u32,
     pub max_cname_chain: u32,
@@ -217,6 +219,7 @@ impl Default for RecursionConfig {
             qname_minimization: true,
             dnssec_validation: false,
             trust_anchors: None,
+            rfc5011: true,
             max_depth: 30,
             max_queries: 100,
             max_cname_chain: 8,
@@ -345,6 +348,41 @@ pub struct DnssecZoneConfig {
     /// Re-sign when signatures expire sooner than this.
     #[serde(with = "duration")]
     pub resign_before: Duration,
+    /// Authenticated denial of existence: `nsec` or `nsec3` (RFC 5155).
+    pub denial: DenialMethod,
+    /// NSEC3 extra iterations; RFC 9276 recommends 0.
+    pub nsec3_iterations: u16,
+    /// NSEC3 salt as hex; empty (recommended by RFC 9276) or `-` for none.
+    pub nsec3_salt: String,
+    /// NSEC3 opt-out: unsigned delegations get no NSEC3 record (large delegation-only zones).
+    pub nsec3_opt_out: bool,
+    /// Generate a KSK + ZSK pair instead of one CSK when the key directory is empty.
+    pub split_keys: bool,
+    /// Automatic ZSK rollover period (pre-publication); 0 = manual.
+    #[serde(with = "duration")]
+    pub zsk_lifetime: Duration,
+    /// Automatic KSK/CSK rollover period (double-KSK with CDS); 0 = manual.
+    #[serde(with = "duration")]
+    pub ksk_lifetime: Duration,
+    /// Time for a change to reach all secondaries (added to every rollover wait).
+    #[serde(with = "duration")]
+    pub propagation_delay: Duration,
+    /// TTL of the DS RRset in the parent zone.
+    #[serde(with = "duration")]
+    pub parent_ds_ttl: Duration,
+    /// Publish CDS/CDNSKEY (RFC 7344) for the KSK the parent should have a DS for.
+    pub publish_cds: bool,
+    /// Parent zone servers asked whether the new DS is published (KSK rollover).
+    pub parental_agents: Vec<std::net::SocketAddr>,
+}
+
+/// Denial-of-existence method of a signed zone.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DenialMethod {
+    #[default]
+    Nsec,
+    Nsec3,
 }
 
 impl Default for DnssecZoneConfig {
@@ -355,6 +393,17 @@ impl Default for DnssecZoneConfig {
             auto_generate: true,
             signature_validity: Duration::from_secs(14 * 86_400),
             resign_before: Duration::from_secs(7 * 86_400),
+            denial: DenialMethod::Nsec,
+            nsec3_iterations: 0,
+            nsec3_salt: String::new(),
+            nsec3_opt_out: false,
+            split_keys: false,
+            zsk_lifetime: Duration::ZERO,
+            ksk_lifetime: Duration::ZERO,
+            propagation_delay: Duration::from_secs(3600),
+            parent_ds_ttl: Duration::from_secs(86_400),
+            publish_cds: true,
+            parental_agents: Vec::new(),
         }
     }
 }

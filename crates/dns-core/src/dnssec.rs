@@ -76,6 +76,14 @@ impl ZoneKey {
         Ok(Self { dnskey, tag, ksk, signing })
     }
 
+    /// Set the REVOKE bit (RFC 5011 §3); the key tag changes accordingly.
+    pub fn revoke(&mut self) -> CoreResult<()> {
+        let pk = self.dnskey.public_key().clone();
+        self.dnskey = DNSKEY::new(true, self.ksk, true, pk);
+        self.tag = self.dnskey.calculate_key_tag().map_err(|e| CoreError::Invalid(e.to_string()))?;
+        Ok(())
+    }
+
     /// DNSKEY record for the zone apex.
     pub fn dnskey_record(&self, zone: &Name, ttl: u32) -> Record {
         Record::from_rdata(zone.clone(), ttl, RData::DNSSEC(DNSSECRData::DNSKEY(self.dnskey.clone())))
@@ -176,6 +184,31 @@ pub fn algorithm_supported(a: Algorithm) -> bool {
 /// Verify that `rrset` is signed by one of `rrsigs` using one of `keys`, at time `now`.
 /// Returns the key tag that validated. RFC 4035 §5.3.
 pub fn verify_rrset(owner: &Name, rrset: &[Record], rrsigs: &[Record], keys: &[DNSKEY], signer: &Name, now: u32) -> Result<u16, String> {
+    verify_rrset_inner(owner, rrset, rrsigs, keys, signer, now, false)
+}
+
+/// Like [`verify_rrset`], but keys with the REVOKE bit count too (RFC 5011: a revoked
+/// key proves its revocation by signing the DNSKEY RRset itself).
+pub fn verify_rrset_revoked(
+    owner: &Name,
+    rrset: &[Record],
+    rrsigs: &[Record],
+    keys: &[DNSKEY],
+    signer: &Name,
+    now: u32,
+) -> Result<u16, String> {
+    verify_rrset_inner(owner, rrset, rrsigs, keys, signer, now, true)
+}
+
+fn verify_rrset_inner(
+    owner: &Name,
+    rrset: &[Record],
+    rrsigs: &[Record],
+    keys: &[DNSKEY],
+    signer: &Name,
+    now: u32,
+    allow_revoked: bool,
+) -> Result<u16, String> {
     let Some(first) = rrset.first() else { return Err("empty RRset".into()) };
     let rtype = first.record_type();
     let mut errors = Vec::new();
@@ -202,7 +235,7 @@ pub fn verify_rrset(owner: &Name, rrset: &[Record], rrsigs: &[Record], keys: &[D
             errors.push("RRSIG labels field larger than owner".into());
             continue;
         }
-        for k in keys.iter().filter(|k| k.zone_key() && !k.revoke() && k.algorithm() == i.algorithm) {
+        for k in keys.iter().filter(|k| k.zone_key() && (allow_revoked || !k.revoke()) && k.algorithm() == i.algorithm) {
             if k.calculate_key_tag().ok() != Some(i.key_tag) {
                 continue;
             }
@@ -393,9 +426,18 @@ pub fn nsec_record(owner: &Name, next: &Name, types: impl IntoIterator<Item = Re
     Record::from_rdata(owner.clone(), ttl, RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(next.clone(), types))))
 }
 
-/// DNSSEC-related record type?
+/// DNSSEC-related record type? (In signed zones these are produced by the signer.)
 pub fn is_dnssec_type(t: RecordType) -> bool {
-    matches!(t, RecordType::RRSIG | RecordType::NSEC | RecordType::NSEC3 | RecordType::NSEC3PARAM | RecordType::DNSKEY)
+    matches!(
+        t,
+        RecordType::RRSIG
+            | RecordType::NSEC
+            | RecordType::NSEC3
+            | RecordType::NSEC3PARAM
+            | RecordType::DNSKEY
+            | RecordType::CDS
+            | RecordType::CDNSKEY
+    )
 }
 
 /// The class used everywhere.

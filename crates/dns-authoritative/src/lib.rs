@@ -9,6 +9,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod journal;
+pub mod keymgr;
 pub mod secondary;
 pub mod signing;
 pub mod store;

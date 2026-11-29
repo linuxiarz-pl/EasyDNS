@@ -326,6 +326,39 @@ impl ZoneEntry {
         lock(&self.signer).as_ref().map(|s| s.ds_records(&self.name)).unwrap_or_default()
     }
 
+    /// DNSSEC key states (signed zones).
+    pub fn dnssec_status(&self) -> Option<serde_json::Value> {
+        let g = lock(&self.signer);
+        let s = g.as_ref()?;
+        let t = now();
+        Some(serde_json::json!({
+            "denial": if s.nsec3.is_some() { "nsec3" } else { "nsec" },
+            "nsec3": s.nsec3.as_ref().map(|p| serde_json::json!({ "iterations": p.iterations, "salt": data_encoding::HEXLOWER.encode(&p.salt), "opt_out": p.opt_out })),
+            "keys": s.key_status(t),
+            "ds": s.ds_records(&self.name).iter().map(|r| r.data.to_string()).collect::<Vec<_>>(),
+            "pending_ds": s.pending_ds(&self.name, t).iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+            "next_key_event": s.next_key_event(t),
+        }))
+    }
+
+    /// KSK successors waiting for their DS at the parent, with the expected DS records.
+    pub fn pending_ds(&self) -> Vec<(u16, Record)> {
+        lock(&self.signer).as_ref().map(|s| s.pending_ds(&self.name, now())).unwrap_or_default()
+    }
+
+    /// The parent publishes the DS of key `tag` (KSK rollover continues).
+    pub fn mark_ds_seen(&self, tag: u16) -> Result<bool, String> {
+        match lock(&self.signer).as_mut() {
+            Some(s) => s.mark_ds_seen(tag, now()),
+            None => Ok(false),
+        }
+    }
+
+    /// Parent servers configured for DS checks.
+    pub fn parental_agents(&self) -> Vec<std::net::SocketAddr> {
+        self.config.dnssec.as_ref().map(|d| d.parental_agents.clone()).unwrap_or_default()
+    }
+
     fn with_serial(zone: &Zone, serial: u32) -> Result<Zone, String> {
         let mut soa = zone.soa().clone();
         if let RData::SOA(s) = &mut soa.data {
@@ -423,7 +456,7 @@ impl ZoneEntry {
         {
             let unsigned = Zone::from_records(&self.name, crate::signing::unsigned_view(&signed)).ok();
             let reusable = unsigned.as_ref().is_some_and(&same_source)
-                && signer.keys_match(&signed)
+                && signer.keys_match(&signed, t)
                 && !signer.needs_resign(&signed, t)
                 && !dns_core::serial::is_newer(src.serial(), signed.serial());
             let prev_serial = signed.serial();
@@ -446,7 +479,7 @@ impl ZoneEntry {
             }
             Some(signed) => {
                 let unchanged = lock(&self.source).as_ref().is_some_and(&same_source);
-                if unchanged && signer.keys_match(&signed) && !signer.needs_resign(&signed, t) {
+                if unchanged && signer.keys_match(&signed, t) && !signer.needs_resign(&signed, t) {
                     return Ok(false);
                 }
                 let serial =
@@ -457,15 +490,21 @@ impl ZoneEntry {
         }
     }
 
-    /// Re-sign a signed zone when signatures approach expiry. Returns `true` when re-signed.
+    /// Run the key rollover plan, then re-sign when signatures approach expiry or the key
+    /// set changed. Returns `true` when re-signed.
     pub fn resign_if_needed(&self) -> Result<bool, String> {
         let _g = lock(&self.write_lock);
-        let signer_guard = lock(&self.signer);
-        let (Some(signer), Some(cur)) = (signer_guard.as_ref(), self.snapshot_any()) else { return Ok(false) };
-        if !signer.needs_resign(&cur, now() as u32) {
+        let mut signer_guard = lock(&self.signer);
+        let (Some(signer), Some(cur)) = (signer_guard.as_mut(), self.snapshot_any()) else { return Ok(false) };
+        let Some(src) = lock(&self.source).clone() else { return Ok(false) };
+        let t = now();
+        let max_ttl = src.all_records().iter().map(|r| r.ttl).max().unwrap_or(0);
+        for line in signer.rollover_step(&self.name, src.soa().ttl, max_ttl, t)? {
+            tracing::warn!(zone = %self.name, "DNSSEC rollover: {line}");
+        }
+        if signer.keys_match(&cur, t as u32) && !signer.needs_resign(&cur, t as u32) {
             return Ok(false);
         }
-        let Some(src) = lock(&self.source).clone() else { return Ok(false) };
         let serial = dns_core::serial::next_serial(cur.serial(), self.config.serial_strategy, now());
         self.publish_signed(signer, src, serial)?;
         tracing::info!(zone = %self.name, serial, "zone re-signed");

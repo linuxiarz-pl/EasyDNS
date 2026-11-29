@@ -7,6 +7,8 @@ use std::time::Duration;
 use dns_authoritative::{ZoneEntry, ZoneKind};
 use dns_cache::Cache;
 use dns_config::{Config, Overrides};
+use dns_core::proto::dnssec::rdata::DNSSECRData;
+use dns_core::proto::rr::RData;
 use dns_metrics::Metrics;
 use serde::Serialize;
 use tokio::sync::watch;
@@ -41,6 +43,39 @@ pub struct ReloadReport {
     pub zones: usize,
     pub new_zones: Vec<String>,
     pub restart_required: Vec<String>,
+}
+
+/// KSK rollover: ask the zone's parental agents whether the successor's DS is published.
+async fn check_parent_ds(z: &ZoneEntry) {
+    let agents = z.parental_agents();
+    if agents.is_empty() {
+        return;
+    }
+    for (tag, want) in z.pending_ds() {
+        let RData::DNSSEC(DNSSECRData::DS(want)) = &want.data else { continue };
+        for a in &agents {
+            let opts = dns_core::client::QueryOptions {
+                timeout: Duration::from_secs(3),
+                retries: 1,
+                recursion_desired: false,
+                ..Default::default()
+            };
+            let Ok(ex) = dns_core::client::query(*a, &z.name, dns_core::proto::rr::RecordType::DS, &opts).await else { continue };
+            let seen = ex
+                .message
+                .answers
+                .iter()
+                .any(|r| matches!(&r.data, RData::DNSSEC(DNSSECRData::DS(d)) if d.key_tag() == tag && d.digest() == want.digest()));
+            if seen {
+                match z.mark_ds_seen(tag) {
+                    Ok(true) => tracing::warn!(zone = %z.name, key_tag = tag, agent = %a, "DS of the new KSK is published at the parent"),
+                    Ok(false) => {}
+                    Err(e) => tracing::error!(zone = %z.name, error = %e, "cannot record the DS"),
+                }
+                break;
+            }
+        }
+    }
 }
 
 fn spawn_secondary(e: Arc<ZoneEntry>) {
@@ -164,6 +199,24 @@ impl Server {
                 }
             }));
         }
+        // RFC 5011 trust anchor maintenance.
+        {
+            let shared = Arc::clone(&shared);
+            let mut rx = rx.clone();
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                        _ = rx.changed() => return,
+                    }
+                    crate::trust_anchors::tick(&shared).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(crate::trust_anchors::TICK) => {}
+                        _ = rx.changed() => return,
+                    }
+                }
+            }));
+        }
         // Built-in block list scheduler (checks every minute which lists are due).
         {
             let shared = Arc::clone(&shared);
@@ -195,6 +248,7 @@ impl Server {
                         _ = rx.changed() => return,
                     }
                     for z in shared.rt().zones.all() {
+                        check_parent_ds(z).await;
                         match z.resign_if_needed() {
                             Ok(true) => z.send_notifies(),
                             Ok(false) => {}

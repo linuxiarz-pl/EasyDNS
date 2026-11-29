@@ -12,6 +12,8 @@ dns-cache.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 serde.workspace = true
+data-encoding.workspace = true
+serde_json.workspace = true
 rand.workspace = true
 
 [dev-dependencies]

@@ -125,6 +125,9 @@ unsigned).
 
 ### 8. Key rollover (e.g. once a year, or immediately if the key leaked)
 
+**Automatic** (recommended): set lifetimes and the server rolls keys itself – see
+[Automated key rollover](#automated-key-rollover-zsk-ksk-cds) below. The manual procedure:
+
 1. `easydns dnssec keygen --zone example.com --dir /etc/easydns/data/keys/example.com --algorithm ecdsap256`
    (a second key file appears), `easydns reload` – both keys are published and sign.
 2. Wait for the DNSKEY TTL (default 3600 s) so resolvers know the new key.
@@ -167,6 +170,17 @@ zones:
       auto_generate: true               # create a CSK if the directory is empty
       signature_validity: 14d
       resign_before: 7d
+      denial: nsec3                     # nsec (default) | nsec3 (RFC 5155)
+      nsec3_iterations: 0               # RFC 9276: 0 extra iterations,
+      nsec3_salt: ""                    #           and no salt
+      nsec3_opt_out: false              # true: unsigned delegations get no NSEC3 (large TLD-like zones)
+      split_keys: false                 # true: generate KSK + ZSK instead of one CSK
+      zsk_lifetime: 90d                 # automatic rollovers; 0 = manual
+      ksk_lifetime: 365d
+      propagation_delay: 1h             # time to reach every secondary
+      parent_ds_ttl: 1d                 # TTL of your DS at the parent
+      publish_cds: true                 # CDS/CDNSKEY (RFC 7344) for parents that scan them
+      parental_agents: ["192.0.2.53:53"]   # parent servers asked for the new DS (optional)
 ```
 
 * Keys: `easydns dnssec keygen --zone example.com --dir /etc/easydns/data/keys/example.com [--role ksk|zsk|csk]`;
@@ -178,15 +192,53 @@ zones:
 * Every change (file reload, API, DDNS) re-signs and bumps the serial; an hourly task
   re-signs when signatures expire within `resign_before`. The signed zone is persisted in
   `<data_dir>/zones/signed/` so a restart does not produce new signatures under the same serial.
-* Rollover: add the new key file, reload (both keys published and used), wait DNSKEY TTL
-  (+ parent DS TTL for KSKs, after updating the DS), remove the old key file, reload.
+* **NSEC3** (`denial: nsec3`): hashed chain over all authoritative names, empty
+  non-terminals and delegation points, NSEC3PARAM at the apex; answers carry closest-encloser
+  proofs (NXDOMAIN), matching NSEC3 (NODATA, empty non-terminals, insecure delegations) and
+  next-closer proofs (wildcards). Use iterations 0 and no salt (RFC 9276); validators treat
+  more than 150 iterations as insecure. Switching between NSEC and NSEC3 just needs a reload.
+* Manual rollover: add the new key file, reload (both keys published and used), wait DNSKEY
+  TTL (+ parent DS TTL for KSKs, after updating the DS), remove the old key file, reload.
+
+### Automated key rollover (ZSK, KSK, CDS)
+
+With `zsk_lifetime`/`ksk_lifetime` the hourly signing task rolls keys by itself. Each key
+gets a state file next to it (`<zone>.<tag>.<role>.state`, JSON timeline); keys without
+one are adopted as "active since the file was written".
+
+* **ZSK – pre-publication.** `Ipub` (DNSKEY TTL + `propagation_delay`) before the lifetime
+  ends a new ZSK is published; when it becomes active the old one stops signing, stays in
+  the DNSKEY RRset for the largest TTL in the zone + `propagation_delay`, and is then moved
+  to `<keys_dir>/removed/`. Nothing to do at the registrar.
+* **KSK/CSK – double-KSK.** A new KSK is published; after `Ipub` both KSKs sign the DNSKEY
+  RRset and **CDS/CDNSKEY switch to the new key**. Parents that scan CDS (RFC 7344/8078,
+  e.g. .ch, .cz, .se, many registrars) replace the DS by themselves; otherwise submit the DS
+  shown by `GET /api/v1/zones/<zone>` (`dnssec.ds`) or `easydns dnssec ds`. The old key is
+  kept until the new DS is seen at the parent – checked hourly at `parental_agents`, or
+  confirmed with `easydns dnssec ds-seen --zone example.com --dir <keys_dir> --tag <new tag>` –
+  and then for `parent_ds_ttl` + `propagation_delay`. Without that confirmation the old KSK
+  stays forever: a rollover never breaks the chain of trust on its own.
+* A CSK successor also takes over signing the zone data when it becomes active.
+* State: `GET /api/v1/zones/<zone>` → `dnssec` (keys with state `pending`, `published`,
+  `active`, `retired`, their timeline, `pending_ds`, `next_key_event`). Rollover steps are
+  logged at WARN level.
+* Algorithm rollovers are not automated (use the manual procedure).
 * Secondaries simply transfer the signed zone (signing on secondaries is rejected).
 
 ## Reference: validation
 
 ```yaml
-recursion: { enabled: true, dnssec_validation: true, trust_anchors: null }  # null = IANA root KSK-2017 + KSK-2024
+recursion: { enabled: true, dnssec_validation: true, trust_anchors: null, rfc5011: true }  # null = IANA root KSK-2017 + KSK-2024
 ```
+
+**RFC 5011 trust anchor updates** (`rfc5011: true`, default): the DNSKEY anchors (built-in
+or from `trust_anchors`) are tracked in `<data_dir>/managed-keys.json`. The anchored zone's
+DNSKEY RRset is fetched every half TTL (1 h … 15 days) and accepted only when signed by a
+trusted key. A new KSK is trusted after it has been published for 30 days (add hold-down);
+a key with the REVOKE bit that signs the set itself stops being trusted; a trusted key that
+disappears stays trusted (Missing) in case it comes back. Changes are logged at WARN level.
+DS anchors from a `trust_anchors` file are static. Delete `managed-keys.json` to start
+again from the configured anchors.
 
 * Chain of trust from the anchors: DNSKEY(anchor) verified against the anchor →
   DS(child) verified with the parent's keys → DNSKEY(child) matching a DS and self-signed →

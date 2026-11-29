@@ -1,9 +1,11 @@
-//! Online DNSSEC signing of primary zones (NSEC, RFC 4033–4035).
+//! Online DNSSEC signing of primary zones (RFC 4033–4035) with NSEC or NSEC3 (RFC 5155,
+//! parameters per RFC 9276) denial of existence.
 //!
 //! Keys live in `keys_dir` as `<zone>.<tag>.<ksk|zsk|csk>.key` (PKCS#8). A KSK (flag 257)
-//! signs the DNSKEY RRset, ZSKs sign everything else, a CSK does both. Rollover is done by
-//! adding the new key file, reloading (both keys are published), and removing the old file
-//! after the DNSKEY TTL (+ DS TTL for KSKs) has passed.
+//! signs the DNSKEY RRset, ZSKs sign everything else, a CSK does both. Which keys are
+//! published and which sign follows each key's timeline ([`crate::keymgr`]); keys without
+//! a state file are always published and active (manual rollover: add the new key file,
+//! reload, remove the old file after the DNSKEY TTL, + DS TTL for KSKs).
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -11,13 +13,67 @@ use dns_config::DnssecZoneConfig;
 use dns_core::dnssec::{ZoneKey, is_dnssec_type, key_file_contents, nsec_record, parse_key_file, rrsig_info};
 use dns_core::proto::rr::{LowerName, Name, RData, Record, RecordType};
 
+use crate::keymgr::{Role, Timing};
 use crate::zone::Zone;
+use dns_core::proto::dnssec::Verifier as _;
 
 pub struct ZoneSigner {
     pub keys: Vec<ZoneKey>,
+    /// Role, timeline and key file of each key (same order as `keys`).
+    pub meta: Vec<KeyMeta>,
+    pub cfg: DnssecZoneConfig,
     pub validity: u32,
     pub resign_before: u32,
     pub keys_dir: PathBuf,
+    pub nsec3: Option<Nsec3Params>,
+}
+
+/// Rollover metadata of a key.
+#[derive(Debug, Clone)]
+pub struct KeyMeta {
+    pub role: Role,
+    pub timing: Timing,
+    pub path: PathBuf,
+    /// The timeline comes from a state file (else: manual key, always active).
+    pub managed: bool,
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+#[cfg(unix)]
+fn private(p: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+}
+#[cfg(not(unix))]
+fn private(_: &Path) {}
+
+/// NSEC3 chain parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Nsec3Params {
+    pub iterations: u16,
+    pub salt: Vec<u8>,
+    pub opt_out: bool,
+}
+
+impl Nsec3Params {
+    pub fn from_config(cfg: &DnssecZoneConfig) -> Result<Option<Self>, String> {
+        if cfg.denial != dns_config::DenialMethod::Nsec3 {
+            return Ok(None);
+        }
+        let s = cfg.nsec3_salt.trim();
+        let salt = if s.is_empty() || s == "-" {
+            Vec::new()
+        } else {
+            data_encoding::HEXLOWER_PERMISSIVE.decode(s.as_bytes()).map_err(|e| format!("nsec3_salt: {e}"))?
+        };
+        if salt.len() > 255 {
+            return Err("nsec3_salt: at most 255 bytes".into());
+        }
+        Ok(Some(Self { iterations: cfg.nsec3_iterations, salt, opt_out: cfg.nsec3_opt_out }))
+    }
 }
 
 impl std::fmt::Debug for ZoneSigner {
@@ -32,12 +88,14 @@ fn zone_prefix(zone: &Name) -> String {
 }
 
 impl ZoneSigner {
-    /// Load keys for `zone`, generating a CSK when allowed and none exist.
+    /// Load keys for `zone`, generating a CSK (or KSK + ZSK with `split_keys`) when allowed
+    /// and none exist.
     pub fn load(cfg: &DnssecZoneConfig, keys_dir: &Path, zone: &Name) -> Result<Self, String> {
         let prefix = zone_prefix(zone);
         let mut keys = Vec::new();
+        let mut meta = Vec::new();
         if let Ok(rd) = std::fs::read_dir(keys_dir) {
-            let mut files: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            let mut files: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_file()).collect();
             files.sort();
             for f in files {
                 let fname = f.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
@@ -45,51 +103,220 @@ impl ZoneSigner {
                     continue;
                 }
                 let text = std::fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display()))?;
-                keys.push(parse_key_file(&text).map_err(|e| format!("{}: {e}", f.display()))?);
+                let key = parse_key_file(&text).map_err(|e| format!("{}: {e}", f.display()))?;
+                let role = Role::from_file_name(&fname).unwrap_or(if key.ksk { Role::Csk } else { Role::Zsk });
+                let (timing, managed) = crate::keymgr::load_timing(&f);
+                keys.push(key);
+                meta.push(KeyMeta { role, timing, path: f, managed });
             }
         }
         if keys.is_empty() {
             if !cfg.auto_generate {
                 return Err(format!("no DNSSEC keys for {zone} in {}", keys_dir.display()));
             }
-            let (pk, key) = ZoneKey::generate(cfg.algorithm, true).map_err(|e| e.to_string())?;
             std::fs::create_dir_all(keys_dir).map_err(|e| format!("{}: {e}", keys_dir.display()))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = std::fs::set_permissions(keys_dir, std::fs::Permissions::from_mode(0o700));
             }
-            let path = keys_dir.join(format!("{prefix}{}.csk.key", key.tag));
-            dns_core::zonefile::atomic_write(&path, key_file_contents(cfg.algorithm, true, &pk).as_bytes()).map_err(|e| e.to_string())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            let roles: &[Role] = if cfg.split_keys { &[Role::Ksk, Role::Zsk] } else { &[Role::Csk] };
+            let now = now_unix();
+            for role in roles {
+                let t = Timing { created: now, published: now, active: Some(now), ..Default::default() };
+                let (key, m) = Self::new_key(cfg, keys_dir, &prefix, *role, t)?;
+                if role.is_ksk() {
+                    if let Ok(ds) = key.ds_record(zone, 3600) {
+                        tracing::warn!(zone = %zone, key_tag = key.tag, ds = %ds.data, "generated new DNSSEC key: publish this DS record in the parent zone");
+                    }
+                }
+                keys.push(key);
+                meta.push(m);
             }
-            if let Ok(ds) = key.ds_record(zone, 3600) {
-                tracing::warn!(zone = %zone, key_tag = key.tag, ds = %ds.data, "generated new DNSSEC key: publish this DS record in the parent zone");
-            }
-            keys.push(key);
         }
         if !keys.iter().any(|k| k.ksk) {
             return Err(format!("{zone}: at least one KSK/CSK (flags 257) is required"));
         }
         Ok(Self {
             keys,
+            meta,
+            cfg: cfg.clone(),
             validity: cfg.signature_validity.as_secs() as u32,
             resign_before: cfg.resign_before.as_secs() as u32,
             keys_dir: keys_dir.to_path_buf(),
+            nsec3: Nsec3Params::from_config(cfg)?,
         })
     }
 
-    fn zsks(&self) -> Vec<&ZoneKey> {
-        let z: Vec<&ZoneKey> = self.keys.iter().filter(|k| !k.ksk).collect();
-        if z.is_empty() { self.keys.iter().collect() } else { z }
+    /// Generate and store a key with a timeline (state file written).
+    fn new_key(cfg: &DnssecZoneConfig, keys_dir: &Path, prefix: &str, role: Role, t: Timing) -> Result<(ZoneKey, KeyMeta), String> {
+        let (pk, key) = ZoneKey::generate(cfg.algorithm, role.is_ksk()).map_err(|e| e.to_string())?;
+        let path = keys_dir.join(format!("{prefix}{}.{}.key", key.tag, role.as_str()));
+        if path.exists() {
+            return Err(format!("{}: key tag collision, try again", path.display()));
+        }
+        dns_core::zonefile::atomic_write(&path, key_file_contents(cfg.algorithm, role.is_ksk(), &pk).as_bytes())
+            .map_err(|e| e.to_string())?;
+        private(&path);
+        crate::keymgr::save_timing(&path, &t)?;
+        Ok((key, KeyMeta { role, timing: t, path, managed: true }))
+    }
+
+    /// Keys in the DNSKEY RRset at `now`.
+    fn published(&self, now: u64) -> impl Iterator<Item = &ZoneKey> {
+        self.keys.iter().zip(&self.meta).filter(move |(_, m)| m.timing.is_published(now)).map(|(k, _)| k)
+    }
+
+    /// KSKs/CSKs signing the DNSKEY RRset at `now`.
+    fn dnskey_signers(&self, now: u64) -> Vec<&ZoneKey> {
+        self.keys.iter().zip(&self.meta).filter(|(k, m)| k.ksk && m.timing.is_active(now)).map(|(k, _)| k).collect()
+    }
+
+    /// Keys signing zone data at `now`: active ZSKs, else the newest active CSK(s).
+    fn data_signers(&self, now: u64) -> Vec<&ZoneKey> {
+        let active: Vec<(&ZoneKey, &KeyMeta)> = self.keys.iter().zip(&self.meta).filter(|(_, m)| m.timing.is_active(now)).collect();
+        let zsk: Vec<&ZoneKey> = active.iter().filter(|(k, _)| !k.ksk).map(|(k, _)| *k).collect();
+        if !zsk.is_empty() {
+            return zsk;
+        }
+        let newest = active.iter().filter_map(|(_, m)| m.timing.active).max();
+        active.iter().filter(|(_, m)| m.timing.active == newest).map(|(k, _)| *k).collect()
+    }
+
+    /// KSKs the parent should have a DS for at `now`: the newest active one(s).
+    fn parent_keys(&self, now: u64) -> Vec<&ZoneKey> {
+        let ksks: Vec<(&ZoneKey, &KeyMeta)> = self.keys.iter().zip(&self.meta).filter(|(k, m)| k.ksk && m.timing.is_active(now)).collect();
+        let newest = ksks.iter().filter_map(|(_, m)| m.timing.active).max();
+        ksks.iter().filter(|(_, m)| m.timing.active == newest).map(|(k, _)| *k).collect()
+    }
+
+    /// Run the rollover planner; returns log lines for what changed. Keys created or
+    /// removed take effect at the next signing (see [`ZoneSigner::keys_match`]).
+    pub fn rollover_step(&mut self, zone: &Name, dnskey_ttl: u32, max_zone_ttl: u32, now: u64) -> Result<Vec<String>, String> {
+        let c = &self.cfg;
+        if c.zsk_lifetime.is_zero() && c.ksk_lifetime.is_zero() {
+            return Ok(Vec::new());
+        }
+        // ds_seen may have been written by `easydns dnssec ds-seen` meanwhile
+        for m in &mut self.meta {
+            let (t, managed) = crate::keymgr::load_timing(&m.path);
+            if managed {
+                m.timing = t;
+                m.managed = true;
+            } else if !m.managed {
+                // adopt a manual key: active since its file was written
+                m.timing = Timing { created: t.created, published: t.created, active: Some(t.created), ..Default::default() };
+                crate::keymgr::save_timing(&m.path, &m.timing)?;
+                m.managed = true;
+            }
+        }
+        let policy = crate::keymgr::Policy {
+            zsk_lifetime: c.zsk_lifetime.as_secs(),
+            ksk_lifetime: c.ksk_lifetime.as_secs(),
+            propagation: c.propagation_delay.as_secs(),
+            ds_ttl: c.parent_ds_ttl.as_secs(),
+            dnskey_ttl: u64::from(dnskey_ttl),
+            max_zone_ttl: u64::from(max_zone_ttl),
+        };
+        let triples: Vec<(u16, Role, Timing)> = self.keys.iter().zip(&self.meta).map(|(k, m)| (k.tag, m.role, m.timing.clone())).collect();
+        let actions = crate::keymgr::plan_with_tags(&triples, &policy, now);
+        let mut log = Vec::new();
+        let mut removals = Vec::new();
+        let prefix = zone_prefix(zone);
+        for a in actions {
+            match a {
+                crate::keymgr::Action::Successor { of, role, timing } => {
+                    let (key, meta) = Self::new_key(&self.cfg, &self.keys_dir, &prefix, role, timing)?;
+                    log.push(format!(
+                        "{} {} published as successor of {}, active from {}",
+                        role.as_str(),
+                        key.tag,
+                        self.keys[of].tag,
+                        meta.timing.active.unwrap_or(0)
+                    ));
+                    self.meta[of].timing.successor = Some(key.tag);
+                    crate::keymgr::save_timing(&self.meta[of].path, &self.meta[of].timing)?;
+                    self.keys.push(key);
+                    self.meta.push(meta);
+                }
+                crate::keymgr::Action::Update { index, timing } => {
+                    let succ = self.meta[index].timing.successor;
+                    self.meta[index].timing = Timing { successor: succ.or(timing.successor), ..timing };
+                    crate::keymgr::save_timing(&self.meta[index].path, &self.meta[index].timing)?;
+                    log.push(format!(
+                        "{} {} retires at {:?}, removed at {:?}",
+                        self.meta[index].role.as_str(),
+                        self.keys[index].tag,
+                        self.meta[index].timing.retired,
+                        self.meta[index].timing.removed
+                    ));
+                }
+                crate::keymgr::Action::Remove { index } => removals.push(index),
+            }
+        }
+        removals.sort_unstable();
+        for i in removals.into_iter().rev() {
+            let m = self.meta.remove(i);
+            let k = self.keys.remove(i);
+            let dir = self.keys_dir.join("removed");
+            let _ = std::fs::create_dir_all(&dir);
+            for p in [m.path.clone(), crate::keymgr::state_path(&m.path)] {
+                if let Some(name) = p.file_name() {
+                    let _ = std::fs::rename(&p, dir.join(name));
+                }
+            }
+            log.push(format!("{} {} removed", m.role.as_str(), k.tag));
+        }
+        Ok(log)
+    }
+
+    /// KSK/CSK successors waiting for their DS at the parent: (tag, expected DS record).
+    pub fn pending_ds(&self, zone: &Name, now: u64) -> Vec<(u16, Record)> {
+        self.keys
+            .iter()
+            .zip(&self.meta)
+            .filter(|(k, m)| k.ksk && m.managed && m.timing.ds_seen.is_none() && m.timing.is_active(now))
+            .filter(|(k, _)| self.meta.iter().any(|o| o.timing.successor == Some(k.tag)))
+            .filter_map(|(k, _)| k.ds_record(zone, 3600).ok().map(|r| (k.tag, r)))
+            .collect()
+    }
+
+    /// Record that the parent publishes the DS of key `tag`.
+    pub fn mark_ds_seen(&mut self, tag: u16, now: u64) -> Result<bool, String> {
+        let Some(i) = self.keys.iter().position(|k| k.tag == tag && k.ksk) else { return Ok(false) };
+        if self.meta[i].timing.ds_seen.is_some() {
+            return Ok(false);
+        }
+        self.meta[i].timing.ds_seen = Some(now);
+        crate::keymgr::save_timing(&self.meta[i].path, &self.meta[i].timing)?;
+        self.meta[i].managed = true;
+        Ok(true)
+    }
+
+    /// Key states for status displays.
+    pub fn key_status(&self, now: u64) -> Vec<serde_json::Value> {
+        self.keys
+            .iter()
+            .zip(&self.meta)
+            .map(|(k, m)| {
+                let state = if !m.timing.is_published(now) {
+                    if m.timing.published > now { "pending" } else { "removed" }
+                } else if m.timing.is_active(now) {
+                    "active"
+                } else if m.timing.active.is_some_and(|a| a > now) {
+                    "published"
+                } else {
+                    "retired"
+                };
+                serde_json::json!({ "tag": k.tag, "role": m.role, "algorithm": format!("{:?}", k.dnskey.algorithm()), "state": state,
+                    "managed": m.managed, "timing": m.timing, "next_event": m.timing.next_event(now) })
+            })
+            .collect()
     }
 
     /// DS records for the parent.
     pub fn ds_records(&self, zone: &Name) -> Vec<Record> {
-        self.keys.iter().filter(|k| k.ksk).filter_map(|k| k.ds_record(zone, 3600).ok()).collect()
+        self.parent_keys(now_unix()).into_iter().filter_map(|k| k.ds_record(zone, 3600).ok()).collect()
     }
 
     /// Sign the unsigned `source` zone, producing a new zone with DNSKEY, NSEC and RRSIG records.
@@ -101,8 +328,16 @@ impl ZoneSigner {
         let expiration = now.saturating_add(self.validity);
         let mut records: Vec<Record> = source.all_records().into_iter().filter(|r| !is_dnssec_type(r.record_type())).collect();
         let dnskey_ttl = source.soa().ttl;
-        for k in &self.keys {
+        let at = u64::from(now);
+        for k in self.published(at) {
             records.push(k.dnskey_record(&origin, dnskey_ttl));
+        }
+        if self.cfg.publish_cds {
+            records.extend(self.cds_records(&origin, dnskey_ttl, at)?);
+        }
+        let (ksk_signers, zsk_signers) = (self.dnskey_signers(at), self.data_signers(at));
+        if ksk_signers.is_empty() || zsk_signers.is_empty() {
+            return Err(format!("{origin}: no active signing key at this time"));
         }
         // group RRsets
         let mut sets: BTreeMap<(Name, u16), Vec<Record>> = BTreeMap::new();
@@ -117,25 +352,29 @@ impl ZoneSigner {
             .collect();
         let below_cut =
             |n: &Name| -> bool { (olabels + 1..n.num_labels()).any(|l| cuts.contains(&LowerName::new(&n.trim_to(l as usize)))) };
-        // NSEC chain over authoritative names + delegation points (canonical order)
-        let mut names: BTreeMap<Name, BTreeSet<u16>> = BTreeMap::new();
-        for (n, t) in sets.keys() {
-            if below_cut(n) {
-                continue;
+        if let Some(p) = &self.nsec3 {
+            self.nsec3_chain(&origin, p, &mut sets, &mut records, &cuts, &below_cut, neg_ttl)?;
+        } else {
+            // NSEC chain over authoritative names + delegation points (canonical order)
+            let mut names: BTreeMap<Name, BTreeSet<u16>> = BTreeMap::new();
+            for (n, t) in sets.keys() {
+                if below_cut(n) {
+                    continue;
+                }
+                names.entry(n.clone()).or_default().insert(*t);
             }
-            names.entry(n.clone()).or_default().insert(*t);
+            let ordered: Vec<Name> = names.keys().cloned().collect();
+            for (i, n) in ordered.iter().enumerate() {
+                let next = &ordered[(i + 1) % ordered.len()];
+                let mut types: Vec<RecordType> = names[n].iter().map(|t| RecordType::from(*t)).collect();
+                types.push(RecordType::NSEC);
+                types.push(RecordType::RRSIG);
+                let nsec = nsec_record(n, next, types, neg_ttl);
+                sets.insert((n.clone(), u16::from(RecordType::NSEC)), vec![nsec.clone()]);
+                records.push(nsec);
+            }
         }
-        let ordered: Vec<Name> = names.keys().cloned().collect();
-        let mut out: Vec<Record> = records.clone();
-        for (i, n) in ordered.iter().enumerate() {
-            let next = &ordered[(i + 1) % ordered.len()];
-            let mut types: Vec<RecordType> = names[n].iter().map(|t| RecordType::from(*t)).collect();
-            types.push(RecordType::NSEC);
-            types.push(RecordType::RRSIG);
-            let nsec = nsec_record(n, next, types, neg_ttl);
-            sets.insert((n.clone(), u16::from(RecordType::NSEC)), vec![nsec.clone()]);
-            out.push(nsec);
-        }
+        let mut out: Vec<Record> = records;
         // signatures
         for ((n, t), set) in &sets {
             let rtype = RecordType::from(*t);
@@ -146,13 +385,105 @@ impl ZoneSigner {
             if at_cut && !matches!(rtype, RecordType::DS | RecordType::NSEC) {
                 continue; // delegation NS is not signed
             }
-            let signers: Vec<&ZoneKey> =
-                if rtype == RecordType::DNSKEY { self.keys.iter().filter(|k| k.ksk).collect() } else { self.zsks() };
+            let mut signers: Vec<&ZoneKey> = if rtype == RecordType::DNSKEY { ksk_signers.clone() } else { zsk_signers.clone() };
+            if matches!(rtype, RecordType::CDS | RecordType::CDNSKEY) {
+                // some parents require CDS/CDNSKEY signed by a key in the current DS set
+                for k in &ksk_signers {
+                    if !signers.iter().any(|s| s.tag == k.tag) {
+                        signers.push(k);
+                    }
+                }
+            }
             for k in signers {
                 out.push(k.sign(&origin, set, inception, expiration).map_err(|e| format!("signing {n} {rtype}: {e}"))?);
             }
         }
         Zone::from_records(&origin, out).map_err(|e| e.to_string())
+    }
+
+    /// Build the NSEC3 chain (RFC 5155 §7.1): one NSEC3 per authoritative name, empty
+    /// non-terminal and delegation point (insecure delegations skipped with opt-out),
+    /// ordered by hash, plus NSEC3PARAM at the apex.
+    #[allow(clippy::too_many_arguments)]
+    fn nsec3_chain(
+        &self,
+        origin: &Name,
+        p: &Nsec3Params,
+        sets: &mut BTreeMap<(Name, u16), Vec<Record>>,
+        records: &mut Vec<Record>,
+        cuts: &HashSet<LowerName>,
+        below_cut: &dyn Fn(&Name) -> bool,
+        neg_ttl: u32,
+    ) -> Result<(), String> {
+        use dns_core::proto::dnssec::Nsec3HashAlgorithm;
+        use dns_core::proto::dnssec::rdata::{DNSSECRData, NSEC3, NSEC3PARAM};
+        let param = Record::from_rdata(
+            origin.clone(),
+            0,
+            RData::DNSSEC(DNSSECRData::NSEC3PARAM(NSEC3PARAM::new(Nsec3HashAlgorithm::SHA1, false, p.iterations, p.salt.clone()))),
+        );
+        sets.insert((origin.to_lowercase(), u16::from(RecordType::NSEC3PARAM)), vec![param.clone()]);
+        records.push(param);
+        let olabels = origin.num_labels();
+        let mut names: BTreeMap<Name, BTreeSet<u16>> = BTreeMap::new();
+        for (n, t) in sets.keys() {
+            if below_cut(n) {
+                continue;
+            }
+            names.entry(n.clone()).or_default().insert(*t);
+        }
+        if p.opt_out {
+            names.retain(|n, types| !(cuts.contains(&LowerName::new(n)) && !types.contains(&u16::from(RecordType::DS))));
+        }
+        // empty non-terminals between every name and the apex
+        let mut ents = Vec::new();
+        for n in names.keys() {
+            // base_name() rather than label counts: hickory does not count a leading `*`
+            let mut a = n.base_name();
+            while a.num_labels() > olabels {
+                if !names.contains_key(&a) {
+                    ents.push(a.clone());
+                }
+                a = a.base_name();
+            }
+        }
+        for e in ents {
+            names.entry(e).or_default();
+        }
+        let mut chain: Vec<(Vec<u8>, Name, BTreeSet<u16>)> = Vec::with_capacity(names.len());
+        for (n, types) in names {
+            let h = Nsec3HashAlgorithm::SHA1.hash(&p.salt, &n, p.iterations).map_err(|e| format!("NSEC3 hash of {n}: {e}"))?;
+            chain.push((h.as_ref().to_vec(), n, types));
+        }
+        chain.sort_by(|a, b| a.0.cmp(&b.0));
+        chain.dedup_by(|a, b| a.0 == b.0);
+        for i in 0..chain.len() {
+            let (h, n, types) = &chain[i];
+            let next = chain[(i + 1) % chain.len()].0.clone();
+            let ent = types.is_empty();
+            let insecure_cut = cuts.contains(&LowerName::new(n)) && !types.contains(&u16::from(RecordType::DS));
+            let mut bitmap: Vec<RecordType> = types.iter().map(|t| RecordType::from(*t)).collect();
+            if !ent && !insecure_cut {
+                bitmap.push(RecordType::RRSIG);
+            }
+            let label = data_encoding::BASE32_DNSSEC.encode(h).to_ascii_lowercase();
+            let owner = Name::from_ascii(&label).and_then(|l| l.append_domain(origin)).map_err(|e| e.to_string())?;
+            let rec = Record::from_rdata(
+                owner.clone(),
+                neg_ttl,
+                RData::DNSSEC(DNSSECRData::NSEC3(NSEC3::new(
+                    Nsec3HashAlgorithm::SHA1,
+                    p.opt_out,
+                    p.iterations,
+                    p.salt.clone(),
+                    next,
+                    bitmap,
+                ))),
+            );
+            sets.insert((owner.to_lowercase(), u16::from(RecordType::NSEC3)), vec![rec.clone()]);
+            records.push(rec);
+        }
+        Ok(())
     }
 
     /// Earliest RRSIG expiration in a signed zone.
@@ -174,11 +505,61 @@ impl ZoneSigner {
         }
     }
 
-    /// Are all key tags used in the zone still present in the key set?
-    pub fn keys_match(&self, zone: &Zone) -> bool {
-        let tags: BTreeSet<u16> = self.keys.iter().map(|k| k.tag).collect();
-        let used: BTreeSet<u16> = zone.all_records().iter().filter_map(rrsig_info).map(|(_, _, t)| t).collect();
-        used == tags || (used.is_subset(&tags) && self.keys.len() == 1)
+    /// CDS and CDNSKEY (RFC 7344) for the keys the parent should trust.
+    fn cds_records(&self, origin: &Name, ttl: u32, now: u64) -> Result<Vec<Record>, String> {
+        use dns_core::proto::dnssec::DigestType;
+        use dns_core::proto::dnssec::PublicKey;
+        use dns_core::proto::dnssec::rdata::{CDNSKEY, CDS, DNSSECRData};
+        let mut out = Vec::new();
+        for k in self.parent_keys(now) {
+            let digest = k.dnskey.to_digest(origin, DigestType::SHA256).map_err(|e| e.to_string())?;
+            let alg = k.dnskey.algorithm();
+            out.push(Record::from_rdata(
+                origin.clone(),
+                ttl,
+                RData::DNSSEC(DNSSECRData::CDS(CDS::new(k.tag, Some(alg), DigestType::SHA256, digest.as_ref().to_vec()))),
+            ));
+            out.push(Record::from_rdata(
+                origin.clone(),
+                ttl,
+                RData::DNSSEC(DNSSECRData::CDNSKEY(CDNSKEY::new(
+                    true,
+                    true,
+                    false,
+                    Some(alg),
+                    k.dnskey.public_key().public_bytes().to_vec(),
+                ))),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Does the signed zone reflect the key plan at `now` (published keys, signers, CDS)?
+    pub fn keys_match(&self, zone: &Zone, now: u32) -> bool {
+        use dns_core::proto::dnssec::rdata::DNSSECRData;
+        let at = u64::from(now);
+        let recs = zone.all_records();
+        let want_dnskey: BTreeSet<u16> = self.published(at).map(|k| k.tag).collect();
+        let have_dnskey: BTreeSet<u16> =
+            recs.iter().filter_map(|r| dns_core::dnssec::dnskey_of(r)).filter_map(|k| k.calculate_key_tag().ok()).collect();
+        let want_sig: BTreeSet<u16> = self.dnskey_signers(at).into_iter().chain(self.data_signers(at)).map(|k| k.tag).collect();
+        let have_sig: BTreeSet<u16> = recs.iter().filter_map(rrsig_info).map(|(_, _, t)| t).collect();
+        let want_cds: BTreeSet<u16> =
+            if self.cfg.publish_cds { self.parent_keys(at).into_iter().map(|k| k.tag).collect() } else { BTreeSet::new() };
+        let have_cds: BTreeSet<u16> = recs
+            .iter()
+            .filter_map(|r| match &r.data {
+                RData::DNSSEC(DNSSECRData::CDS(c)) => Some(c.key_tag()),
+                _ => None,
+            })
+            .collect();
+        let nsec3_ok = self.nsec3.is_some() == zone.uses_nsec3();
+        want_dnskey == have_dnskey && want_sig == have_sig && want_cds == have_cds && nsec3_ok
+    }
+
+    /// Earliest planned key event after `now` (re-sign then).
+    pub fn next_key_event(&self, now: u64) -> Option<u64> {
+        self.meta.iter().filter_map(|m| m.timing.next_event(now)).min()
     }
 }
 
@@ -232,6 +613,218 @@ mod tests {
         assert!(!s.needs_resign(&signed, now));
         assert!(s.needs_resign(&signed, now + 8 * 86_400));
         assert_eq!(unsigned_view(&signed).len(), src.all_records().len());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn nsec3_zone(opt_out: bool) -> (Name, Zone, Vec<dns_core::proto::dnssec::rdata::DNSKEY>, u32) {
+        let origin = Name::from_ascii("example.").unwrap();
+        let text = "$TTL 300\n@ IN SOA ns hm 1 3600 600 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\nwww IN A 192.0.2.2\n\
+                    *.w IN TXT \"x\"\na.b.c IN A 192.0.2.4\nsub IN NS ns.sub\nns.sub IN A 192.0.2.3\n\
+                    sec IN NS ns.sub\nsec IN DS 1 8 2 49FD46E6C4B45C55D4AC69CBD3CD34AC1AFE51DE1A6D5C4C9F2A4DFA2D5E7F3A\n";
+        let src = Zone::from_records(&origin, parse_str(text, &origin, None).unwrap()).unwrap();
+        let dir = std::env::temp_dir().join(format!("edns-keys3-{}", rand::random::<u32>()));
+        let cfg = DnssecZoneConfig {
+            denial: dns_config::DenialMethod::Nsec3,
+            nsec3_salt: "aabbccdd".into(),
+            nsec3_iterations: 1,
+            nsec3_opt_out: opt_out,
+            ..Default::default()
+        };
+        let s = ZoneSigner::load(&cfg, &dir, &origin).unwrap();
+        let now = 1_800_000_000;
+        let signed = s.sign(&src, now).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        (origin, signed, s.keys.iter().map(|k| k.dnskey.clone()).collect(), now)
+    }
+
+    fn proof_of(l: &crate::zone::Lookup) -> Vec<Record> {
+        use crate::zone::Lookup;
+        match l {
+            Lookup::NxDomain { proof, .. } | Lookup::NoData { proof, .. } => proof.clone(),
+            Lookup::Answer { authority, .. } => authority.clone(),
+            Lookup::Referral { ds, .. } => ds.clone(),
+            Lookup::CnameOut { .. } => Vec::new(),
+        }
+    }
+
+    fn assert_signed(proof: &[Record], keys: &[dns_core::proto::dnssec::rdata::DNSKEY], origin: &Name, now: u32) {
+        let sigs: Vec<Record> = proof.iter().filter(|r| r.record_type() == RecordType::RRSIG).cloned().collect();
+        for r in proof.iter().filter(|r| r.record_type() == RecordType::NSEC3) {
+            dns_core::dnssec::verify_rrset(&r.name, std::slice::from_ref(r), &sigs, keys, origin, now)
+                .unwrap_or_else(|e| panic!("NSEC3 {} not validly signed: {e}", r.name));
+        }
+    }
+
+    #[test]
+    fn nsec3_proofs_validate() {
+        use dns_core::dnssec::{Denial, check_nsec3};
+        let (origin, z, keys, now) = nsec3_zone(false);
+        let all = z.all_records();
+        assert!(z.uses_nsec3() && z.is_signed());
+        assert_eq!(all.iter().filter(|r| r.record_type() == RecordType::NSEC3PARAM).count(), 1);
+        // apex, ns, www, *.w, w (ENT), a.b.c, b.c (ENT), c (ENT), sub, sec = 10 names
+        assert_eq!(all.iter().filter(|r| r.record_type() == RecordType::NSEC3).count(), 10);
+        let cases: &[(&str, RecordType, Denial)] = &[
+            ("nope.example.", RecordType::A, Denial::NxDomain),
+            ("x.y.www.example.", RecordType::A, Denial::NxDomain),
+            ("www.example.", RecordType::MX, Denial::NoData),
+            ("c.example.", RecordType::A, Denial::NoData), // empty non-terminal
+            ("b.c.example.", RecordType::TXT, Denial::NoData),
+            ("example.", RecordType::MX, Denial::NoData),
+            ("sub.example.", RecordType::DS, Denial::InsecureDelegation),
+        ];
+        for (q, t, want) in cases {
+            let qn = Name::from_ascii(q).unwrap();
+            let l = z.lookup(&qn, *t, true);
+            let proof = proof_of(&l);
+            assert!(!proof.is_empty(), "{q} {t}: no proof ({l:?})");
+            assert_signed(&proof, &keys, &origin, now);
+            let got = check_nsec3(&proof, &qn, *t, &origin);
+            assert_eq!(std::mem::discriminant(&got), std::mem::discriminant(want), "{q} {t}: {got:?}");
+        }
+        // referral to an unsigned child carries the NSEC3 proving "no DS"
+        let l = z.lookup(&Name::from_ascii("host.sub.example.").unwrap(), RecordType::A, true);
+        let proof = proof_of(&l);
+        assert!(matches!(l, crate::zone::Lookup::Referral { .. }));
+        assert!(matches!(
+            check_nsec3(&proof, &Name::from_ascii("sub.example.").unwrap(), RecordType::DS, &origin),
+            Denial::InsecureDelegation
+        ));
+        // wildcard answer: the next closer name is covered
+        let l = z.lookup(&Name::from_ascii("q.w.example.").unwrap(), RecordType::TXT, true);
+        let proof = proof_of(&l);
+        assert_eq!(proof.iter().filter(|r| r.record_type() == RecordType::NSEC3).count(), 1);
+        assert_signed(&proof, &keys, &origin, now);
+        // without DO there are no proofs
+        assert!(proof_of(&z.lookup(&Name::from_ascii("nope.example.").unwrap(), RecordType::A, false)).is_empty());
+    }
+
+    #[test]
+    fn nsec3_opt_out_skips_insecure_delegations() {
+        use dns_core::dnssec::{Denial, check_nsec3};
+        let (origin, z, keys, now) = nsec3_zone(true);
+        let all = z.all_records();
+        // `sub` (no DS) has no NSEC3; `sec` (with DS) has one
+        assert_eq!(all.iter().filter(|r| r.record_type() == RecordType::NSEC3).count(), 9);
+        let qn = Name::from_ascii("sub.example.").unwrap();
+        let l = z.lookup(&Name::from_ascii("www.sub.example.").unwrap(), RecordType::A, true);
+        let proof = proof_of(&l);
+        assert_signed(&proof, &keys, &origin, now);
+        assert!(matches!(check_nsec3(&proof, &qn, RecordType::DS, &origin), Denial::InsecureDelegation), "{proof:?}");
+    }
+
+    /// Every RRset of a signed zone validates with its own DNSKEY RRset; returns the tags
+    /// of keys that signed zone data and the DNSKEY RRset.
+    fn validate_all(z: &Zone, origin: &Name, now: u32) -> (BTreeSet<u16>, BTreeSet<u16>, BTreeSet<u16>) {
+        let all = z.all_records();
+        let keys: Vec<_> = all.iter().filter_map(|r| dns_core::dnssec::dnskey_of(r).cloned()).collect();
+        let sigs: Vec<Record> = all.iter().filter(|r| r.record_type() == RecordType::RRSIG).cloned().collect();
+        let mut sets: BTreeMap<(Name, RecordType), Vec<Record>> = BTreeMap::new();
+        for r in all.iter().filter(|r| r.record_type() != RecordType::RRSIG) {
+            sets.entry((r.name.clone(), r.record_type())).or_default().push(r.clone());
+        }
+        let (mut data, mut dnskey) = (BTreeSet::new(), BTreeSet::new());
+        for ((n, t), set) in &sets {
+            if *t == RecordType::NS && n != origin {
+                continue;
+            }
+            let tag = dns_core::dnssec::verify_rrset(n, set, &sigs, &keys, origin, now).unwrap_or_else(|e| panic!("{n} {t}: {e}"));
+            if *t == RecordType::DNSKEY {
+                for (_, ty, tg) in sigs.iter().filter_map(rrsig_info).filter(|(o, ty, _)| o == n && *ty == RecordType::DNSKEY) {
+                    let _ = ty;
+                    dnskey.insert(tg);
+                }
+            } else {
+                data.insert(tag);
+            }
+        }
+        let cds = all
+            .iter()
+            .filter_map(|r| match &r.data {
+                RData::DNSSEC(dns_core::proto::dnssec::rdata::DNSSECRData::CDS(c)) => Some(c.key_tag()),
+                _ => None,
+            })
+            .collect();
+        (data, dnskey, cds)
+    }
+
+    #[test]
+    fn automated_zsk_and_ksk_rollover() {
+        const DAY: u64 = 86_400;
+        let origin = Name::from_ascii("roll.example.").unwrap();
+        let text = "$TTL 3600\n@ IN SOA ns hm 1 3600 600 86400 300\n@ IN NS ns\nns IN A 192.0.2.1\nwww 86400 IN A 192.0.2.2\n";
+        let src = Zone::from_records(&origin, parse_str(text, &origin, None).unwrap()).unwrap();
+        let dir = std::env::temp_dir().join(format!("edns-roll-{}", rand::random::<u32>()));
+        let cfg = DnssecZoneConfig {
+            split_keys: true,
+            zsk_lifetime: std::time::Duration::from_secs(30 * DAY),
+            ksk_lifetime: std::time::Duration::from_secs(365 * DAY),
+            ..Default::default()
+        };
+        let mut s = ZoneSigner::load(&cfg, &dir, &origin).unwrap();
+        let t0 = s.meta[0].timing.created;
+        let ksk = s.keys.iter().find(|k| k.ksk).unwrap().tag;
+        let zsk = s.keys.iter().find(|k| !k.ksk).unwrap().tag;
+        let ipub = 3600 + 3600;
+        let sign = |s: &ZoneSigner, t: u64| s.sign(&src, t as u32).unwrap();
+
+        let z = sign(&s, t0 + 10);
+        assert_eq!(validate_all(&z, &origin, (t0 + 10) as u32), (BTreeSet::from([zsk]), BTreeSet::from([ksk]), BTreeSet::from([ksk])));
+        assert!(s.keys_match(&z, (t0 + 10) as u32));
+
+        // ZSK: successor published Ipub before the end of the lifetime
+        let t1 = t0 + 30 * DAY - ipub;
+        let log = s.rollover_step(&origin, 3600, 86_400, t1).unwrap();
+        assert_eq!(log.len(), 2, "{log:?}");
+        let zsk2 = s.keys.iter().find(|k| !k.ksk && k.tag != zsk).unwrap().tag;
+        assert!(!s.keys_match(&z, t1 as u32), "new DNSKEY must trigger re-signing");
+        let z = sign(&s, t1);
+        let (data, _, _) = validate_all(&z, &origin, t1 as u32);
+        assert_eq!(data, BTreeSet::from([zsk]), "the new ZSK is published but does not sign yet");
+        assert_eq!(z.all_records().iter().filter(|r| r.record_type() == RecordType::DNSKEY).count(), 3);
+        // at activation the new ZSK takes over, the old one stays published
+        let t2 = t0 + 30 * DAY;
+        assert!(!s.keys_match(&z, t2 as u32));
+        let z = sign(&s, t2);
+        assert_eq!(validate_all(&z, &origin, t2 as u32).0, BTreeSet::from([zsk2]));
+        assert_eq!(z.all_records().iter().filter(|r| r.record_type() == RecordType::DNSKEY).count(), 3);
+        // after max TTL (1 day) + propagation the old ZSK is removed from disk and the zone
+        let t3 = t2 + DAY + 3600;
+        let log = s.rollover_step(&origin, 3600, 86_400, t3).unwrap();
+        assert!(log.iter().any(|l| l.contains("removed")), "{log:?}");
+        assert!(dir.join("removed").read_dir().unwrap().count() >= 2);
+        let z = sign(&s, t3);
+        assert_eq!(z.all_records().iter().filter(|r| r.record_type() == RecordType::DNSKEY).count(), 2);
+
+        // KSK: double-KSK; CDS switches to the successor once it is active
+        let t4 = t0 + 365 * DAY - ipub;
+        s.rollover_step(&origin, 3600, 86_400, t4).unwrap();
+        let ksk2 = s.keys.iter().find(|k| k.ksk && k.tag != ksk).unwrap().tag;
+        let z = sign(&s, t4);
+        let (_, dk, cds) = validate_all(&z, &origin, t4 as u32);
+        assert_eq!((dk, cds), (BTreeSet::from([ksk]), BTreeSet::from([ksk])));
+        let t5 = t0 + 365 * DAY + 60;
+        let z = sign(&s, t5);
+        let (_, dk, cds) = validate_all(&z, &origin, t5 as u32);
+        assert_eq!(dk, BTreeSet::from([ksk, ksk2]), "both KSKs sign the DNSKEY RRset during the roll");
+        assert_eq!(cds, BTreeSet::from([ksk2]));
+        assert_eq!(s.pending_ds(&origin, t5).iter().map(|(t, _)| *t).collect::<Vec<_>>(), vec![ksk2]);
+        // nothing happens to the old KSK until the DS is seen, however long it takes
+        s.rollover_step(&origin, 3600, 86_400, t5 + 100 * DAY).unwrap();
+        assert!(s.keys.iter().any(|k| k.tag == ksk));
+        assert!(s.mark_ds_seen(ksk2, t5 + DAY).unwrap());
+        assert!(s.pending_ds(&origin, t5 + DAY).is_empty());
+        s.rollover_step(&origin, 3600, 86_400, t5 + DAY).unwrap();
+        let t6 = t5 + 2 * DAY + 3600;
+        s.rollover_step(&origin, 3600, 86_400, t6).unwrap();
+        assert!(!s.keys.iter().any(|k| k.tag == ksk), "old KSK removed after DS TTL + propagation");
+        let z = sign(&s, t6);
+        let (_, dk, cds) = validate_all(&z, &origin, t6 as u32);
+        assert_eq!((dk, cds), (BTreeSet::from([ksk2]), BTreeSet::from([ksk2])));
+        // state survives a reload from disk
+        let s2 = ZoneSigner::load(&cfg, &dir, &origin).unwrap();
+        assert_eq!(s2.keys.len(), s.keys.len());
+        assert!(s2.keys_match(&z, t6 as u32));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1,5 +1,5 @@
 //! Immutable zone snapshot and the RFC 1034 §4.3.2 / RFC 4592 lookup algorithm.
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use dns_core::proto::rr::{DNSClass, LowerName, Name, RData, Record, RecordType};
@@ -56,8 +56,18 @@ pub struct Zone {
     names: HashSet<LowerName>,
     soa: Record,
     count: usize,
-    /// Owners of NSEC records (canonical order) – non-empty for signed zones.
+    /// Owners of NSEC records (canonical order) – non-empty for NSEC-signed zones.
     nsec_names: BTreeSet<Name>,
+    /// NSEC3 chain (zones with NSEC3PARAM at the apex).
+    nsec3: Option<Nsec3Index>,
+}
+
+/// NSEC3 owners by hash label (base32hex sorts like the raw hash).
+#[derive(Debug, Clone)]
+struct Nsec3Index {
+    salt: Vec<u8>,
+    iterations: u16,
+    owners: BTreeMap<String, LowerName>,
 }
 
 /// Result of a lookup within one zone.
@@ -185,7 +195,29 @@ impl Zone {
             .filter(|(_, n)| n.rrsets.get(&RecordType::NSEC).is_some_and(|s| !s.records.is_empty()))
             .map(|(k, _)| Name::from(k).to_lowercase())
             .collect();
-        Ok(Self { origin, origin_lower, nodes, names, soa, count, nsec_names })
+        let nsec3 = Self::nsec3_index(&nodes, &origin_lower);
+        Ok(Self { origin, origin_lower, nodes, names, soa, count, nsec_names, nsec3 })
+    }
+
+    fn nsec3_index(nodes: &HashMap<LowerName, Node>, origin: &LowerName) -> Option<Nsec3Index> {
+        use dns_core::proto::dnssec::rdata::DNSSECRData;
+        let param = nodes.get(origin)?.rrsets.get(&RecordType::NSEC3PARAM)?.records.iter().find_map(|r| match &r.data {
+            RData::DNSSEC(DNSSECRData::NSEC3PARAM(p)) if p.flags() == 0 => Some((p.salt().to_vec(), p.iterations())),
+            _ => None,
+        })?;
+        let mut owners = BTreeMap::new();
+        for (k, n) in nodes {
+            let Some(set) = n.rrsets.get(&RecordType::NSEC3) else { continue };
+            let ok = set.records.iter().any(|r| match &r.data {
+                RData::DNSSEC(DNSSECRData::NSEC3(x)) => x.salt() == param.0.as_slice() && x.iterations() == param.1,
+                _ => false,
+            });
+            if ok {
+                let label = Name::from(k).iter().next().map(|l| String::from_utf8_lossy(l).to_ascii_lowercase()).unwrap_or_default();
+                owners.insert(label, k.clone());
+            }
+        }
+        (!owners.is_empty()).then_some(Nsec3Index { salt: param.0, iterations: param.1, owners })
     }
 
     pub fn origin(&self) -> &Name {
@@ -248,9 +280,91 @@ impl Zone {
         out
     }
 
-    /// Is the zone DNSSEC-signed (has an NSEC chain)?
+    /// Is the zone DNSSEC-signed (has an NSEC or NSEC3 chain)?
     pub fn is_signed(&self) -> bool {
-        !self.nsec_names.is_empty()
+        !self.nsec_names.is_empty() || self.nsec3.is_some()
+    }
+
+    /// Does the zone use NSEC3?
+    pub fn uses_nsec3(&self) -> bool {
+        self.nsec3.is_some()
+    }
+
+    fn n3_hash(idx: &Nsec3Index, name: &Name) -> String {
+        dns_core::dnssec::nsec3_hash(name, &idx.salt, idx.iterations).unwrap_or_default()
+    }
+
+    /// NSEC3 (+RRSIG) whose owner hash equals the hash of `name`.
+    fn n3_match(&self, name: &Name) -> Vec<Record> {
+        let Some(idx) = &self.nsec3 else { return Vec::new() };
+        idx.owners.get(&Self::n3_hash(idx, name)).map(|o| self.with_sigs(o, RecordType::NSEC3)).unwrap_or_default()
+    }
+
+    /// NSEC3 (+RRSIG) covering the hash of `name` (strict predecessor, wrapping).
+    fn n3_cover(&self, name: &Name) -> Vec<Record> {
+        let Some(idx) = &self.nsec3 else { return Vec::new() };
+        let h = Self::n3_hash(idx, name);
+        let owner = idx.owners.range(..h).next_back().or_else(|| idx.owners.iter().next_back());
+        owner.map(|(_, o)| self.with_sigs(o, RecordType::NSEC3)).unwrap_or_default()
+    }
+
+    /// Closest (provable) encloser proof for `name`: NSEC3 matching the closest ancestor
+    /// that has one, plus NSEC3 covering the next closer name (RFC 5155 §7.2.1).
+    fn n3_closest_encloser_proof(&self, name: &Name) -> Vec<Record> {
+        let mut out = Vec::new();
+        let mut child = name.clone();
+        let mut anc = name.base_name();
+        while anc.num_labels() >= self.origin.num_labels() {
+            let m = self.n3_match(&anc);
+            if !m.is_empty() {
+                out.extend(m);
+                out.extend(self.n3_cover(&child));
+                break;
+            }
+            if anc.num_labels() == 0 {
+                break;
+            }
+            child = anc.clone();
+            anc = anc.base_name();
+        }
+        out
+    }
+
+    /// Proof that `name` exists but has no data of the asked type.
+    fn deny_nodata(&self, name: &Name) -> Vec<Record> {
+        if self.nsec3.is_none() {
+            return self.nsec_at(name);
+        }
+        let m = self.n3_match(name);
+        if m.is_empty() { self.n3_closest_encloser_proof(name) } else { m }
+    }
+
+    /// Proof for an empty non-terminal.
+    fn deny_ent(&self, name: &Name) -> Vec<Record> {
+        if self.nsec3.is_none() { self.nsec_covering(name) } else { self.n3_match(name) }
+    }
+
+    /// Proof that `name` does not exist (closest encloser `ce`, wildcard `wc` absent).
+    fn deny_nx(&self, name: &Name, ce: &Name, wc: &Name) -> Vec<Record> {
+        if self.nsec3.is_none() {
+            let mut v = self.nsec_covering(name);
+            v.extend(self.nsec_covering(wc));
+            return v;
+        }
+        let mut v = self.n3_match(ce);
+        v.extend(self.n3_cover(&name.trim_to(ce.num_labels() as usize + 1)));
+        v.extend(self.n3_cover(wc));
+        v
+    }
+
+    /// Wildcard answer: proof that no closer match exists.
+    fn deny_closer(&self, name: &Name, ce: &Name) -> Vec<Record> {
+        if self.nsec3.is_none() { self.nsec_covering(name) } else { self.n3_cover(&name.trim_to(ce.num_labels() as usize + 1)) }
+    }
+
+    /// Referral to a child without DS.
+    fn deny_ds(&self, cut: &Name) -> Vec<Record> {
+        self.deny_nodata(cut)
     }
 
     fn with_sigs(&self, name: &LowerName, t: RecordType) -> Vec<Record> {
@@ -386,7 +500,7 @@ impl Zone {
                     if dnssec {
                         ds = self.with_sigs(&cut, RecordType::DS);
                         if ds.is_empty() && proofs {
-                            ds = self.nsec_at(&Name::from(&cut)); // proves the child is unsigned
+                            ds = self.deny_ds(&Name::from(&cut)); // proves the child is unsigned
                         }
                     }
                     return Lookup::Referral { ns: ns.records.clone(), glue, ds };
@@ -396,7 +510,7 @@ impl Zone {
                 (Some(n), None)
             } else if self.names.contains(&lq) {
                 // empty non-terminal
-                let proof = if proofs { self.nsec_covering(&current) } else { Vec::new() };
+                let proof = if proofs { self.deny_ent(&current) } else { Vec::new() };
                 return negative(answers, proof, false);
             } else {
                 let ce = self.closest_encloser(&current);
@@ -408,16 +522,12 @@ impl Zone {
                     Some(n) => {
                         wildcard_used = true;
                         if proofs {
-                            authority.extend(self.nsec_covering(&current)); // no closer match exists
+                            authority.extend(self.deny_closer(&current, &ce)); // no closer match exists
                         }
-                        (Some(n), Some((current.clone(), wc)))
+                        (Some(n), Some((current.clone(), wc, ce)))
                     }
                     None => {
-                        let mut proof = Vec::new();
-                        if proofs {
-                            proof.extend(self.nsec_covering(&current));
-                            proof.extend(self.nsec_covering(&wc));
-                        }
+                        let proof = if proofs { self.deny_nx(&current, &ce, &wc) } else { Vec::new() };
                         return negative(answers, proof, true);
                     }
                 }
@@ -427,7 +537,7 @@ impl Zone {
             };
             let rewrite = |r: &Record| -> Record {
                 let mut r = r.clone();
-                if let Some((o, _)) = &synth_owner {
+                if let Some((o, _, _)) = &synth_owner {
                     r.name = o.clone();
                 }
                 r
@@ -467,8 +577,15 @@ impl Zone {
             let mut proof = authority.clone();
             if proofs {
                 match &synth_owner {
-                    Some((_, wc)) => proof.extend(self.nsec_at(wc)),
-                    None => proof.extend(self.nsec_at(&current)),
+                    Some((_, wc, ce)) => {
+                        if self.nsec3.is_some() {
+                            proof.extend(self.n3_match(ce));
+                            proof.extend(self.n3_match(wc));
+                        } else {
+                            proof.extend(self.nsec_at(wc));
+                        }
+                    }
+                    None => proof.extend(self.deny_nodata(&current)),
                 }
             }
             return negative(answers, proof, false);

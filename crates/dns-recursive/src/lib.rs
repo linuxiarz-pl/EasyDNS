@@ -15,6 +15,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod hints;
+pub mod rfc5011;
 pub mod validator;
 
 use std::collections::HashMap;
@@ -167,6 +168,17 @@ impl Resolver {
     pub fn set_trust_anchors(&mut self, records: &[Record]) -> Result<(), String> {
         self.validator = Some(validator::Validator::from_records(records)?);
         Ok(())
+    }
+
+    /// The DNSSEC validator (when validation is on).
+    pub fn validator(&self) -> Option<&validator::Validator> {
+        self.validator.as_ref()
+    }
+
+    /// Fetch the DNSKEY RRset of `zone` with its RRSIGs, unvalidated (RFC 5011 refresh).
+    pub async fn fetch_dnskey(&self, zone: &Name) -> Answer {
+        let ctx = self.new_ctx(false);
+        self.resolve_inner(zone.clone(), RecordType::DNSKEY, 1, &ctx).await
     }
 
     pub fn settings(&self) -> &Settings {

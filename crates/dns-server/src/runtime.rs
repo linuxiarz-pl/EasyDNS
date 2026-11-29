@@ -53,6 +53,13 @@ impl Runtime {
                     dns_core::zonefile::parse_file(&path, &dns_core::proto::rr::Name::root()).map_err(|e| format!("trust anchors: {e}"))?;
                 r.set_trust_anchors(&recs)?;
             }
+            if cfg.recursion.dnssec_validation && cfg.recursion.rfc5011 {
+                if let Some(v) = r.validator() {
+                    // managed (RFC 5011) keys replace the configured/built-in DNSKEY anchors
+                    let mut m = crate::trust_anchors::load(&cfg);
+                    crate::trust_anchors::apply(&mut m, v);
+                }
+            }
             Some(Arc::new(r))
         } else {
             None
