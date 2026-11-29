@@ -423,6 +423,9 @@ impl ServerHandle {
         if cfg.api.listen != old.cfg.api.listen || cfg.metrics.listen != old.cfg.metrics.listen {
             report.restart_required.push("api.listen/metrics.listen".into());
         }
+        if cfg.api.tcp != old.cfg.api.tcp || cfg.control_socket_path() != old.cfg.control_socket_path() {
+            report.restart_required.push("api.tcp/api.socket".into());
+        }
         if cfg.cache.persist != old.cfg.cache.persist {
             report.restart_required.push("cache.persist".into());
         }

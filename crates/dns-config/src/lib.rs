@@ -185,6 +185,8 @@ fn normalize(p: &Path) -> PathBuf {
 
 /// File name of the local control token inside `data_dir`.
 pub const CONTROL_TOKEN_FILE: &str = "control.token";
+/// Default control socket, relative to the data directory.
+pub const CONTROL_SOCKET_FILE: &str = "control.sock";
 
 /// Default recursion clients: the usual home/office LAN ranges and loopback.
 /// (172.16.0.0/12 is not included; add it to `acls.lan` if your network uses it.)
@@ -857,8 +859,15 @@ pub struct ApiTokenConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct ApiConfig {
     pub enabled: bool,
+    /// Serve the API over TCP on `listen` (for the web panel, scripts, remote access).
+    pub tcp: bool,
     /// Default 127.0.0.1:9953 (loopback, non-standard port).
     pub listen: SocketAddr,
+    /// Local control socket (UNIX domain), relative to `data_dir`; `null` = none. Access is
+    /// granted by the socket's file permissions (mode 0660: the server's user and group,
+    /// and root); callers need no token and get the admin role. The `easydns` CLI uses it
+    /// when it exists.
+    pub socket: Option<PathBuf>,
     pub auth_required: bool,
     /// Create `<data_dir>/control.token` (mode 0640) on start and accept it as an admin
     /// token. The `easydns` CLI reads it automatically, so local administration works
@@ -874,7 +883,9 @@ impl Default for ApiConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            tcp: true,
             listen: SocketAddr::from(([127, 0, 0, 1], 9953)),
+            socket: Some(PathBuf::from(CONTROL_SOCKET_FILE)),
             auth_required: true,
             local_token: true,
             tokens: Vec::new(),
@@ -1154,6 +1165,14 @@ impl Config {
     /// Local control token file used by the CLI (`api.local_token`).
     pub fn control_token_path(&self) -> PathBuf {
         self.data_dir().join(CONTROL_TOKEN_FILE)
+    }
+
+    /// Path of the local control socket, if enabled (relative paths are under `data_dir`).
+    pub fn control_socket_path(&self) -> Option<PathBuf> {
+        if !self.api.enabled {
+            return None;
+        }
+        self.api.socket.as_ref().map(|p| if p.is_absolute() { p.clone() } else { self.data_dir().join(p) })
     }
 
     /// Data directory (resolved).

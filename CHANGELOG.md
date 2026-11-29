@@ -2,6 +2,54 @@
 
 All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and SemVer.
 
+## [0.1.4] – 2026-11-29
+
+Beta. Local administration without a port or token, and the memory/load-time gap to BIND
+measured in 0.1.3. Configuration files of 0.1.3 load unchanged.
+
+### Upgrading from 0.1.3
+
+- The CLI now talks to the server over `<data_dir>/control.sock` (created at start, mode
+  0660). Nothing to configure; root and members of the `easydns` group can use it, as they
+  could read `control.token` before. A 0.1.4 CLI against a 0.1.3 server falls back to the TCP
+  API and the token as before.
+- Owner names of records are stored in lowercase: AXFR output, zone files rewritten after an
+  API/DDNS change and owner names in answers (other than the query name, which keeps the case
+  of the question) are lowercase. DNS names are case-insensitive; DNSSEC signatures are not
+  affected (they are computed over the canonical lowercase form anyway).
+
+### Added
+
+- **Control socket** (`api.socket`, default `control.sock` in `data_dir`): the REST API over a
+  UNIX socket. No token – the socket's file permissions decide – and callers act as admin;
+  the audit log records their UID and PID (`unix:uid=0,pid=4711`). The `easydns` CLI uses it
+  automatically (no port needed); `curl --unix-socket` works too.
+- `api.tcp` (default `true`): `false` serves the API only on the control socket – no TCP
+  port at all, and no `control.token` file is created.
+- `Zone::from_file` / `ZoneBuilder`: zones are built record by record from the parser.
+- `scripts/bench-scenarios.sh`: also used for the 0.1.4 measurements.
+
+### Changed
+
+- **Compact zone storage**: RRsets are kept in wire format (TTL + RDATA, uncompressed names)
+  per owner instead of `Record` objects; records are rebuilt only for the RRsets an answer
+  needs. Measured on the same machine as 0.1.3 (one core):
+  - two 10 000-record zones (one signed): 141–153 MB → 65–77 MB (BIND 9.18: 52–53 MB);
+  - 1 000 000-record zone: load 10 s → 1.6 s, memory 1.35–1.6 GB → 350 MB (BIND: 1.1–2.6 s,
+    311 MB);
+  - 100 000 names signed with NSEC3, restart with the persisted signed zone: 4.9 s → 2.4 s,
+    545 MB → 220 MB (BIND with the zone pre-signed: 2.0 s, 172 MB);
+  - query throughput unchanged or better (authoritative mix 324 k QPS, BIND 213 k).
+- Zone file parsing: common types (A, AAAA, NS, CNAME, PTR, MX, SRV, plain TXT) are read
+  directly instead of through the generic parser (same records – checked by a differential
+  test), lines are tokenised lazily and records are passed on one at a time.
+- `easydns run` parses each zone file once (it was parsed a second time for the start-up
+  check); zone lint warnings are logged after start-up, in the background.
+- Signing keeps one copy of the zone instead of three while it runs; comparing two versions
+  of a zone (`diff`) skips identical RRsets without decoding them; changing only the SOA
+  serial no longer rebuilds the zone; the hourly re-signing check scans the zone without
+  copying it.
+
 ## [0.1.3] – 2026-11-29
 
 Beta. Every item of the 0.1.2 roadmap except the API work and the multi-core benchmark.

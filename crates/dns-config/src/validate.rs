@@ -430,7 +430,16 @@ pub(crate) fn validate(c: &Config) -> Vec<ValidationIssue> {
     }
 
     // API
-    if c.api.enabled {
+    if let Some(p) = c.control_socket_path() {
+        // sockaddr_un.sun_path is 108 bytes including the terminating NUL
+        if p.as_os_str().len() > 107 {
+            v.err("api.socket", format!("{}: path longer than 107 bytes (UNIX socket limit)", p.display()));
+        }
+    }
+    if c.api.enabled && !c.api.tcp && c.api.socket.is_none() {
+        v.warn("api", "neither api.tcp nor api.socket is enabled: the API is not reachable");
+    }
+    if c.api.enabled && c.api.tcp {
         if !c.api.listen.ip().is_loopback() {
             if !c.api.auth_required {
                 v.err("api.auth_required", "API on a non-loopback address must require authentication");

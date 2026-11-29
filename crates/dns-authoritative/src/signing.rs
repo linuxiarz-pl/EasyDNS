@@ -339,10 +339,11 @@ impl ZoneSigner {
         if ksk_signers.is_empty() || zsk_signers.is_empty() {
             return Err(format!("{origin}: no active signing key at this time"));
         }
-        // group RRsets
-        let mut sets: BTreeMap<(Name, u16), Vec<Record>> = BTreeMap::new();
-        for r in &records {
-            sets.entry((r.name.to_lowercase(), u16::from(r.record_type()))).or_default().push(r.clone());
+        // group RRsets: indexes into `records`, not copies (a copy of every record would
+        // double the memory needed while a large zone is signed)
+        let mut sets: BTreeMap<(Name, u16), Vec<usize>> = BTreeMap::new();
+        for (i, r) in records.iter().enumerate() {
+            sets.entry((r.name.to_lowercase(), u16::from(r.record_type()))).or_default().push(i);
         }
         let olabels = origin.num_labels();
         let cuts: HashSet<LowerName> = sets
@@ -370,13 +371,15 @@ impl ZoneSigner {
                 types.push(RecordType::NSEC);
                 types.push(RecordType::RRSIG);
                 let nsec = nsec_record(n, next, types, neg_ttl);
-                sets.insert((n.clone(), u16::from(RecordType::NSEC)), vec![nsec.clone()]);
+                sets.insert((n.clone(), u16::from(RecordType::NSEC)), vec![records.len()]);
                 records.push(nsec);
             }
         }
-        let mut out: Vec<Record> = records;
+        // signatures: one per RRset and signing key; reserve exactly
+        let per_set = zsk_signers.len().max(ksk_signers.len()) + ksk_signers.len();
+        let mut out: Vec<Record> = Vec::with_capacity(records.len() + sets.len() * per_set);
         // signatures
-        for ((n, t), set) in &sets {
+        for ((n, t), idx) in &sets {
             let rtype = RecordType::from(*t);
             if below_cut(n) {
                 continue; // glue / occluded data is not signed
@@ -394,10 +397,14 @@ impl ZoneSigner {
                     }
                 }
             }
+            let set: Vec<Record> = idx.iter().map(|&i| records[i].clone()).collect();
             for k in signers {
-                out.push(k.sign(&origin, set, inception, expiration).map_err(|e| format!("signing {n} {rtype}: {e}"))?);
+                out.push(k.sign(&origin, &set, inception, expiration).map_err(|e| format!("signing {n} {rtype}: {e}"))?);
             }
         }
+        drop(sets);
+        out.append(&mut records);
+        drop(records);
         Zone::from_records(&origin, out).map_err(|e| e.to_string())
     }
 
@@ -409,7 +416,7 @@ impl ZoneSigner {
         &self,
         origin: &Name,
         p: &Nsec3Params,
-        sets: &mut BTreeMap<(Name, u16), Vec<Record>>,
+        sets: &mut BTreeMap<(Name, u16), Vec<usize>>,
         records: &mut Vec<Record>,
         cuts: &HashSet<LowerName>,
         below_cut: &dyn Fn(&Name) -> bool,
@@ -422,7 +429,7 @@ impl ZoneSigner {
             0,
             RData::DNSSEC(DNSSECRData::NSEC3PARAM(NSEC3PARAM::new(Nsec3HashAlgorithm::SHA1, false, p.iterations, p.salt.clone()))),
         );
-        sets.insert((origin.to_lowercase(), u16::from(RecordType::NSEC3PARAM)), vec![param.clone()]);
+        sets.insert((origin.to_lowercase(), u16::from(RecordType::NSEC3PARAM)), vec![records.len()]);
         records.push(param);
         let olabels = origin.num_labels();
         let mut names: BTreeMap<Name, BTreeSet<u16>> = BTreeMap::new();
@@ -480,7 +487,7 @@ impl ZoneSigner {
                     bitmap,
                 ))),
             );
-            sets.insert((owner.to_lowercase(), u16::from(RecordType::NSEC3)), vec![rec.clone()]);
+            sets.insert((owner.to_lowercase(), u16::from(RecordType::NSEC3)), vec![records.len()]);
             records.push(rec);
         }
         Ok(())
@@ -488,13 +495,14 @@ impl ZoneSigner {
 
     /// Earliest RRSIG expiration in a signed zone.
     pub fn min_expiration(zone: &Zone) -> Option<u32> {
-        zone.all_records()
-            .iter()
-            .filter_map(|r| match &r.data {
-                RData::DNSSEC(dns_core::proto::dnssec::rdata::DNSSECRData::RRSIG(s)) => Some(s.input().sig_expiration.get()),
-                _ => None,
-            })
-            .min()
+        let mut min: Option<u32> = None;
+        zone.for_each_record(|r| {
+            if let RData::DNSSEC(dns_core::proto::dnssec::rdata::DNSSECRData::RRSIG(s)) = &r.data {
+                let e = s.input().sig_expiration.get();
+                min = Some(min.map_or(e, |m| m.min(e)));
+            }
+        });
+        min
     }
 
     /// Does the zone need re-signing at `now`?
@@ -538,21 +546,22 @@ impl ZoneSigner {
     pub fn keys_match(&self, zone: &Zone, now: u32) -> bool {
         use dns_core::proto::dnssec::rdata::DNSSECRData;
         let at = u64::from(now);
-        let recs = zone.all_records();
         let want_dnskey: BTreeSet<u16> = self.published(at).map(|k| k.tag).collect();
-        let have_dnskey: BTreeSet<u16> =
-            recs.iter().filter_map(|r| dns_core::dnssec::dnskey_of(r)).filter_map(|k| k.calculate_key_tag().ok()).collect();
         let want_sig: BTreeSet<u16> = self.dnskey_signers(at).into_iter().chain(self.data_signers(at)).map(|k| k.tag).collect();
-        let have_sig: BTreeSet<u16> = recs.iter().filter_map(rrsig_info).map(|(_, _, t)| t).collect();
         let want_cds: BTreeSet<u16> =
             if self.cfg.publish_cds { self.parent_keys(at).into_iter().map(|k| k.tag).collect() } else { BTreeSet::new() };
-        let have_cds: BTreeSet<u16> = recs
-            .iter()
-            .filter_map(|r| match &r.data {
-                RData::DNSSEC(DNSSECRData::CDS(c)) => Some(c.key_tag()),
-                _ => None,
-            })
-            .collect();
+        let (mut have_dnskey, mut have_sig, mut have_cds) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        zone.for_each_record(|r| {
+            if let Some(t) = dns_core::dnssec::dnskey_of(&r).and_then(|k| k.calculate_key_tag().ok()) {
+                have_dnskey.insert(t);
+            }
+            if let Some((_, _, t)) = rrsig_info(&r) {
+                have_sig.insert(t);
+            }
+            if let RData::DNSSEC(DNSSECRData::CDS(c)) = &r.data {
+                have_cds.insert(c.key_tag());
+            }
+        });
         let nsec3_ok = self.nsec3.is_some() == zone.uses_nsec3();
         want_dnskey == have_dnskey && want_sig == have_sig && want_cds == have_cds && nsec3_ok
     }

@@ -372,7 +372,7 @@ impl ZoneEntry {
         if let RData::SOA(s) = &mut soa.data {
             s.serial = serial;
         }
-        zone.apply(&[], &[], soa, usize::MAX).map_err(|e| e.to_string())
+        zone.with_soa(soa).map_err(|e| e.to_string())
     }
 
     fn persist_signed(&self, z: &Zone) {
@@ -402,10 +402,9 @@ impl ZoneEntry {
     /// (Re)load a primary zone from its file. Returns `Ok(true)` if a new version was published.
     pub fn load_primary_file(&self) -> Result<bool, String> {
         let _g = lock(&self.write_lock);
-        let records = dns_core::zonefile::parse_file(&self.file, &self.name).map_err(|e| e.to_string())?;
-        let records: Vec<Record> =
-            records.into_iter().filter(|r| !(self.is_signed() && dns_core::dnssec::is_dnssec_type(r.record_type()))).collect();
-        let new = Zone::from_records(&self.name, records).map_err(|e| format!("{}: {e}", self.file.display()))?;
+        let signed = self.is_signed();
+        let keep = |r: &Record| !(signed && dns_core::dnssec::is_dnssec_type(r.record_type()));
+        let new = Zone::from_file(&self.file, &self.name, usize::MAX, &keep).map_err(|e| format!("{}: {e}", self.file.display()))?;
         if self.is_signed() {
             return self.load_signed(new);
         }
@@ -459,10 +458,9 @@ impl ZoneEntry {
         // Startup: reuse the persisted signed zone if it matches the source and keys.
         if cur.is_none()
             && self.signed_file.is_file()
-            && let Ok(recs) = dns_core::zonefile::parse_file(&self.signed_file, &self.name)
-            && let Ok(signed) = Zone::from_records(&self.name, recs)
+            && let Ok(signed) = Zone::from_file(&self.signed_file, &self.name, usize::MAX, &|_| true)
         {
-            let unsigned = Zone::from_records(&self.name, crate::signing::unsigned_view(&signed)).ok();
+            let unsigned = signed.without_dnssec().ok();
             let reusable = unsigned.as_ref().is_some_and(&same_source)
                 && signer.keys_match(&signed, t)
                 && !signer.needs_resign(&signed, t)
@@ -506,7 +504,7 @@ impl ZoneEntry {
         let (Some(signer), Some(cur)) = (signer_guard.as_mut(), self.snapshot_any()) else { return Ok(false) };
         let Some(src) = lock(&self.source).clone() else { return Ok(false) };
         let t = now();
-        let max_ttl = src.all_records().iter().map(|r| r.ttl).max().unwrap_or(0);
+        let max_ttl = src.max_ttl();
         for line in signer.rollover_step(&self.name, src.soa().ttl, max_ttl, t)? {
             tracing::warn!(zone = %self.name, "DNSSEC rollover: {line}");
         }

@@ -291,7 +291,9 @@ async fn run(cli: &Cli, listen: Vec<SocketAddr>, log_level: Option<String>, data
     if running_as_root() {
         tracing::warn!("running as root is discouraged: use a dedicated user with CAP_NET_BIND_SERVICE (see deploy/systemd)");
     }
-    for f in dns_server::check::check_config(&cfg) {
+    // zone files are checked when they are loaded below; their lint warnings follow
+    // after start-up (see `lint_loaded_zones`), so large zones are parsed only once
+    for f in dns_server::check::check_config_with(&cfg, false) {
         match f.severity {
             "error" => tracing::error!("{f}"),
             "warning" => tracing::warn!("{f}"),
@@ -299,6 +301,7 @@ async fn run(cli: &Cli, listen: Vec<SocketAddr>, log_level: Option<String>, data
         }
     }
     let (api_cfg, metrics_cfg) = (cfg.api.clone(), cfg.metrics.clone());
+    let control_socket = cfg.control_socket_path();
     let auth = if api_cfg.enabled {
         match dns_api_auth(&cfg) {
             Ok(a) => Some(a),
@@ -318,9 +321,22 @@ async fn run(cli: &Cli, listen: Vec<SocketAddr>, log_level: Option<String>, data
         }
     };
     tracing::info!(version = VERSION, "EasyDNS started");
+    lint_loaded_zones(&server);
     if let Some(auth) = auth {
         let st = Arc::new(dns_api::ApiState { server: Arc::clone(&server), auth });
-        if let Err(e) = dns_api::serve_api(st, api_cfg.listen, server.shutdown_signal()).await {
+        #[cfg(unix)]
+        if let Some(path) = control_socket {
+            if let Err(e) = dns_api::serve_unix(Arc::clone(&st), path, server.shutdown_signal()).await {
+                tracing::error!("{e}");
+                server.shutdown().await;
+                return ExitCode::from(1);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = control_socket;
+        if api_cfg.tcp
+            && let Err(e) = dns_api::serve_api(st, api_cfg.listen, server.shutdown_signal()).await
+        {
             tracing::error!("{e}");
             server.shutdown().await;
             return ExitCode::from(1);
@@ -392,6 +408,27 @@ fn write_private_key(dir: &Path, path: &Path, contents: &[u8]) -> std::io::Resul
     Ok(())
 }
 
+/// Log lint warnings (named-checkzone style) of the loaded primary zones, in the
+/// background so that large zones do not delay the first answers.
+fn lint_loaded_zones(server: &Arc<dns_server::ServerHandle>) {
+    let zones: Vec<_> = server
+        .shared
+        .rt()
+        .zones
+        .all()
+        .iter()
+        .filter(|e| e.kind == dns_authoritative::ZoneKind::Primary)
+        .filter_map(|e| e.current())
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        for z in zones {
+            for w in dns_authoritative::zone::lint(&z) {
+                tracing::warn!(zone = %z.origin(), "{w}");
+            }
+        }
+    });
+}
+
 fn api_base(cli: &Cli) -> String {
     if let Some(a) = &cli.api {
         return a.trim_end_matches('/').to_string();
@@ -425,21 +462,62 @@ fn api_token(cli: &Cli) -> Result<Option<String>, ExitCode> {
     }
 }
 
+/// The control socket the CLI talks to: only without `--api`, and only if the socket exists.
+fn control_socket(cli: &Cli) -> Option<PathBuf> {
+    if cli.api.is_some() {
+        return None;
+    }
+    let p = Config::load(&cli.config).ok()?.control_socket_path()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::symlink_metadata(&p).ok().filter(|m| m.file_type().is_socket()).map(|_| p)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = p;
+        None
+    }
+}
+
 fn api(cli: &Cli, method: &str, path: &str, body: Option<&Value>) -> Result<Value, ExitCode> {
+    if let Some(sock) = control_socket(cli) {
+        // local control socket: no port, no token (file permissions decide)
+        match http::request_unix(method, &sock, &format!("/api/v1{path}"), body) {
+            Ok(r) => return api_result(r),
+            Err(e) if e.contains("ermission denied") => {
+                eprintln!(
+                    "easydns: cannot open {} (permission denied): run with sudo, or add your user to the 'easydns' group",
+                    sock.display()
+                );
+                return Err(ExitCode::from(1));
+            }
+            // a stale socket (server stopped): try TCP if it is enabled
+            Err(e) if !Config::load(&cli.config).is_ok_and(|c| c.api.tcp) => {
+                eprintln!("easydns: cannot reach the server at {}: {e}", sock.display());
+                return Err(ExitCode::from(3));
+            }
+            Err(_) => {}
+        }
+    }
     let url = format!("{}/api/v1{path}", api_base(cli));
     let token = api_token(cli)?;
     match http::request(method, &url, token.as_deref(), body) {
-        Ok((status, v)) if (200..300).contains(&status) => Ok(v),
-        Ok((status, v)) => {
-            let msg = v.pointer("/error/message").and_then(Value::as_str).unwrap_or("request failed");
-            eprintln!("easydns: API error {status}: {msg}");
-            Err(ExitCode::from(1))
-        }
+        Ok(r) => api_result(r),
         Err(e) => {
             eprintln!("easydns: cannot reach API at {url}: {e}");
             Err(ExitCode::from(3))
         }
     }
+}
+
+fn api_result((status, v): (u16, Value)) -> Result<Value, ExitCode> {
+    if (200..300).contains(&status) {
+        return Ok(v);
+    }
+    let msg = v.pointer("/error/message").and_then(Value::as_str).unwrap_or("request failed");
+    eprintln!("easydns: API error {status}: {msg}");
+    Err(ExitCode::from(1))
 }
 
 fn show(cli: &Cli, v: &Value, human: impl Fn(&Value)) {

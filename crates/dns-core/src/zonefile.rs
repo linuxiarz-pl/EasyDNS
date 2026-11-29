@@ -25,20 +25,31 @@ pub const MAX_ZONE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 /// When the file has no `$TTL` directive, records without an explicit TTL get
 /// [`DEFAULT_TTL`] (BIND would use the SOA MINIMUM field and warn).
 pub fn parse_str(text: &str, origin: &Name, path: Option<&Path>) -> CoreResult<Vec<Record>> {
+    let mut out = Vec::new();
+    parse_str_with(text, origin, path, &mut |r| {
+        out.push(r);
+        Ok(())
+    })?;
+    out.shrink_to_fit();
+    Ok(out)
+}
+
+/// Parse zone file text and hand every record to `sink` as soon as it is read, so a large
+/// zone never exists as one list of `Record`s (the caller can store it compactly).
+pub fn parse_str_with(text: &str, origin: &Name, path: Option<&Path>, sink: &mut dyn FnMut(Record) -> CoreResult<()>) -> CoreResult<()> {
     let where_ = || path.map(|p| p.display().to_string()).unwrap_or_else(|| "<text>".into());
     let text = crate::generate::expand(text).map_err(|e| CoreError::ZoneFile(format!("{}: {e}", where_())))?;
     let text: &str = &text;
-    let (pass, extra) = crate::zonefile_ext::extract(text, origin, DEFAULT_TTL)
+    let pass = crate::zonefile_ext::extract_with(text, origin, DEFAULT_TTL, sink)
         .map_err(|e| CoreError::ZoneFile(format!("{}: {e}", path.map(|p| p.display().to_string()).unwrap_or_else(|| "<text>".into()))))?;
     // Every pre-processed line carries its owner, TTL and class and `$ORIGIN` lines are
     // absolute, so the text is parsed in chunks: the parser's intermediate structures
     // (several copies of every name) then exist for one chunk at a time, not for the
     // whole zone – this bounds peak memory for large zones.
-    let mut out = extra;
     let mut cur_origin = origin.to_string();
     let mut chunk = String::with_capacity(1 << 20);
     let mut lines = 0usize;
-    let flush = |chunk: &mut String, start_origin: &str, out: &mut Vec<Record>| -> CoreResult<()> {
+    let mut flush = |chunk: &mut String, start_origin: &str| -> CoreResult<()> {
         if chunk.is_empty() {
             return Ok(());
         }
@@ -46,7 +57,9 @@ pub fn parse_str(text: &str, origin: &Name, path: Option<&Path>) -> CoreResult<V
         let parser = Parser::new(text.as_str(), path.map(Path::to_path_buf), Some(origin.clone()));
         let (_origin, sets) = parser.parse().map_err(|e| CoreError::ZoneFile(format!("{}: {e}", where_())))?;
         for (_k, set) in sets {
-            out.extend(set); // records and their RRSIGs, moved (no copies)
+            for rec in set {
+                sink(rec)?; // records and their RRSIGs, moved (no copies)
+            }
         }
         chunk.clear();
         Ok(())
@@ -60,24 +73,32 @@ pub fn parse_str(text: &str, origin: &Name, path: Option<&Path>) -> CoreResult<V
         chunk.push('\n');
         lines += 1;
         if lines >= PARSE_CHUNK_LINES {
-            flush(&mut chunk, &chunk_origin, &mut out)?;
+            flush(&mut chunk, &chunk_origin)?;
             chunk_origin = cur_origin.clone();
             lines = 0;
         }
     }
-    flush(&mut chunk, &chunk_origin, &mut out)?;
-    out.shrink_to_fit();
-    Ok(out)
+    flush(&mut chunk, &chunk_origin)
 }
 
 /// Read and parse a zone file from disk.
 pub fn parse_file(path: &Path, origin: &Name) -> CoreResult<Vec<Record>> {
+    let text = read_zone_file(path)?;
+    parse_str(&text, origin, Some(path))
+}
+
+/// Read and parse a zone file, handing each record to `sink` ([`parse_str_with`]).
+pub fn parse_file_with(path: &Path, origin: &Name, sink: &mut dyn FnMut(Record) -> CoreResult<()>) -> CoreResult<()> {
+    let text = read_zone_file(path)?;
+    parse_str_with(&text, origin, Some(path), sink)
+}
+
+fn read_zone_file(path: &Path) -> CoreResult<String> {
     let meta = std::fs::metadata(path)?;
     if meta.len() > MAX_ZONE_FILE_BYTES {
         return Err(CoreError::ZoneFile(format!("{}: file too large ({} bytes)", path.display(), meta.len())));
     }
-    let text = std::fs::read_to_string(path)?;
-    parse_str(&text, origin, Some(path))
+    Ok(std::fs::read_to_string(path)?)
 }
 
 /// Serialise records as zone file text: SOA first, then sorted by owner/type.
@@ -190,6 +211,48 @@ www IN AAAA 2001:db8::10
 *.wild IN TXT "wildcard"
 mail IN MX 10 mx.example.com.
 "#;
+
+    /// The fast path for common types gives the same records as the generic parser.
+    #[test]
+    fn fast_path_matches_generic_parser() {
+        let text = r#"$TTL 300
+$ORIGIN example.com.
+@        IN SOA ns1 hostmaster 1 3600 600 86400 120
+@        IN NS  ns1
+@        IN NS  ns2.other.net.
+@        IN MX  10 mail
+@        IN MX  0 .
+ns1      IN A   192.0.2.1
+ns1      IN AAAA 2001:db8::1
+WWW      600 IN A 192.0.2.2
+alias    IN CNAME www
+ext      IN CNAME www.example.net.
+self     IN CNAME example.com.
+_sip._tcp IN SRV 10 20 5060 sip
+1.2.0.192.in-addr.arpa. IN PTR host.example.com.
+t1       IN TXT "hello world"
+t2       IN TXT "a" "b c" plain
+t3       IN TXT ""
+t4       IN TXT "with \"quote\""
+t5       IN TXT "semi ; colon"
+         IN A 192.0.2.3
+$ORIGIN sub.example.com.
+x        IN A 192.0.2.4
+y        IN MX 5 x
+"#;
+        let origin = Name::from_ascii("example.com.").unwrap();
+        let ours = parse_str(text, &origin, None).unwrap();
+        let parser = Parser::new(text, None, Some(origin));
+        let (_, sets) = parser.parse().unwrap();
+        let generic: Vec<Record> = sets.into_values().flat_map(|s| s.into_iter()).collect();
+        let key = |v: &[Record]| {
+            let mut k: Vec<String> =
+                v.iter().map(|r| format!("{} {} {} {} {}", r.name.to_lowercase(), r.ttl, r.dns_class, r.record_type(), r.data)).collect();
+            k.sort();
+            k
+        };
+        assert_eq!(key(&ours), key(&generic));
+    }
 
     #[test]
     fn parse_and_roundtrip() {

@@ -1,6 +1,6 @@
-# Feature status and known gaps (0.1.3)
+# Feature status and known gaps (0.1.4)
 
-What EasyDNS 0.1.3 does not do yet, does only partly, or has not been verified outside the
+What EasyDNS 0.1.4 does not do yet, does only partly, or has not been verified outside the
 automated tests. Everything not listed here is implemented and covered by tests
 (see [testing.md](testing.md)). Planned work is in the README roadmap.
 
@@ -15,7 +15,7 @@ Status: **missing** – not implemented; **partial** – implemented with the li
 | Listeners | several listeners with socket re-use | done | UDP socket group per address with SO_REUSEPORT (`server.udp_sockets`); one TCP listener per address |
 | Zone data | DNAME | done | zone files, API, transfers, answers with synthesised CNAME, resolver chain following and validation |
 | Zone data | `$GENERATE` in zone files | done | BIND syntax incl. modifiers; ≤ 65 536 records per directive |
-| Zone data | compact storage for very large zones | partial | chunked loading (1 M records: ~14 s, parser peak 0.61 GB); resident memory ~1.6 kB per record, wire-format/trie storage planned |
+| Zone data | compact storage for very large zones | done | wire-format RRsets (0.1.4): 1 M records load in 1.6 s and need 350 MB (BIND 9.18: 1.1–2.6 s, 311 MB) |
 | Zone data | RFC 3597 unknown types | done | in zone files and on the wire |
 | Primary | DNSSEC signing | done | NSEC or NSEC3 (opt-out), Ed25519/Ed448/ECDSA, automated ZSK (pre-publication) and KSK (double-KSK) rollover, CDS/CDNSKEY |
 | Primary | DNSSEC algorithm rollover | missing | changing the algorithm is a manual procedure ([dnssec.md](dnssec.md)) |
@@ -47,7 +47,7 @@ Status: **missing** – not implemented; **partial** – implemented with the li
 | API | users with roles | partial | tokens with admin/read-only roles; no user accounts |
 | API | path aliases | by design | only `/api/v1` |
 | API | web panel | by design | out of scope for now |
-| CLI | access over a UNIX socket | partial | HTTP API on loopback with a local control token; no UNIX socket |
+| CLI | access over a UNIX socket | done | `<data_dir>/control.sock` (0.1.4): no port, no token, file permissions + audited UID |
 | Tools | `ed`: `ixfr=SERIAL`, several queries per invocation, `+multiline` | missing | `+multiline` is accepted and ignored |
 | Tools | full nslookup compatibility in `ens` | partial | the most common arguments and interactive commands |
 | Packaging | DEB / RPM (RHEL) / RPM (SUSE) | done | amd64 packages on [repo.linuxiarz.pl](https://repo.linuxiarz.pl) |

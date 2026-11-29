@@ -8,7 +8,7 @@
 | Zone transfers | denied unless `transfer_acl` allows (IP-based; an optional `transfer_tsig_key` adds a key check) |
 | NOTIFY | only from the zone's primaries (or a valid zone TSIG) |
 | Dynamic updates | disabled; enabled per zone by source IP (`update_acl`), key (`update_keys`) or per-record rules (`update_policy`); audited; open-to-any without a key is a validation error |
-| API | `127.0.0.1:9953`, tokens required (local control token in `data_dir`, mode 0640), admin/read-only roles, per-IP rate limit |
+| API | control socket `data_dir/control.sock` (0660, root + `easydns` group, no token, caller UID audited); TCP `127.0.0.1:9953` with tokens required (local control token in `data_dir`, mode 0640), admin/read-only roles, per-IP rate limit; `api.tcp: false` closes the port |
 | Metrics | `127.0.0.1:9090` |
 | CH TXT version.bind / id.server | REFUSED unless `server.identity` is set |
 | UDP response size | EDNS 1232 (no fragmentation), TC for larger answers |

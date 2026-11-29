@@ -16,82 +16,96 @@ use crate::{CoreError, CoreResult};
 const SPECIAL: &[&str] = &["DNSKEY", "CDNSKEY", "RRSIG", "NSEC", "NSEC3", "NSEC3PARAM", "DNAME", "CDS"];
 
 /// Split text into logical lines: comments removed, parenthesised continuations joined.
-/// Returns (starts_with_whitespace, tokens) per line, keeping quoted strings intact.
-fn logical_lines(text: &str) -> Vec<(bool, Vec<String>)> {
-    let mut out = Vec::new();
-    let mut tokens: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut depth = 0i32;
-    let mut in_quote = false;
-    let mut escaped = false;
-    let mut line_start_ws: Option<bool> = None;
-    let mut chars = text.chars().peekable();
-    let flush_tok = |cur: &mut String, tokens: &mut Vec<String>| {
-        if !cur.is_empty() {
-            tokens.push(std::mem::take(cur));
+/// Yields (starts_with_whitespace, tokens) per line, keeping quoted strings intact. An
+/// iterator, so a large file is never held as one list of tokens.
+fn logical_lines(text: &str) -> LogicalLines<'_> {
+    LogicalLines { chars: text.chars().peekable(), done: false }
+}
+
+struct LogicalLines<'a> {
+    chars: std::iter::Peekable<std::str::Chars<'a>>,
+    done: bool,
+}
+
+impl Iterator for LogicalLines<'_> {
+    type Item = (bool, Vec<String>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
         }
-    };
-    while let Some(c) = chars.next() {
-        if line_start_ws.is_none() && c != '\n' {
-            line_start_ws = Some(c == ' ' || c == '\t');
-        }
-        if in_quote {
-            cur.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_quote = false;
+        let mut tokens: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut depth = 0i32;
+        let mut in_quote = false;
+        let mut escaped = false;
+        let mut line_start_ws: Option<bool> = None;
+        let flush_tok = |cur: &mut String, tokens: &mut Vec<String>| {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(cur));
             }
-            continue;
-        }
-        match c {
-            '"' => {
-                in_quote = true;
+        };
+        let chars = &mut self.chars;
+        while let Some(c) = chars.next() {
+            if line_start_ws.is_none() && c != '\n' {
+                line_start_ws = Some(c == ' ' || c == '\t');
+            }
+            if in_quote {
                 cur.push(c);
-            }
-            '\\' => {
-                cur.push(c);
-                if let Some(n) = chars.next() {
-                    cur.push(n);
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    in_quote = false;
                 }
+                continue;
             }
-            ';' => {
-                while let Some(&n) = chars.peek() {
-                    if n == '\n' {
-                        break;
+            match c {
+                '"' => {
+                    in_quote = true;
+                    cur.push(c);
+                }
+                '\\' => {
+                    cur.push(c);
+                    if let Some(n) = chars.next() {
+                        cur.push(n);
                     }
-                    chars.next();
                 }
-            }
-            '(' => {
-                flush_tok(&mut cur, &mut tokens);
-                depth += 1;
-            }
-            ')' => {
-                flush_tok(&mut cur, &mut tokens);
-                depth -= 1;
-            }
-            '\n' => {
-                flush_tok(&mut cur, &mut tokens);
-                if depth <= 0 {
-                    depth = 0;
-                    if !tokens.is_empty() {
-                        out.push((line_start_ws.unwrap_or(false), std::mem::take(&mut tokens)));
+                ';' => {
+                    while let Some(&n) = chars.peek() {
+                        if n == '\n' {
+                            break;
+                        }
+                        chars.next();
                     }
-                    line_start_ws = None;
                 }
+                '(' => {
+                    flush_tok(&mut cur, &mut tokens);
+                    depth += 1;
+                }
+                ')' => {
+                    flush_tok(&mut cur, &mut tokens);
+                    depth -= 1;
+                }
+                '\n' => {
+                    flush_tok(&mut cur, &mut tokens);
+                    if depth <= 0 {
+                        depth = 0;
+                        if !tokens.is_empty() {
+                            return Some((line_start_ws.unwrap_or(false), tokens));
+                        }
+                        line_start_ws = None;
+                    }
+                }
+                ' ' | '\t' | '\r' => flush_tok(&mut cur, &mut tokens),
+                _ => cur.push(c),
             }
-            ' ' | '\t' | '\r' => flush_tok(&mut cur, &mut tokens),
-            _ => cur.push(c),
         }
+        self.done = true;
+        flush_tok(&mut cur, &mut tokens);
+        (!tokens.is_empty()).then(|| (line_start_ws.unwrap_or(false), tokens))
     }
-    flush_tok(&mut cur, &mut tokens);
-    if !tokens.is_empty() {
-        out.push((line_start_ws.unwrap_or(false), tokens));
-    }
-    out
 }
 
 fn absolute(s: &str, origin: &Name) -> CoreResult<Name> {
@@ -102,12 +116,48 @@ fn absolute(s: &str, origin: &Name) -> CoreResult<Name> {
     if s.ends_with('.') { Ok(n) } else { n.append_domain(origin).map_err(|e| CoreError::ZoneFile(e.to_string())) }
 }
 
+/// Common record types read here directly: much faster than the generic parser, which
+/// keeps every record in a sorted map keyed by name. `None` (escapes, unusual syntax,
+/// other types) leaves the line to the generic parser, so the result is the same.
+fn fast(tu: &str, rd: &[String], origin: &Name) -> Option<RData> {
+    use hickory_proto::rr::rdata::{A, AAAA, CNAME, MX, NS, PTR, SRV, TXT};
+    let name = |s: &str| -> Option<Name> { if s.contains('\\') { None } else { absolute(s, origin).ok() } };
+    match (tu, rd) {
+        ("A", [a]) => a.parse::<std::net::Ipv4Addr>().ok().map(|a| RData::A(A(a))),
+        ("AAAA", [a]) => a.parse::<std::net::Ipv6Addr>().ok().map(|a| RData::AAAA(AAAA(a))),
+        ("NS", [n]) => name(n).map(|n| RData::NS(NS(n))),
+        ("CNAME", [n]) => name(n).map(|n| RData::CNAME(CNAME(n))),
+        ("PTR", [n]) => name(n).map(|n| RData::PTR(PTR(n))),
+        ("MX", [p, n]) => Some(RData::MX(MX::new(p.parse().ok()?, name(n)?))),
+        ("SRV", [p, w, port, n]) => Some(RData::SRV(SRV::new(p.parse().ok()?, w.parse().ok()?, port.parse().ok()?, name(n)?))),
+        ("TXT", toks) if !toks.is_empty() => {
+            let mut v = Vec::with_capacity(toks.len());
+            for t in toks {
+                if t.contains('\\') {
+                    return None;
+                }
+                let s = match t.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+                    Some(inner) if !inner.contains('"') => inner,
+                    _ if t.contains('"') => return None,
+                    _ => t.as_str(),
+                };
+                if s.len() > 255 {
+                    return None;
+                }
+                v.push(s.to_string());
+            }
+            Some(RData::TXT(TXT::new(v)))
+        }
+        _ => None,
+    }
+}
+
 fn is_ttl(s: &str) -> bool {
     s.chars().next().is_some_and(|c| c.is_ascii_digit()) && crate::proto::serialize::txt::parse_ttl(s).is_ok()
 }
 
 fn is_class(s: &str) -> bool {
-    matches!(s.to_ascii_uppercase().as_str(), "IN" | "CH" | "HS" | "NONE" | "ANY")
+    ["IN", "CH", "HS", "NONE", "ANY"].iter().any(|c| s.eq_ignore_ascii_case(c))
 }
 
 fn parse_alg(s: &str) -> CoreResult<Algorithm> {
@@ -267,6 +317,16 @@ fn special(rtype: &str, rd: &[String], origin: &Name) -> CoreResult<RData> {
 
 /// Pre-process: returns text for the hickory parser plus records parsed here.
 pub fn extract(text: &str, origin: &Name, default_ttl: u32) -> CoreResult<(String, Vec<Record>)> {
+    let mut extra = Vec::new();
+    let pass = extract_with(text, origin, default_ttl, &mut |r| {
+        extra.push(r);
+        Ok(())
+    })?;
+    Ok((pass, extra))
+}
+
+/// Pre-process: returns text for the hickory parser; records parsed here go to `sink`.
+pub fn extract_with(text: &str, origin: &Name, default_ttl: u32, sink: &mut dyn FnMut(Record) -> CoreResult<()>) -> CoreResult<String> {
     let mut origin = origin.clone();
     let mut ttl = default_ttl;
     let mut last_owner: Option<Name> = None;
@@ -274,11 +334,10 @@ pub fn extract(text: &str, origin: &Name, default_ttl: u32) -> CoreResult<(Strin
     // current `$TTL`; before any `$TTL`, the last explicitly given TTL (RFC 1035).
     let mut has_ttl_directive = false;
     let mut last_explicit_ttl: Option<u32> = None;
-    let mut pass = String::with_capacity(text.len());
-    let mut extra = Vec::new();
+    let mut pass = String::new();
     for (ws, toks) in logical_lines(text) {
-        let first = toks[0].to_ascii_uppercase();
-        if first.starts_with('$') {
+        if toks[0].starts_with('$') {
+            let first = toks[0].to_ascii_uppercase();
             match first.as_str() {
                 "$ORIGIN" => {
                     if let Some(o) = toks.get(1) {
@@ -335,6 +394,12 @@ pub fn extract(text: &str, origin: &Name, default_ttl: u32) -> CoreResult<(Strin
             None => last_explicit_ttl.unwrap_or(ttl),
         };
         last_owner = Some(owner.clone());
+        if !generic_syntax && let Some(data) = fast(&tu, rd, &origin) {
+            let mut r = Record::from_rdata(owner, record_ttl, data);
+            r.dns_class = class;
+            sink(r)?;
+            continue;
+        }
         let rtype_generic = tu.strip_prefix("TYPE").and_then(|n| n.parse::<u16>().ok()).map(RecordType::from);
         if SPECIAL.contains(&tu.as_str()) || generic_syntax || rtype_generic.is_some() {
             let data = if generic_syntax {
@@ -350,7 +415,7 @@ pub fn extract(text: &str, origin: &Name, default_ttl: u32) -> CoreResult<(Strin
             };
             let mut r = Record::from_rdata(owner, record_ttl, data);
             r.dns_class = class;
-            extra.push(r);
+            sink(r)?;
             continue;
         }
         // pass through with explicit owner/TTL/class; a bare `@` in the data (BIND:
@@ -366,7 +431,7 @@ pub fn extract(text: &str, origin: &Name, default_ttl: u32) -> CoreResult<(Strin
         }
         pass.push('\n');
     }
-    Ok((pass, extra))
+    Ok(pass)
 }
 
 /// RFC 3597 presentation of RDATA (`\# len hex`).
@@ -382,7 +447,7 @@ mod tests {
 
     #[test]
     fn logical_lines_and_comments() {
-        let l = logical_lines("a IN TXT \"x ; not comment\" ; comment\n  IN SOA ns hm (\n 1 2 ; c\n 3 4 5 )\n");
+        let l: Vec<_> = logical_lines("a IN TXT \"x ; not comment\" ; comment\n  IN SOA ns hm (\n 1 2 ; c\n 3 4 5 )\n").collect();
         assert_eq!(l.len(), 2);
         assert_eq!(l[0].1, vec!["a", "IN", "TXT", "\"x ; not comment\""]);
         assert!(l[1].0);

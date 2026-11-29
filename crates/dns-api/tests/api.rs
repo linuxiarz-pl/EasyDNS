@@ -127,3 +127,66 @@ zones: [ {{ name: example.test, type: primary, file: z.zone }} ]
     assert_eq!(v["openapi"], "3.0.3");
     server.shutdown().await;
 }
+
+/// Raw HTTP/1.1 over the control socket (no token).
+#[cfg(unix)]
+fn unix_http(sock: &std::path::Path, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+    use std::io::{Read, Write};
+    let mut s = std::os::unix::net::UnixStream::connect(sock).unwrap();
+    let body = body.map(|b| b.to_string()).unwrap_or_default();
+    write!(s, "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let status = out.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let body = out.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    // chunked bodies: take the JSON between the first '{' and the last '}'
+    let json = match (body.find(['{', '[']), body.rfind(['}', ']'])) {
+        (Some(a), Some(b)) if b >= a => serde_json::from_str(&body[a..=b]).unwrap_or(Value::Null),
+        _ => Value::Null,
+    };
+    (status, json)
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn control_socket_without_token() {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    let dir = std::env::temp_dir().join(format!("easydns-api-sock-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("z.zone"), "$TTL 60\n@ IN SOA ns hm 1 3600 600 86400 60\n@ IN NS ns\nns IN A 127.0.0.1\n").unwrap();
+    // TCP API off: the socket is the only way in, and it needs no token
+    let yaml = "server: { listen: [\"127.0.0.1:0\"], data_dir: data }\napi: { tcp: false }\nzones: [ { name: example.test, type: primary, file: z.zone } ]\n";
+    std::fs::write(dir.join("config.yaml"), yaml).unwrap();
+    let cfg = dns_config::Config::load(&dir.join("config.yaml")).unwrap();
+    let sock = cfg.control_socket_path().unwrap();
+    assert!(sock.ends_with("data/control.sock"));
+    // a stale socket file from a crashed server is replaced
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+    let auth = dns_api::Auth::from_config(&cfg).unwrap();
+    let server = Arc::new(dns_server::Server::start(cfg.clone(), Some(dir.join("config.yaml")), Default::default()).await.unwrap());
+    let st = Arc::new(dns_api::ApiState { server: Arc::clone(&server), auth });
+    dns_api::serve_unix(Arc::clone(&st), sock.clone(), server.shutdown_signal()).await.unwrap();
+    let meta = std::fs::metadata(&sock).unwrap();
+    assert!(meta.file_type().is_socket());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o660, "owner and group only");
+    // a second server on the same socket is refused
+    let err = dns_api::serve_unix(st, sock.clone(), server.shutdown_signal()).await.unwrap_err();
+    assert!(err.contains("another server"), "{err}");
+
+    let s2 = sock.clone();
+    let call = move |m: &'static str, p: &'static str, b: Option<Value>| {
+        let s = s2.clone();
+        tokio::task::spawn_blocking(move || unix_http(&s, m, p, b))
+    };
+    let (s, v) = call("GET", "/api/v1/zones", None).await.unwrap();
+    assert_eq!((s, v["pagination"]["total"].as_u64()), (200, Some(1)), "{v}");
+    let rec = json!({"name": "www", "type": "A", "ttl": 120, "data": "192.0.2.5"});
+    assert_eq!(call("POST", "/api/v1/zones/example.test/records", Some(rec)).await.unwrap().0, 201, "admin without a token");
+    let (_, v) = call("GET", "/api/v1/audit", None).await.unwrap();
+    let uid = std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap_or(0);
+    assert!(v.to_string().contains(&format!("unix:uid={uid}")), "audit names the caller's UID: {v}");
+    server.shutdown().await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!sock.exists(), "socket removed at shutdown");
+}

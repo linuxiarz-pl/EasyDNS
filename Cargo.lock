@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "dns-api"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "axum",
  "data-encoding",
@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "dns-authoritative"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "data-encoding",
  "dns-config",
@@ -535,7 +535,7 @@ dependencies = [
 
 [[package]]
 name = "dns-cache"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "dns-config",
  "dns-core",
@@ -545,7 +545,7 @@ dependencies = [
 
 [[package]]
 name = "dns-cli"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "clap",
  "clap_complete",
@@ -569,7 +569,7 @@ dependencies = [
 
 [[package]]
 name = "dns-config"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "dns-core",
  "ipnet",
@@ -581,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "dns-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "bytes",
  "data-encoding",
@@ -609,7 +609,7 @@ dependencies = [
 
 [[package]]
 name = "dns-forwarder"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "dns-config",
  "dns-core",
@@ -622,7 +622,7 @@ dependencies = [
 
 [[package]]
 name = "dns-metrics"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "tracing",
  "tracing-subscriber",
@@ -630,7 +630,7 @@ dependencies = [
 
 [[package]]
 name = "dns-policy"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "dns-config",
  "dns-core",
@@ -641,7 +641,7 @@ dependencies = [
 
 [[package]]
 name = "dns-recursive"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "data-encoding",
  "dns-authoritative",
@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "dns-server"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "bytes",
  "data-encoding",
@@ -692,7 +692,7 @@ dependencies = [
 
 [[package]]
 name = "dns-tools"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "clap",
  "data-encoding",

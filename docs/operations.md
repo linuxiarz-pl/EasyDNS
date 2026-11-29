@@ -18,7 +18,7 @@ server:
 recursion: { enabled: false }
 resolution: { default: refuse }          # authoritative only: foreign names → REFUSED
 rate_limit: { enabled: true, per_client_qps: 100, burst: 200, slip: 2 }
-api: { listen: "127.0.0.1:9953" }     # the CLI uses the local control token automatically
+api: { listen: "127.0.0.1:9953" }     # the CLI uses the control socket data/control.sock automatically
 ```
 ```yaml
 # /etc/easydns/zones.d/example.com.yaml
@@ -120,8 +120,8 @@ easydns backup list
 
 * Contents: the configuration directory (config, `include` files, TSIG key files, TLS
   files kept there) and the data directory (zones, journals, DNSSEC keys, API overlay,
-  downloaded block lists). Not included: `cache.snapshot`, `control.token` (recreated at
-  start), temporary files, older backups.
+  downloaded block lists). Not included: `cache.snapshot`, `control.token`, `control.sock`
+  (recreated at start), temporary files, older backups.
 * Restore refuses archives with absolute paths, `..`, links or device files, files that
   do not match the manifest checksums, and configurations that do not load. Files are
   replaced one by one (temporary file + rename); files that exist now but not in the

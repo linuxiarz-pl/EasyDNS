@@ -28,8 +28,19 @@ pub struct ApiState {
     pub auth: auth::Auth,
 }
 
-/// Build the API router.
+/// Build the API router (TCP: client ACL, rate limit, bearer tokens).
 pub fn router(state: Arc<ApiState>) -> Router {
+    routes().layer(axum::middleware::from_fn_with_state(Arc::clone(&state), auth::guard)).with_state(state)
+}
+
+/// Router for the local control socket: callers are authorised by the socket's file
+/// permissions and act as admin; the peer's UID is recorded in the audit log.
+#[cfg(unix)]
+pub fn unix_router(state: Arc<ApiState>) -> Router {
+    routes().layer(axum::middleware::from_fn(auth::guard_unix)).with_state(state)
+}
+
+fn routes() -> Router<Arc<ApiState>> {
     use handlers::*;
     let v1 = Router::new()
         .route("/status", get(status))
@@ -50,12 +61,59 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/query", get(api_query))
         .route("/health", get(health))
         .route("/openapi.json", get(openapi));
-    Router::new()
-        .nest("/api/v1", v1)
-        .route("/healthz", get(health))
-        .route("/readyz", get(ready))
-        .layer(axum::middleware::from_fn_with_state(Arc::clone(&state), auth::guard))
-        .with_state(state)
+    Router::new().nest("/api/v1", v1).route("/healthz", get(health)).route("/readyz", get(ready))
+}
+
+/// Peer credentials of a control-socket connection.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+pub struct UnixPeer {
+    pub uid: Option<u32>,
+    pub pid: Option<i32>,
+}
+
+#[cfg(unix)]
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::UnixListener>> for UnixPeer {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::UnixListener>) -> Self {
+        match stream.io().peer_cred() {
+            Ok(c) => UnixPeer { uid: Some(c.uid()), pid: c.pid() },
+            Err(_) => UnixPeer { uid: None, pid: None },
+        }
+    }
+}
+
+/// Serve the API on a UNIX socket until shutdown. A stale socket file left by a crashed
+/// server is replaced; a socket another running server answers on is an error.
+#[cfg(unix)]
+pub async fn serve_unix(state: Arc<ApiState>, path: std::path::PathBuf, mut shutdown: watch::Receiver<bool>) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if !meta.file_type().is_socket() {
+            return Err(format!("{}: exists and is not a socket", path.display()));
+        }
+        if std::os::unix::net::UnixStream::connect(&path).is_ok() {
+            return Err(format!("{}: another server is listening on this control socket", path.display()));
+        }
+        std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let l = tokio::net::UnixListener::bind(&path).map_err(|e| format!("bind control socket {}: {e}", path.display()))?;
+    // owner and group may connect (root always can); nobody else
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).map_err(|e| format!("{}: {e}", path.display()))?;
+    let app = unix_router(state).into_make_service_with_connect_info::<UnixPeer>();
+    let cleanup = path.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(l, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown.changed().await;
+            })
+            .await;
+        let _ = std::fs::remove_file(&cleanup);
+    });
+    tracing::info!(path = %path.display(), "control socket listening");
+    Ok(())
 }
 
 /// Serve the API until shutdown. Returns the bound address.

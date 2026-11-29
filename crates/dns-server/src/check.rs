@@ -51,6 +51,12 @@ pub fn check_zone_file(path: &std::path::Path, origin: &str) -> Vec<Finding> {
 
 /// Validate a configuration and all primary zone files it references.
 pub fn check_config(cfg: &Config) -> Vec<Finding> {
+    check_config_with(cfg, true)
+}
+
+/// `zone_files: false` skips parsing the primary zone files (the server loads them right
+/// after this check anyway; parsing a large zone twice doubles the start-up time).
+pub fn check_config_with(cfg: &Config, zone_files: bool) -> Vec<Finding> {
     let mut out: Vec<Finding> = cfg
         .validate()
         .into_iter()
@@ -59,7 +65,7 @@ pub fn check_config(cfg: &Config) -> Vec<Finding> {
     for w in &cfg.import_warnings {
         out.push(Finding { severity: "warning", location: "include".into(), message: w.clone() });
     }
-    for z in &cfg.zones {
+    for z in cfg.zones.iter().filter(|_| zone_files) {
         if z.zone_type == ZoneType::Primary
             && let Some(f) = &z.file
         {

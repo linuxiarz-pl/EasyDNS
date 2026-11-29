@@ -10,8 +10,32 @@ pub fn request(method: &str, url: &str, token: Option<&str>, body: Option<&Value
     let (hostport, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
     let path = if path.is_empty() { "/" } else { path };
     let addr = hostport.to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("cannot resolve API host")?;
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| e.to_string())?;
+    let s = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| e.to_string())?;
     s.set_read_timeout(Some(Duration::from_secs(120))).map_err(|e| e.to_string())?;
+    exchange(s, method, hostport, path, token, body)
+}
+
+/// The same over the local control socket (no token: the socket's permissions decide).
+#[cfg(unix)]
+pub fn request_unix(method: &str, socket: &std::path::Path, path: &str, body: Option<&Value>) -> Result<(u16, Value), String> {
+    let s = std::os::unix::net::UnixStream::connect(socket).map_err(|e| e.to_string())?;
+    s.set_read_timeout(Some(Duration::from_secs(120))).map_err(|e| e.to_string())?;
+    exchange(s, method, "localhost", path, None, body)
+}
+
+#[cfg(not(unix))]
+pub fn request_unix(_: &str, _: &std::path::Path, _: &str, _: Option<&Value>) -> Result<(u16, Value), String> {
+    Err("control sockets need a UNIX system".into())
+}
+
+fn exchange<S: Read + Write>(
+    mut s: S,
+    method: &str,
+    hostport: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&Value>,
+) -> Result<(u16, Value), String> {
     let body = body.map(|b| b.to_string()).unwrap_or_default();
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {hostport}\r\nConnection: close\r\nAccept: application/json\r\n");
     if let Some(t) = token {

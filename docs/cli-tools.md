@@ -22,12 +22,14 @@ Global: `-c/--config` (default `/etc/easydns/config.yaml`), `--api URL`, `--toke
 (`EASYDNS_API_TOKEN`), `--json`.
 Exit codes: 0 ok, 1 operation failed, 2 invalid usage/configuration, 3 API unreachable.
 
-**No key needed locally.** Commands that talk to the running server (`status`, `reload`,
-`zones …`, `cache …`, `query`) use the API on `127.0.0.1:9953`. Without `--token` the CLI
-reads the server's local control token from `<data_dir>/control.token` (created by the
-server, mode 0640, readable by root and the `easydns` group). So after installation
+**No port, no key needed locally.** Commands that talk to the running server (`status`,
+`reload`, `zones …`, `cache …`, `query`) use the control socket `<data_dir>/control.sock`
+(0.1.4): no TCP port, no token – the socket's file permissions (root and the `easydns`
+group) decide, and every change is audited with your UID. So after installation
 `sudo easydns status` simply works; add your admin user to the `easydns` group to drop
-`sudo`. `--token` is only needed for remote servers or when `api.local_token: false`.
+`sudo`. Without the socket (older server, `api.socket: null`, or `--api URL` given) the CLI
+uses the TCP API on `127.0.0.1:9953` with the local control token
+(`<data_dir>/control.token`) or `--token`, as before.
 
 ### Creating a zone
 

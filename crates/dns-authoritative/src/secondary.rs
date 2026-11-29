@@ -37,14 +37,7 @@ pub fn load_snapshot(e: &ZoneEntry) {
     if !e.file.is_file() {
         return;
     }
-    let records = match dns_core::zonefile::parse_file(&e.file, &e.name) {
-        Ok(r) => r,
-        Err(err) => {
-            tracing::error!(zone = %e.name, error = %err, "cannot read secondary snapshot");
-            return;
-        }
-    };
-    let zone = match crate::zone::Zone::from_records(&e.name, records) {
+    let zone = match crate::zone::Zone::from_file(&e.file, &e.name, usize::MAX, &|_| true) {
         Ok(z) => z,
         Err(err) => {
             tracing::error!(zone = %e.name, error = %err, "invalid secondary snapshot");

@@ -69,7 +69,7 @@ impl Auth {
             };
             tokens.push(Token { name: t.name.clone(), role, hash });
         }
-        if cfg.api.local_token {
+        if cfg.api.local_token && cfg.api.tcp {
             let tok = ensure_control_token(&cfg.control_token_path())?;
             tokens.push(Token { name: "local-control".into(), role: Role::Admin, hash: sha(&tok) });
         }
@@ -153,6 +153,18 @@ pub fn error(status: StatusCode, msg: &str) -> Response {
 }
 
 /// Middleware: ACL → rate limit → authentication → role check.
+/// Control socket: whoever can open the socket file is an administrator.
+#[cfg(unix)]
+pub async fn guard_unix(ConnectInfo(peer): ConnectInfo<crate::UnixPeer>, mut req: Request, next: Next) -> Response {
+    let name = match (peer.uid, peer.pid) {
+        (Some(uid), Some(pid)) => format!("unix:uid={uid},pid={pid}"),
+        (Some(uid), None) => format!("unix:uid={uid}"),
+        _ => "unix".to_string(),
+    };
+    req.extensions_mut().insert(Caller { name, role: Role::Admin, ip: IpAddr::from([127, 0, 0, 1]) });
+    next.run(req).await
+}
+
 pub async fn guard(State(st): State<Arc<ApiState>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, mut req: Request, next: Next) -> Response {
     let ip = dns_policy::canonical_ip(peer.ip());
     let a = &st.auth;

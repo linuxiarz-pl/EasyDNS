@@ -8,14 +8,14 @@ resolver**, a **Forwarder** and any **Hybrid** combination of them – and comes
 
 > Migration from BIND: [docs/migration-from-bind.md](docs/migration-from-bind.md) · Feature status and gaps: [docs/spec-gaps.md](docs/spec-gaps.md)
 
-## Project status: 0.1.3 – beta
+## Project status: 0.1.4 – beta
 
 All DNS roles listed below are implemented and covered by automated
 tests (unit, integration with real servers on loopback, DNSSEC chains, DoT/DoH/DoQ/DoH3,
-API, CLI, robustness – 158 test cases, `cargo clippy -D warnings` clean). Version 0.1.2
+API, CLI, robustness – 161 test cases, `cargo clippy -D warnings` clean). Version 0.1.2
 runs in production in the author's network (hybrid node: own zones with DDNS, LAN
-resolver); the features added in 0.1.3 ([changelog](CHANGELOG.md)) are **beta**: covered by
-tests, not yet run in production. Before EasyDNS can be called production-ready (1.0), the
+resolver); the features added in 0.1.3 and 0.1.4 ([changelog](CHANGELOG.md)) are **beta**:
+covered by tests, not yet run in production. Before EasyDNS can be called production-ready (1.0), the
 items in [Production readiness](#production-readiness) must be completed. Until then use it:
 
 * in labs, staging and internal networks;
@@ -117,7 +117,8 @@ items in [Production readiness](#production-readiness) must be completed. Until 
   audit log, Grafana dashboard
 * `easydns` / `edns` CLI: run, check-config, status, zone create, zones, cache, upstreams,
   block lists, root hints, DNSSEC keys, **backup create/verify/restore**, completions, man page – works locally **without
-  generating or passing an API key** (local control token, API on `127.0.0.1:9953`)
+  generating or passing an API key or using a port** (control socket `data/control.sock`;
+  the TCP API on `127.0.0.1:9953` stays for the panel and scripts)
 * one directory for everything: `/etc/easydns` (config, `zones.d/`, `keys.d/`; data in
   `data/zones/primary/`, `data/zones/secondary/`, `data/zones/signed/`)
 * packages for Debian/Ubuntu, RHEL/Alma/Rocky and SUSE from
@@ -243,34 +244,49 @@ Every item of the previous roadmap except the API and benchmark items below – 
   ([performance.md](docs/performance.md#measured-easydns-013-vs-bind-918-on-the-same-machine));
   first interoperability runs with BIND ([testing.md](docs/testing.md))
 
-### 0.1.4 – verification and memory
+### Done in 0.1.4
 
-The goal of this release is evidence, plus the one measured weakness:
+* **control socket** for the CLI: `easydns status`, `reload`, `zones …` work over
+  `data/control.sock` – no TCP port, no token; access by file permissions (root and the
+  `easydns` group), every change audited with the caller's UID; `api: { tcp: false }`
+  closes the API port completely
+* **compact zone storage** – the gap to BIND measured in 0.1.3, closed for load time and
+  mostly for memory (same machine, one core):
 
-* memory of signed zones (now ~17× the zone file) and of very large zones, load time of
-  large zones – the gap to BIND measured in 0.1.3
-* run `scripts/bench-vs-bind.sh` and `bench-scenarios.sh` on 8+ cores (0.1.3 measured one
-  core against BIND 9.18) and against BIND 9.20
+  | | 0.1.3 | 0.1.4 | BIND 9.18 |
+  |---|---|---|---|
+  | two 10 000-record zones (one signed) | 141–153 MB | 65–77 MB | 52–53 MB |
+  | 1 M-record zone: load / memory | 10 s / 1.35–1.6 GB | 1.6 s / 350 MB | 1.1–2.6 s / 311 MB |
+  | 100 000 names signed (NSEC3): restart / memory | 4.9 s / 545 MB | 2.4 s / 220 MB | 2.0 s / 172 MB (pre-signed) |
+
+  Query throughput unchanged or better (1.0–1.5× BIND 9.18 per core, depending on the workload).
+
+### 0.1.5 – verification
+
+The goal of this release is evidence:
+
+* run `scripts/bench-vs-bind.sh` and `bench-scenarios.sh` on 8+ cores (0.1.3/0.1.4 measured
+  one core against BIND 9.18) and against BIND 9.20
 * remaining interoperability: Knot, BIND 9.20, BIND-signed zones served by an EasyDNS
   secondary, catalog zones with BIND as producer (0.1.3 covered EasyDNS → BIND transfers,
   catalog consumer, UPDATE forwarding to BIND, validation of BIND-signed zones)
 * validating resolver on the real Internet (DNSSEC test domains, broken chains, NSEC3 zones,
   RFC 8198 synthesis), `scripts/e2e.sh` against `dig`/`host`/`nslookup`
 * a 72-hour soak test and a `cargo fuzz` campaign (new parsers: QUIC framing, RPZ,
-  `named.conf`, `$GENERATE`, the fast path)
+  `named.conf`, `$GENERATE`, the fast path, the compact zone format)
 * fixes for whatever these find
 
-### 0.1.5 – API and operations
+### 0.1.6 – API and operations
 
 * API token management endpoints (create, rotate, revoke) instead of configuration edits
 * JWT or mTLS authentication, named users with roles, audit per user
-* UNIX socket for the local CLI (no TCP listener needed for administration)
 * hot change of listeners, TLS settings and cache size without a restart
 
 ### 0.1.x – completing partial features
 
-* **compact zone storage**: names and RRsets kept in wire format (or a trie) to bring memory
-  for very large zones from ~1.6 kB to ~300 B per record; 0.1.3 only made loading cheaper
+* the last memory gap for large zones (~10 % above BIND): one allocation per name instead of
+  one per RRset; signing large zones in place instead of from a list of records (the first
+  signing of 100 000 names peaks at ~260 MB)
 * RPZ `NSDNAME` and `NSIP` triggers (need resolver hooks per delegation)
 * catalog zone properties (`group`, `coo` change of ownership) – members are provisioned
   with one template today

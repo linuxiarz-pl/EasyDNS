@@ -1,9 +1,46 @@
 # Performance: EasyDNS vs BIND 9 (estimates and measurements)
 
-> The first section has **measurements of both servers on the same machine** (0.1.3,
-> one server core). Everything after it is older material: single EasyDNS measurements
+> The first two sections have **measurements of both servers on the same machine**
+> (0.1.4 and 0.1.3, one server core). Everything after it is older material: single EasyDNS measurements
 > and estimates derived from ISC's published Perflab results. Measure on your own hardware
 > before sizing production (see "How to measure").
+
+## Measured: EasyDNS 0.1.4 vs BIND 9.18 – compact zone storage
+
+Same machine and method as the 0.1.3 measurements below (`scripts/bench-scenarios.sh
+--cores 1 --duration 15`, one run, plus the 100 000-name signed zone measured by hand).
+0.1.4 keeps RRsets in wire format and builds zones record by record.
+
+| Scenario | BIND 9.18 | EasyDNS 0.1.3 | EasyDNS 0.1.4 |
+|---|---|---|---|
+| Authoritative mix, 10 000 records (saturation) | 213 k QPS | 270–302 k QPS | 324 k QPS |
+| Unique non-existent names | 183 k QPS | 173–190 k QPS | 189 k QPS |
+| Signed zone, DO=1 | 108 k QPS | 124–143 k QPS | 152 k QPS |
+| Forwarder, cache hits | 227 k QPS | 296–349 k QPS | 349 k QPS |
+| Round trip, one query in flight | 33 µs | 33–36 µs | 32 µs |
+| Memory: two 10 000-record zones (one signed) | 52–53 MB | 141–153 MB | **65–77 MB** |
+| 1 M-record zone: load until first answer | 2.6 s (1.1–2.6 s over all runs) | 10 s | **1.6 s** |
+| 1 M-record zone: memory | 311 MB | 1.35–1.6 GB | **350 MB** |
+| 100 000 names, NSEC3-signed: start with the signed copy | 2.0 s (pre-signed file) | 4.9 s | **2.4 s** |
+| same: memory | 172 MB | 545 MB | **220 MB** |
+| same: first start, signing 100 000 names | – (signed offline) | 7.3 s / 268 MB | 7.0 s / 263 MB |
+
+What changed:
+
+* **Storage.** An RRset is kept as `[ttl][rdlength][rdata]…` with uncompressed names, plus
+  its RRSIGs in the same form; the owner name is the node key. An A record takes 10 bytes
+  instead of ~300 (`Record` with its own owner name and an enum of all RDATA types).
+  Records are rebuilt only for the RRsets an answer needs – the measurements show no cost
+  for query throughput.
+* **Loading.** The zone file is tokenised lazily, common types are read directly (the
+  generic parser kept every record in a map sorted by name – 25 % of the load time), records
+  go to the zone one by one, and `easydns run` no longer parses every zone twice.
+* **Signed zones.** Signing works from one copy of the zone, a restart compares the
+  persisted signed zone with the source RRset by RRset in wire form, and periodic checks scan
+  the zone without copying it.
+
+Remaining gap: 10–30 % more memory than BIND for large zones (one allocation per RRset,
+hash map per name), and signing a large zone needs ~20 % more memory than serving it.
 
 ## Measured: EasyDNS 0.1.3 vs BIND 9.18 on the same machine
 
@@ -42,9 +79,8 @@ How to read it:
   `server.max_inflight`.
 * **Memory and loading of large or signed zones are EasyDNS's weak point.** A signed zone
   takes about 17× the size of its zone file in memory (10 000 records signed with NSEC3:
-  ~90 MB); a million-record zone needs ~1.6 kB per record and 10 s to load. Compact zone
-  storage is planned (README roadmap); until then size memory for it, or keep very large
-  zones on BIND/Knot and use EasyDNS for the rest.
+  ~90 MB); a million-record zone needs ~1.6 kB per record and 10 s to load. **Fixed in
+  0.1.4** (compact zone storage, section above).
 * **Limits of this test**: one server core, a VM, loopback (no NIC, no interrupts on
   other cores), BIND **9.18** (9.20 is 4–7 % faster for authoritative traffic according to
   ISC), dnsperf sharing the host. Scaling to 8+ cores was not measured – run
@@ -225,8 +261,7 @@ Done: SO_REUSEPORT socket group, sharded cache and rate limiter, query coalescin
 (round 1); encoded-answer cache with UDP fast path, batched UDP on Linux, resolver
 prefetch (round 2); cache-miss fast path, chunked zone loading, RFC 8198 (round 3).
 
-1. Memory of signed and large zones (17× the zone file for signed zones, ~1.6 kB per
-   record for large ones) and load time of large zones – the measured gap to BIND.
+1. The rest of the memory gap for large zones (0.1.4: 10–30 % above BIND).
 2. Measure on 8–32 cores with `scripts/bench-vs-bind.sh` and update the tables above.
 3. Fuzz the fast path (`fuzz/`) as part of the 0.1.4 campaign.
 4. Resolver: coalescing of internal lookups (NS addresses, DNSKEY/DS).

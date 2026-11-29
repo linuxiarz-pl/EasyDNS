@@ -1,9 +1,21 @@
 # REST API (`/api/v1`)
 
-Bearer tokens (`Authorization: Bearer <token>`); roles: `admin` (all) and `read-only` (GET).
-Default listener: `127.0.0.1:9953`. The server creates a local admin token in
-`<data_dir>/control.token` (0640, `api.local_token`), used automatically by the `easydns`
-CLI; define `api.tokens` for remote tools and automation.
+Two ways in, the same endpoints:
+
+* **Control socket** `<data_dir>/control.sock` (`api.socket`, mode 0660). No token: whoever
+  can open the socket file – root and members of the `easydns` group – acts as admin, and
+  the audit log records the caller's UID and PID (`unix:uid=0,pid=4711`). The `easydns` CLI
+  uses it automatically.
+* **TCP** `127.0.0.1:9953` (`api.tcp`, `api.listen`) for the web panel, scripts and remote
+  access: bearer tokens (`Authorization: Bearer <token>`), roles `admin` (all) and
+  `read-only` (GET), client ACL and rate limit. The server creates a local admin token in
+  `<data_dir>/control.token` (0640, `api.local_token`) while TCP is enabled; define
+  `api.tokens` for remote tools and automation. `api: { tcp: false }` leaves only the socket.
+
+```bash
+sudo curl --unix-socket /etc/easydns/data/control.sock http://localhost/api/v1/status
+```
+
 Errors: `{"error": {"status": 403, "message": "..."}}`. Machine-readable description:
 `GET /api/v1/openapi.json`.
 
@@ -32,6 +44,9 @@ stable hashes of (name, type, data). Changes made via the API persist in the zon
 and in `<data_dir>/api-overlay.yaml`.
 
 ```bash
+# over the socket: no token
+sudo curl -s --unix-socket /etc/easydns/data/control.sock http://localhost/api/v1/zones
+# over TCP: a token
 T=$(sudo cat /etc/easydns/data/control.token)     # or a token from api.tokens
 curl -H "Authorization: Bearer $T" localhost:9953/api/v1/zones
 curl -X POST -H "Authorization: Bearer $T" -H 'Content-Type: application/json' \

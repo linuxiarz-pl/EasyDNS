@@ -19,7 +19,8 @@ Validate offline: `easydns check-config -c config.yaml` or `econf check config.y
 | `/etc/easydns/data/zones/secondary/` | copies of secondary zones (+ `.meta.json`) – recreated by a transfer | easydns |
 | `/etc/easydns/data/zones/signed/` | signed versions of DNSSEC zones – recreated by signing | easydns |
 | `/etc/easydns/data/journal/` | IXFR journals | easydns |
-| `/etc/easydns/data/control.token` | local admin token for the CLI | easydns 0640 |
+| `/etc/easydns/data/control.sock` | control socket for the CLI (no token; 0.1.4) | easydns 0660 |
+| `/etc/easydns/data/control.token` | local admin token for the TCP API (only while `api.tcp` is on) | easydns 0640 |
 | `/etc/easydns/data/audit.log`, `api-overlay.yaml`, `blocklists/` | audit trail, API changes, downloaded block lists | easydns |
 
 In short: `/etc/easydns/` is configuration you write, `data/zones/primary/` is zone data
@@ -109,11 +110,13 @@ TSIG keys are **optional** everywhere: zone transfers, NOTIFY and dynamic update
 authorised by IP address alone (see [zone-transfer-variants.md](zone-transfer-variants.md)
 and [primary.md](primary.md#dynamic-updates-rfc-2136)).
 
-The local API token (`api.local_token`, default on) is created by the server in
-`<data_dir>/control.token` with mode 0640; the `easydns` CLI reads it automatically, so
-`easydns status`, `easydns reload` etc. work right after installation for root and members
-of the `easydns` group, without generating or passing a key. Set `local_token: false` to
-require explicit tokens only.
+Local administration goes through the **control socket** `<data_dir>/control.sock`
+(`api.socket`, mode 0660): `easydns status`, `easydns reload` etc. work right after
+installation for root and members of the `easydns` group, without a port, a token or a
+key – the file permissions are the access control, and the audit log names the caller's
+UID. The TCP API (`api.tcp`, default on, `127.0.0.1:9953`) stays for the web panel and
+scripts; for it the server creates a local token in `<data_dir>/control.token` (0640,
+`api.local_token`). A server that only needs the CLI can run with `api: { tcp: false }`.
 
 ## Sections (defaults in brackets)
 
@@ -185,7 +188,7 @@ rate_limit: { enabled: true, per_client_qps: 200, burst: 400, global_qps: 0, sli
               responses: { enabled: false, responses_per_second: 10, window: 15, slip: 2 } }  # response RRL, see policy.md
 tls: { cert_file, key_file, dot_listen: [], doh_listen: [], doh_plaintext_behind_proxy: false,
        doq_listen: [], doh3_listen: [] }   # DoQ/DoH3 are UDP; certificate files re-read within 60 s of a change
-api: { enabled: true, listen: 127.0.0.1:9953, auth_required: true, local_token: true, tokens: [], allowed_clients: [loopback], requests_per_minute: 600 }
+api: { enabled: true, socket: control.sock, tcp: true, listen: 127.0.0.1:9953, auth_required: true, local_token: true, tokens: [], allowed_clients: [loopback], requests_per_minute: 600 }
 metrics: { enabled: true, listen: 127.0.0.1:9090 }
 ```
 
