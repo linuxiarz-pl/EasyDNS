@@ -1,9 +1,9 @@
-//! DNSSEC validation (RFC 4035 §5) for the iterative resolver.
+//! DNSSEC validation (RFC 4035 section 5) for the iterative resolver.
 //!
 //! The chain of trust is built top-down from the trust anchors (by default the IANA root
-//! KSKs 20326 and 38696): DNSKEY(root) → DS(child) signed by parent → DNSKEY(child)
-//! matching a DS and self-signed → RRSIGs over answer RRsets. Missing DS proven by signed
-//! NSEC/NSEC3 → insecure. Anything else that fails → bogus (SERVFAIL unless CD=1).
+//! KSKs 20326 and 38696): DNSKEY(root) -> DS(child) signed by parent -> DNSKEY(child)
+//! matching a DS and self-signed -> RRSIGs over answer RRsets. Missing DS proven by signed
+//! NSEC/NSEC3 -> insecure. Anything else that fails -> bogus (SERVFAIL unless CD=1).
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -180,7 +180,7 @@ impl Validator {
         let ds_rd: Vec<_> =
             ds.iter().filter_map(ds_of).filter(|d| algorithm_supported(d.algorithm()) && d.digest_type().is_supported()).cloned().collect();
         if ds_rd.is_empty() {
-            return KeyState::Insecure; // RFC 4035 §5.2: unsupported algorithms → insecure
+            return KeyState::Insecure; // RFC 4035 section 5.2: unsupported algorithms -> insecure
         }
         let Some(ka) = dnskey_answer else { return KeyState::Bogus("no DNSKEY answer".into()) };
         let keys: Vec<Record> =

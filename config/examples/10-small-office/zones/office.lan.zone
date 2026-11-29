@@ -1,0 +1,11 @@
+$ORIGIN office.lan.
+$TTL 300
+@          IN SOA ns hostmaster 2026112901 3600 600 86400 60
+           IN NS  ns
+ns         IN A   192.168.10.2
+router     IN A   192.168.10.1
+nas        IN A   192.168.10.20
+nas        IN AAAA fd10::20
+printer    IN A   192.168.10.30
+wiki       IN CNAME nas
+_ipp._tcp  IN SRV 0 0 631 printer

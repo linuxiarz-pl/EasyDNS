@@ -9,7 +9,7 @@ zones:
     notify: ["192.168.1.20:53"]           # send NOTIFY after every change
 resolution: { default: refuse }
 
-# Optional – also require a TSIG key for transfers:
+# Optional - also require a TSIG key for transfers:
 # keys:
 #   - { name: xfr-key, algorithm: hmac-sha256, secret: "file:/etc/easydns/keys/xfr-key.secret" }
 # and in the zone:

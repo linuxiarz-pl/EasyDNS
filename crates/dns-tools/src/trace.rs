@@ -1,4 +1,4 @@
-//! `etrace` / `easytrace` – follow delegations from the root (dig +trace).
+//! `etrace` / `easytrace` - follow delegations from the root (dig +trace).
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +10,7 @@ use serde_json::json;
 use crate::common::*;
 
 #[derive(Parser, Debug)]
-#[command(name = "etrace", version = VERSION, about = "EasyTrace – trace the delegation path root → TLD → authoritative")]
+#[command(name = "etrace", version = VERSION, about = "EasyTrace - trace the delegation path root -> TLD -> authoritative")]
 pub struct Args {
     pub name: String,
     #[arg(default_value = "A")]

@@ -1,11 +1,11 @@
 //! `easydns backup create | verify | restore`.
 //!
 //! A backup is a gzip-compressed tar archive with `MANIFEST.json` first, then
-//! `config/…` (the directory of the configuration file: config, includes, TSIG keys, TLS
-//! files kept there) and `data/…` (the data directory, when it is outside the config
+//! `config/...` (the directory of the configuration file: config, includes, TSIG keys, TLS
+//! files kept there) and `data/...` (the data directory, when it is outside the config
 //! directory): zone files, journals, DNSSEC keys, API overlay, downloaded block lists.
 //! Left out: the cache snapshot, the local control token, temporary files and older
-//! backups. Archives are written with mode 0600 – they contain private keys.
+//! backups. Archives are written with mode 0600 - they contain private keys.
 //!
 //! Restore checks everything before touching the installation: only regular files and
 //! directories, no absolute paths or `..`, sizes and SHA-256 sums match the manifest,

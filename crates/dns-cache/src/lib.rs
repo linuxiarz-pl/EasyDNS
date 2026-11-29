@@ -3,14 +3,14 @@
 //! * Keys are namespaced (`ns`): each resolution route (recursion, each forward zone)
 //!   has its own namespace, so data from a private forwarder never answers a
 //!   recursive lookup and vice versa. Authoritative data is never cached here.
-//! * Entries hold the full answer for (name, type, DO-bit) – the CNAME chain, or the
-//!   negative proof (SOA) – plus infrastructure RRsets (NS, glue) used by the resolver.
+//! * Entries hold the full answer for (name, type, DO-bit) - the CNAME chain, or the
+//!   negative proof (SOA) - plus infrastructure RRsets (NS, glue) used by the resolver.
 //! * TTLs are clamped to `[min_ttl, max_ttl]`, negative TTLs to `max_negative_ttl`
 //!   (RFC 2308) and are never extended, except via explicit `serve_stale` (RFC 8767).
-//! * Ranking (RFC 2181 §5.4.1): glue/additional data never replaces answer data.
+//! * Ranking (RFC 2181 section 5.4.1): glue/additional data never replaces answer data.
 //! * Concurrency: the cache is split into [`SHARDS`] independently locked LRU shards
 //!   (chosen by key hash), and each lock is held only to touch the LRU list and clone
-//!   an `Arc` – records are copied and TTL-adjusted after the lock is released. This
+//!   an `Arc` - records are copied and TTL-adjusted after the lock is released. This
 //!   removes the single global lock that serialised every lookup on many-core hosts.
 //!   LRU order is per shard, i.e. approximately global; total capacity is unchanged.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
@@ -203,7 +203,7 @@ impl Cache {
 
     /// Prefetch: `true` (once per entry) when a popular entry is about to expire and should
     /// be refreshed in the background, so clients never wait for its re-resolution.
-    /// Conditions: original TTL ≥ 20 s, at least 2 hits, and less than 10 % of the TTL
+    /// Conditions: original TTL >= 20 s, at least 2 hits, and less than 10 % of the TTL
     /// (at least 2 s) left. Does not change LRU order.
     pub fn prefetch_due(&self, key: &Key) -> bool {
         if !self.enabled || !self.prefetch {
@@ -273,7 +273,7 @@ impl Cache {
         let ttl = match a.rcode {
             ResponseCode::NoError if !a.answers.is_empty() => self.clamp(a.answers.iter().map(|r| r.ttl).min().unwrap_or(0)),
             ResponseCode::NoError | ResponseCode::NXDomain => {
-                // RFC 2308 §5: negative TTL = min(SOA TTL, SOA MINIMUM); no SOA → don't cache
+                // RFC 2308 section 5: negative TTL = min(SOA TTL, SOA MINIMUM); no SOA -> don't cache
                 let soa = a.authority.iter().find_map(|r| match &r.data {
                     dns_core::proto::rr::RData::SOA(s) => Some(r.ttl.min(s.minimum)),
                     _ => None,

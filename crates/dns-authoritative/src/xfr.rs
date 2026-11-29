@@ -25,7 +25,7 @@ pub fn chunk(req: &Message, records: Vec<Record>) -> Vec<Message> {
         let rs = r.to_bytes().map(|b| b.len()).unwrap_or(512);
         if size + rs > MESSAGE_BUDGET && !cur.answers.is_empty() {
             out.push(std::mem::replace(&mut cur, new_response(req)));
-            cur.queries.clear(); // question only in the first message (RFC 5936 §2.2)
+            cur.queries.clear(); // question only in the first message (RFC 5936 section 2.2)
             size = 64;
         }
         size += rs;

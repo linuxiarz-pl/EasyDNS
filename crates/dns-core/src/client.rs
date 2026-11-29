@@ -91,7 +91,7 @@ pub async fn query(server: SocketAddr, name: &Name, rtype: RecordType, opts: &Qu
 }
 
 /// Send a prepared message (signing it with TSIG if configured), with retries and
-/// automatic UDP→TCP fallback on truncation.
+/// automatic UDP->TCP fallback on truncation.
 pub async fn exchange(server: SocketAddr, mut msg: Message, opts: &QueryOptions) -> CoreResult<Exchange> {
     let req_mac = match &opts.tsig {
         Some(k) => Some(k.sign_request(&mut msg)?),

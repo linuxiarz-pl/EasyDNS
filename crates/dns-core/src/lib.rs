@@ -5,7 +5,7 @@
 //! * RFC 1982 serial number arithmetic ([`serial`]),
 //! * BIND-style zone file parsing and emitting ([`zonefile`]),
 //! * TSIG (RFC 8945) signing and verification helpers ([`tsig`]),
-//! * an async DNS client with UDP→TCP fallback and zone-transfer streaming ([`client`]),
+//! * an async DNS client with UDP->TCP fallback and zone-transfer streaming ([`client`]),
 //! * name normalisation helpers ([`names`]) and wire helpers ([`wire`]).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
@@ -39,7 +39,7 @@ pub mod tls;
 pub mod tls_pool;
 
 /// Make command-line programs behave like classic Unix tools when their output pipe is
-/// closed early (`easydns … | head`): exit quietly with status 141 (128 + SIGPIPE)
+/// closed early (`easydns ... | head`): exit quietly with status 141 (128 + SIGPIPE)
 /// instead of printing a panic. Safe Rust cannot restore the default SIGPIPE action, so
 /// the panic raised by `println!` on EPIPE is recognised in a panic hook.
 pub fn quiet_broken_pipe() {

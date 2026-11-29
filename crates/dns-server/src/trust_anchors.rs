@@ -9,7 +9,7 @@ use dns_recursive::validator::{Anchor, Validator};
 use crate::runtime::Shared;
 
 /// Checked this often; a zone is refreshed when half its DNSKEY TTL has passed
-/// (between 1 hour and 15 days, RFC 5011 §2.3).
+/// (between 1 hour and 15 days, RFC 5011 section 2.3).
 pub const TICK: Duration = Duration::from_secs(3600);
 
 fn now() -> u64 {

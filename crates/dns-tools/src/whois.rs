@@ -1,4 +1,4 @@
-//! `ewhois` / `easywhois` – RDAP (preferred) and WHOIS lookups.
+//! `ewhois` / `easywhois` - RDAP (preferred) and WHOIS lookups.
 //!
 //! This is a separate component from the DNS engine: RDAP uses the IANA bootstrap
 //! registry over HTTPS; classic WHOIS (TCP/43) is used with `--whois` or as fallback.
@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::common::*;
 
 #[derive(Parser, Debug)]
-#[command(name = "ewhois", version = VERSION, about = "EasyWhois – RDAP/WHOIS lookups for domains and IP addresses")]
+#[command(name = "ewhois", version = VERSION, about = "EasyWhois - RDAP/WHOIS lookups for domains and IP addresses")]
 pub struct Args {
     pub query: String,
     /// Use classic WHOIS (port 43) instead of RDAP

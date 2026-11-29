@@ -2,7 +2,7 @@
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::Record;
 
-/// DNSSEC validation state (RFC 4035 §4.3).
+/// DNSSEC validation state (RFC 4035 section 4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Security {

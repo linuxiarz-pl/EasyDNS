@@ -2,7 +2,7 @@
 //!
 //! * strategies: round-robin, fastest (EWMA RTT), failover, random, priority,
 //! * circuit breaker: after 3 consecutive failures an upstream is skipped for an
-//!   exponentially growing period (30 s … 5 min); health checks close it again,
+//!   exponentially growing period (30 s ... 5 min); health checks close it again,
 //! * SERVFAIL/REFUSED/timeouts count as failures and the next upstream is tried,
 //! * transports: UDP (TCP fallback), TCP, DoT (pooled persistent connections),
 //!   DoH (POST over a persistent, multiplexed HTTP/2 connection; HTTP/1.1 fallback).

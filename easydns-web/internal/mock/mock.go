@@ -170,7 +170,7 @@ func (b *Backend) Blocklists(context.Context) ([]api.Blocklist, error) {
 
 func (b *Backend) Views(context.Context) ([]api.View, error) {
 	return []api.View{
-		{Name: "internal", Clients: []string{"10.0.0.0/8", "192.168.0.0/16"}, Zones: 4, Recursion: true, Forwarders: []string{"corp.example. → 198.51.100.53 (dot)"}},
+		{Name: "internal", Clients: []string{"10.0.0.0/8", "192.168.0.0/16"}, Zones: 4, Recursion: true, Forwarders: []string{"corp.example. -> 198.51.100.53 (dot)"}},
 		{Name: "external", Clients: []string{"any"}, Zones: 5, Recursion: false},
 	}, nil
 }

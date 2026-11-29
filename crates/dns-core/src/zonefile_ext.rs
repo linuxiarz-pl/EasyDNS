@@ -112,7 +112,7 @@ fn absolute(s: &str, origin: &Name) -> CoreResult<Name> {
     if s == "@" {
         return Ok(origin.clone());
     }
-    let n = Name::from_ascii(s).map_err(|e| CoreError::ZoneFile(format!("bad name '{s}': {e}")))?;
+    let n = crate::names::from_ascii_lenient(s).map_err(|e| CoreError::ZoneFile(format!("bad name '{s}': {e}")))?;
     if s.ends_with('.') { Ok(n) } else { n.append_domain(origin).map_err(|e| CoreError::ZoneFile(e.to_string())) }
 }
 
@@ -129,6 +129,18 @@ fn fast(tu: &str, rd: &[String], origin: &Name) -> Option<RData> {
         ("CNAME", [n]) => name(n).map(|n| RData::CNAME(CNAME(n))),
         ("PTR", [n]) => name(n).map(|n| RData::PTR(PTR(n))),
         ("MX", [p, n]) => Some(RData::MX(MX::new(p.parse().ok()?, name(n)?))),
+        ("SOA", [m, r, serial, refresh, retry, expire, minimum]) => {
+            let t = |s: &str| crate::proto::serialize::txt::parse_ttl(s).ok();
+            Some(RData::SOA(hickory_proto::rr::rdata::SOA::new(
+                name(m)?,
+                name(r)?,
+                serial.parse().ok()?,
+                i32::try_from(t(refresh)?).ok()?,
+                i32::try_from(t(retry)?).ok()?,
+                i32::try_from(t(expire)?).ok()?,
+                t(minimum)?,
+            )))
+        }
         ("SRV", [p, w, port, n]) => Some(RData::SRV(SRV::new(p.parse().ok()?, w.parse().ok()?, port.parse().ok()?, name(n)?))),
         ("TXT", toks) if !toks.is_empty() => {
             let mut v = Vec::with_capacity(toks.len());

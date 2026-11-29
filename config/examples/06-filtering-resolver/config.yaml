@@ -1,0 +1,56 @@
+# Example 06 - validating, filtering resolver for a network
+#
+# * full recursion from the root with DNSSEC validation, RFC 5011 trust anchor updates
+#   and aggressive use of validated NSEC/NSEC3 (RFC 8198)
+# * block lists downloaded by the server every 6 hours (no cron/timer needed)
+# * a local response policy zone (RPZ) plus a threat feed transferred from a provider
+# * different rules per subnet: the kids' network gets more lists and NODATA answers,
+#   the admin workstation is exempt
+# * response rate limiting against reflection attacks, persistent cache across restarts
+#
+# Test:  easydig ads.example @127.0.0.1         (blocked: NXDOMAIN)
+#        ednssec www.isc.org A                  (chain of trust, "secure")
+#        easydns blocklists status
+server: { mode: recursive, listen: ["0.0.0.0:53", "[::]:53"], data_dir: /etc/easydns/data }
+recursion:
+  enabled: true
+  allowed_clients: ["192.168.0.0/16", "10.0.0.0/8", "fd00::/8", "127.0.0.1/32", "::1/128"]
+  dnssec_validation: true
+  rfc5011: true
+  aggressive_nsec: true
+  qname_minimization: true
+resolution: { default: recursive }
+cache:
+  max_entries: 200000
+  serve_stale: true                       # answer from expired data if the authorities fail
+  prefetch: true
+  persist: true                           # <data_dir>/cache.snapshot, also written at shutdown
+  persist_interval: 10m
+rate_limit:
+  per_client_qps: 200
+  burst: 400
+  responses: { enabled: true, responses_per_second: 10, window: 15, slip: 2 }
+policy:
+  block_action: nxdomain
+  update_interval: 6h                     # built-in downloader for the `url:` lists
+  block_types: [ANY]                      # ANY queries are answered with the block action
+  blocklists:
+    - { name: ads,      url: "https://lists.example/ads.txt", category: ads }
+    - { name: malware,  url: "https://lists.example/malware.txt", category: security, update_interval: 1h }
+    - { name: adult,    url: "https://lists.example/adult.txt", category: adult }
+    - { name: local,    file: lists/local-block.txt }
+  allowlist: ["login.example.com"]
+  client_policies:                        # first match wins; clients outside get all lists
+    - { name: admin, clients: ["192.168.1.10/32"], exempt: true }
+    - { name: kids,  clients: ["192.168.50.0/24"], blocklists: [ads, malware, adult, local], action: nodata }
+    - { name: lan,   clients: ["192.168.0.0/16", "fd00::/8"], blocklists: [ads, malware, local] }
+  rpz:
+    - { zone: rpz.local }                             # our own rules (zone file below)
+    - { zone: threats.rpz.example, policy: nxdomain } # provider feed, every action forced to NXDOMAIN
+zones:
+  - name: rpz.local
+    type: primary
+    file: zones/primary/rpz.local.zone
+  - name: threats.rpz.example
+    type: secondary
+    primaries: ["203.0.113.7:53"]           # the feed provider; add `transfer: { tsig_key: ... }`

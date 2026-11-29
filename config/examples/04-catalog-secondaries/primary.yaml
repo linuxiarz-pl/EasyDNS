@@ -1,0 +1,38 @@
+# Example 04a - primary that provisions its secondaries through a catalog zone (RFC 9432)
+#
+# Every zone with `catalog_member: catalog.example` is listed in the generated catalog.
+# Secondaries (EasyDNS with `catalog: consumer`, BIND 9.18+ `catalog-zones`, Knot) add and
+# remove those zones by themselves - adding a zone here and reloading is all it takes.
+# Transfers are signed with TSIG (BIND key file in keys.d/, included as is).
+#
+# keys.d/xfr-key.conf holds an EXAMPLE secret - create your own:
+#   tsig-keygen -a hmac-sha256 xfr-key > /etc/easydns/keys.d/xfr-key.conf
+include: ["keys.d/*.conf"]
+acls:
+  secondaries: ["192.0.2.53/32", "198.51.100.53/32", "2001:db8:53::53/128"]
+server: { mode: primary, listen: ["0.0.0.0:53", "[::]:53"], data_dir: /etc/easydns/data }
+resolution: { default: refuse }
+zones:
+  - name: catalog.example
+    type: primary
+    catalog: producer                     # generated: <data_dir>/zones/catalog/catalog.example.zone
+    transfer_acl: ["acl:secondaries"]
+    transfer_tsig_key: xfr-key
+    notify: ["192.0.2.53:53", "198.51.100.53:53"]
+    notify_tsig_key: xfr-key
+  - name: example.com
+    type: primary
+    file: zones/primary/example.com.zone
+    catalog_member: catalog.example
+    transfer_acl: ["acl:secondaries"]
+    transfer_tsig_key: xfr-key
+    notify: ["192.0.2.53:53", "198.51.100.53:53"]
+    notify_tsig_key: xfr-key
+  - name: example.net
+    type: primary
+    file: zones/primary/example.net.zone
+    catalog_member: catalog.example
+    transfer_acl: ["acl:secondaries"]
+    transfer_tsig_key: xfr-key
+    notify: ["192.0.2.53:53", "198.51.100.53:53"]
+    notify_tsig_key: xfr-key

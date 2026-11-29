@@ -1,4 +1,4 @@
-//! `ezone` / `easyzone` – zone file validation (named-checkzone).
+//! `ezone` / `easyzone` - zone file validation (named-checkzone).
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use crate::common::*;
 
 #[derive(Parser, Debug)]
-#[command(name = "ezone", version = VERSION, about = "EasyZone – validate zone files")]
+#[command(name = "ezone", version = VERSION, about = "EasyZone - validate zone files")]
 pub struct Args {
     #[command(subcommand)]
     pub cmd: Cmd,

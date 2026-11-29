@@ -2,10 +2,10 @@
 //!
 //! NSEC and NSEC3 records from **validated** negative answers are kept per zone together
 //! with the zone's signed SOA. A later query for a name they prove absent (NXDOMAIN, or
-//! NODATA for the type) is answered from them without asking the authoritative servers –
+//! NODATA for the type) is answered from them without asking the authoritative servers -
 //! which also takes the load of random-subdomain floods off the authorities. The proof is
 //! checked again with the same code that validates answers; nothing is synthesised beyond
-//! the records' TTLs. NSEC3 opt-out spans are never used (RFC 8198 §5.2) and wildcard
+//! the records' TTLs. NSEC3 opt-out spans are never used (RFC 8198 section 5.2) and wildcard
 //! expansions are not synthesised (the zone is asked).
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
@@ -86,7 +86,7 @@ impl AggressiveCache {
             if !set.iter().any(|x| x.record_type() == RecordType::RRSIG) {
                 continue;
             }
-            // RFC 8198 §5.4: TTL = min(record TTL, SOA minimum)
+            // RFC 8198 section 5.4: TTL = min(record TTL, SOA minimum)
             let until = now + Duration::from_secs(u64::from(ttl_of(&set).min(soa_min)));
             let owner = r.name.to_lowercase();
             if r.record_type() == RecordType::NSEC {

@@ -1,4 +1,4 @@
-//! `edoh` / `easydoh` – DNS-over-HTTPS diagnostics (RFC 8484 GET/POST).
+//! `edoh` / `easydoh` - DNS-over-HTTPS diagnostics (RFC 8484 GET/POST).
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ use serde_json::json;
 use crate::common::*;
 
 #[derive(Parser, Debug)]
-#[command(name = "edoh", version = VERSION, about = "EasyDoH – test a DNS-over-HTTPS endpoint")]
+#[command(name = "edoh", version = VERSION, about = "EasyDoH - test a DNS-over-HTTPS endpoint")]
 pub struct Args {
     /// URL, e.g. https://1.1.1.1/dns-query or https://127.0.0.1:8443/dns-query
     pub url: String,
@@ -143,7 +143,7 @@ pub async fn run(a: Args) -> ExitCode {
                     info.protocol,
                     info.cipher_suite,
                     info.alpn,
-                    if a.insecure { " — NOT VERIFIED" } else { ", certificate verified" }
+                    if a.insecure { " - NOT VERIFIED" } else { ", certificate verified" }
                 );
                 println!(";; connect {:.1} ms, handshake {:.1} ms, total {total:.1} ms", info.connect_ms, info.handshake_ms);
                 match &m {

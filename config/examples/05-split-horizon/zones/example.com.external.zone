@@ -1,0 +1,11 @@
+; example.com as seen from the Internet (views "guests" and "external")
+$ORIGIN example.com.
+$TTL 3600
+@          IN SOA ns1 hostmaster 2026112901 3600 600 1209600 300
+           IN NS  ns1
+           IN NS  ns2.example.net.
+@          IN A   192.0.2.10
+ns1        IN A   192.0.2.1
+www        IN A   192.0.2.10
+mail       IN A   192.0.2.25
+@          IN MX  10 mail

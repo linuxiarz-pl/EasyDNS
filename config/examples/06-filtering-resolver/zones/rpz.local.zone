@@ -1,0 +1,22 @@
+; Local response policy zone. Owner names are the names (or addresses) to act on.
+$ORIGIN rpz.local.
+$TTL 60
+@                          IN SOA localhost. hostmaster.localhost. 2026112901 3600 600 86400 60
+                           IN NS  localhost.
+; NXDOMAIN for a name and everything below it
+tracker.example            IN CNAME .
+*.tracker.example          IN CNAME .
+; NODATA (the name exists, but has no data)
+telemetry.example          IN CNAME *.
+; walled garden: answer with our own address
+blocked-shop.example       IN A     192.168.1.80
+; never filter this name (no further RPZ or block-list checks)
+login.example.com          IN CNAME rpz-passthru.
+; drop the query silently / force TCP
+flood.example              IN CNAME rpz-drop.
+; answers containing 198.51.100.66 (any name) become NXDOMAIN (response-IP trigger)
+32.66.100.51.198.rpz-ip    IN CNAME .
+; the whole 2001:db8:bad::/48 in answers -> NODATA
+48.zz.bad.db8.2001.rpz-ip  IN CNAME *.
+; a client network that gets no answers at all (client-IP trigger)
+24.0.113.0.203.rpz-client-ip IN CNAME rpz-drop.

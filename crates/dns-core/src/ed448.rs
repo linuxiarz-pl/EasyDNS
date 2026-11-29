@@ -69,7 +69,7 @@ mod tests {
     use super::*;
     use hickory_proto::dnssec::PublicKey;
 
-    /// RFC 8032 §7.4, "1 octet" test vector.
+    /// RFC 8032 section 7.4, "1 octet" test vector.
     #[test]
     fn rfc8032_vector() {
         let h = |s: &str| data_encoding::HEXLOWER.decode(s.as_bytes()).unwrap();

@@ -4,11 +4,11 @@ EasyDNS speaks encrypted DNS in both directions:
 
 | Direction | DNS-over-TLS (RFC 7858) | DNS-over-HTTPS (RFC 8484) |
 |---|---|---|
-| **Server** – your clients → EasyDNS | port 853, ALPN `dot`, many queries per connection (RFC 7766) | GET and POST on `/dns-query`, **HTTP/2** (multiplexed) and HTTP/1.1 (keep-alive), ALPN `h2`, `http/1.1` |
-| **Client** – EasyDNS → upstream resolvers | pool of persistent connections per upstream | one persistent **HTTP/2** connection per upstream carrying all concurrent queries; HTTP/1.1 fallback |
+| **Server** - your clients -> EasyDNS | port 853, ALPN `dot`, many queries per connection (RFC 7766) | GET and POST on `/dns-query`, **HTTP/2** (multiplexed) and HTTP/1.1 (keep-alive), ALPN `h2`, `http/1.1` |
+| **Client** - EasyDNS -> upstream resolvers | pool of persistent connections per upstream | one persistent **HTTP/2** connection per upstream carrying all concurrent queries; HTTP/1.1 fallback |
 
 DNS over QUIC (RFC 9250, ALPN `doq`, UDP 853) and DNS over HTTP/3 (ALPN `h3`, UDP 443) are
-supported in both directions too – see [section 4](#4-dns-over-quic-and-http3).
+supported in both directions too - see [section 4](#4-dns-over-quic-and-http3).
 
 TLS is rustls (TLS 1.2/1.3, no legacy ciphers). Server certificates are reloaded
 automatically within 60 s after the files change (Let's Encrypt renewals need no
@@ -52,10 +52,10 @@ connections, `server.max_tcp_connections` connections in total.
 
 | Client | Setting |
 |---|---|
-| Android 9+ | Settings → Network → Private DNS → `dns.example.com` (DoT) |
-| Firefox | Settings → Privacy → DNS over HTTPS → Custom: `https://dns.example.com/dns-query` |
-| Chrome / Edge | Settings → Privacy and security → Use secure DNS → Custom: `https://dns.example.com/dns-query` |
-| Windows 11 | Settings → Network → DNS server assignment → DNS over HTTPS: Manual template `https://dns.example.com/dns-query` |
+| Android 9+ | Settings -> Network -> Private DNS -> `dns.example.com` (DoT) |
+| Firefox | Settings -> Privacy -> DNS over HTTPS -> Custom: `https://dns.example.com/dns-query` |
+| Chrome / Edge | Settings -> Privacy and security -> Use secure DNS -> Custom: `https://dns.example.com/dns-query` |
+| Windows 11 | Settings -> Network -> DNS server assignment -> DNS over HTTPS: Manual template `https://dns.example.com/dns-query` |
 | systemd-resolved | `DNS=192.0.2.53#dns.example.com` and `DNSOverTLS=yes` in `/etc/systemd/resolved.conf` |
 | iOS / macOS | a configuration profile with `DNSSettings` (`DNSProtocol` HTTPS or TLS, `ServerURL` / `ServerName`) |
 | Another EasyDNS | `upstreams.servers: ["tls://192.0.2.53#dns.example.com"]` |
@@ -71,7 +71,7 @@ edoh https://192.0.2.53/dns-query example.com --tls-name dns.example.com --metho
 
 ## 2. Secure forwarder (encrypted upstreams)
 
-Forward everything over DoT (nobody on the path – ISP, hotel Wi-Fi – sees or changes
+Forward everything over DoT (nobody on the path - ISP, hotel Wi-Fi - sees or changes
 your queries):
 
 ```yaml
@@ -94,7 +94,7 @@ upstreams:
 * `forward_zones` can mix transports, e.g. company zones over plain DNS inside the VPN and
   everything else over DoT.
 * Combine with `recursion` for `forwardthenrecursive` (encrypted first, own recursion as
-  fallback) – note that the fallback is unencrypted by nature of DNS recursion.
+  fallback) - note that the fallback is unencrypted by nature of DNS recursion.
 * DNSSEC: forwarded answers are passed through, not validated by EasyDNS itself; the
   public resolvers above validate DNSSEC, and the encrypted channel protects their answers
   on the way to you. (Own validation applies to `recursive` resolution.)
@@ -108,8 +108,8 @@ Measured on loopback (2 vCPU container, release build, sequential queries):
 | DoH HTTP/1.1, new connection per query | 0.46 ms |
 | DoH HTTP/2, persistent | 0.13 ms |
 
-Over a real network the saving per query is the TCP + TLS handshake, i.e. 2–3 round
-trips (e.g. 40–60 ms to a resolver 20 ms away).
+Over a real network the saving per query is the TCP + TLS handshake, i.e. 2-3 round
+trips (e.g. 40-60 ms to a resolver 20 ms away).
 
 ## 3. Port overview
 
@@ -137,9 +137,9 @@ tls:
   connections count against `server.max_tcp_connections`; 100 concurrent streams per
   connection; a query must arrive within 10 s; idle timeout `server.tcp_idle_timeout`
   (minimum 30 s).
-* Security: QUIC address validation and the 3× anti-amplification limit apply, 0-RTT is
+* Security: QUIC address validation and the 3x anti-amplification limit apply, 0-RTT is
   disabled (no replayed queries), a DoQ query with a non-zero message ID closes the
-  connection with `DOQ_PROTOCOL_ERROR` (RFC 9250 §4.2.1). Zone transfers over DoQ are
+  connection with `DOQ_PROTOCOL_ERROR` (RFC 9250 section 4.2.1). Zone transfers over DoQ are
   allowed for clients permitted by `allow_transfer` (RFC 9103 recommends TLS for XFR).
 * Firewall: open **UDP** 853/443 in addition to TCP.
 
@@ -166,7 +166,7 @@ upstreams:
     - "tls://192.0.2.53#dns.example.com;pin-sha256=YLh1dUR9y6Kja30RrAn7JKnbQG/uEtLMkBgFF2Fuihg="
 ```
 
-* Format: RFC 7469 (`pin-sha256=`, or `sha256/…`), the SHA-256 of the DER
+* Format: RFC 7469 (`pin-sha256=`, or `sha256/...`), the SHA-256 of the DER
   SubjectPublicKeyInfo; repeat it for a backup key. Works for `tls://`, `https://`,
   `quic://`, `h3://`.
 * Any certificate of the presented chain may match: pinning your intermediate CA survives
@@ -174,4 +174,4 @@ upstreams:
   (certbot `--reuse-key`).
 * Compute a pin:
   `openssl x509 -in cert.pem -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64`
-* Test before deploying: `edot 192.0.2.53 example.com --tls-name dns.example.com --pin sha256/…`.
+* Test before deploying: `edot 192.0.2.53 example.com --tls-name dns.example.com --pin sha256/...`.

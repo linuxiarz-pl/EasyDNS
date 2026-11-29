@@ -10,8 +10,8 @@ services:
       - "53:53/udp"
       - "53:53/tcp"
       # - "853:853/tcp"        # DoT
-      - "127.0.0.1:9953:9953"  # REST API – loopback only
-      - "127.0.0.1:9090:9090"  # metrics – loopback only
+      - "127.0.0.1:9953:9953"  # REST API - loopback only
+      - "127.0.0.1:9090:9090"  # metrics - loopback only
     environment:
       EASYDNS_LISTEN: "0.0.0.0:53"
       EASYDNS_API_LISTEN: "0.0.0.0:9953"

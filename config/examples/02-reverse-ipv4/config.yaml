@@ -1,0 +1,28 @@
+# Example 02 - reverse DNS for IPv4 (PTR records)
+#
+# * 2.0.192.in-addr.arpa      - a whole /24 (192.0.2.0/24): servers by hand, the DHCP pool
+#                               generated with $GENERATE, PTRs updated by the DHCP server
+# * 113.0.203.in-addr.arpa    - a /24 of which the /26 203.0.113.64-127 is given to a
+#                               customer: classless delegation (RFC 2317) with CNAMEs
+# * 64/26.113.0.203.in-addr.arpa - the customer's part, if you also host it
+#
+# Test:  easydig -x 192.0.2.10 @127.0.0.1      eptr 192.0.2.10 --check   (forward-confirmed)
+#        easydig -x 203.0.113.70 @127.0.0.1    (follows the CNAME into the /26 zone)
+server: { mode: primary, listen: ["0.0.0.0:53", "[::]:53"], data_dir: /etc/easydns/data }
+resolution: { default: refuse }
+zones:
+  - name: 2.0.192.in-addr.arpa
+    type: primary
+    file: zones/primary/2.0.192.in-addr.arpa.zone
+    transfer_acl: ["192.0.2.53/32"]
+    notify: ["192.0.2.53:53"]
+    # the DHCP server (ISC Kea / dhcpd with DDNS) may add and remove PTR records only
+    update_acl: ["192.0.2.67/32"]
+    update_policy:
+      - "grant * subdomain 2.0.192.in-addr.arpa. PTR"
+  - name: 113.0.203.in-addr.arpa
+    type: primary
+    file: zones/primary/113.0.203.in-addr.arpa.zone
+  - name: 64/26.113.0.203.in-addr.arpa
+    type: primary
+    file: zones/primary/64-26.113.0.203.in-addr.arpa.zone

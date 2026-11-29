@@ -132,7 +132,7 @@ zones: [ { name: example.net, type: primary, file: z.zone, update_acl: ["127.0.0
     assert_eq!(exchange(s, m, &QueryOptions::default()).await.unwrap().message.metadata.response_code, ResponseCode::NoError);
     assert_eq!(answers(&q(s, "www.example.net.", RecordType::A).await), vec!["A 192.0.2.99"]);
 
-    // UDP answer is truncated, TCP answer is complete – never mixed up by the cache
+    // UDP answer is truncated, TCP answer is complete - never mixed up by the cache
     for _ in 0..2 {
         let udp = q_opts(s, "big.example.net.", RecordType::TXT, QueryOptions { ignore_tc: true, ..Default::default() }).await;
         let tcp = q_opts(s, "big.example.net.", RecordType::TXT, QueryOptions { tcp_only: true, ..Default::default() }).await;

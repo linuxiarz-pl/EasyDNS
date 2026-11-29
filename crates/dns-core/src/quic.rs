@@ -20,9 +20,9 @@ use crate::{CoreError, CoreResult};
 pub const DOQ_ALPN: &[u8] = b"doq";
 /// ALPN token of HTTP/3.
 pub const H3_ALPN: &[u8] = b"h3";
-/// RFC 9250 §4.3: DOQ_NO_ERROR.
+/// RFC 9250 section 4.3: DOQ_NO_ERROR.
 pub const DOQ_NO_ERROR: u32 = 0;
-/// RFC 9250 §4.3: DOQ_PROTOCOL_ERROR.
+/// RFC 9250 section 4.3: DOQ_PROTOCOL_ERROR.
 pub const DOQ_PROTOCOL_ERROR: u32 = 2;
 /// Largest DNS message plus its 2-byte length prefix.
 pub const MAX_DOQ_STREAM: usize = 2 + 65_535;
@@ -122,7 +122,7 @@ impl DoqClient {
             return Err(CoreError::Invalid("DNS message size".into()));
         }
         let id = [query[0], query[1]];
-        // RFC 9250 §4.2.1: the message ID must be 0 on DoQ streams.
+        // RFC 9250 section 4.2.1: the message ID must be 0 on DoQ streams.
         let mut framed = Vec::with_capacity(query.len() + 2);
         framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
         framed.extend_from_slice(&[0, 0]);

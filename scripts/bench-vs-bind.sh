@@ -77,7 +77,7 @@ zones: [ { name: example.com, type: primary, file: $W/example.com.zone } ]
 EOF
 }
 
-run_perf() { # $1 = port, $2 = label  → prints "qps avg_ms"
+run_perf() { # $1 = port, $2 = label  -> prints "qps avg_ms"
   taskset -c "$GEN_CPUS" dnsperf -s 127.0.0.1 -p "$1" -d "$W/queries.txt" -l "$DURATION" \
       -c "$CLIENTS" -T "$GEN_THREADS" -q 1000 -Q 10000000 > "$W/$2.txt" 2>&1 || true
   python3 - "$W/$2.txt" <<'PY'
@@ -113,10 +113,10 @@ done
 
 mkdir -p "$OUT"; F="$OUT/bench-$(date +%Y%m%d-%H%M%S).md"
 {
-  echo "# EasyDNS vs BIND – $(date -Iseconds)"
+  echo "# EasyDNS vs BIND - $(date -Iseconds)"
   echo
-  echo "CPU: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs) · $(nproc) CPUs · server cores: $CORES ($SRV_CPUS)"
-  echo "Kernel: $(uname -r) · dnsperf: $GEN_THREADS threads, $CLIENTS clients, $DURATION s · zone: $RECORDS A records"
+  echo "CPU: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs) - $(nproc) CPUs - server cores: $CORES ($SRV_CPUS)"
+  echo "Kernel: $(uname -r) - dnsperf: $GEN_THREADS threads, $CLIENTS clients, $DURATION s - zone: $RECORDS A records"
   echo "Queries: 80 % existing A, 10 % MX, 10 % NXDOMAIN (random names)"
   echo
   echo "| Server | QPS | avg latency (ms) | lost | RSS |"

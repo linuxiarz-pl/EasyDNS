@@ -1,0 +1,9 @@
+$ORIGIN 10.168.192.in-addr.arpa.
+$TTL 300
+@          IN SOA ns.office.lan. hostmaster.office.lan. 2026112901 3600 600 86400 60
+           IN NS  ns.office.lan.
+1          IN PTR router.office.lan.
+2          IN PTR ns.office.lan.
+20         IN PTR nas.office.lan.
+30         IN PTR printer.office.lan.
+$GENERATE 100-199 $ PTR dhcp-$.office.lan.

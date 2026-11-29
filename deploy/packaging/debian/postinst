@@ -5,7 +5,7 @@ if [ "$1" = "configure" ]; then
     if ! getent passwd easydns >/dev/null; then
         adduser --system --group --home /etc/easydns/data --no-create-home --shell /usr/sbin/nologin easydns >/dev/null
     fi
-    # /etc/easydns: config, zones.d/, keys.d/ (root:easydns, not world-readable – may hold keys)
+    # /etc/easydns: config, zones.d/, keys.d/ (root:easydns, not world-readable - may hold keys)
     install -d -o root -g easydns -m 0750 /etc/easydns /etc/easydns/zones.d /etc/easydns/keys.d
     # data_dir: zones/primary/ (your zone files), zones/secondary/ (transferred copies),
     # zones/signed/ (DNSSEC), journals, control token

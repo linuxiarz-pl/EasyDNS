@@ -1,7 +1,7 @@
 //! DNS-over-QUIC (RFC 9250) and DNS-over-HTTP/3 listeners.
 //!
 //! Both use the DoT/DoH certificate store (reloaded when the files change). QUIC's
-//! address validation and the 3× anti-amplification limit protect against spoofed
+//! address validation and the 3x anti-amplification limit protect against spoofed
 //! sources; 0-RTT is disabled, so queries are never replayed.
 //!
 //! Limits: connections share `server.max_tcp_connections`; each connection may have
@@ -96,7 +96,7 @@ async fn doq_connection(shared: Arc<Shared>, conn: quinn::Connection) {
                     return;
                 }
             };
-            // RFC 9250 §4.2: one length-prefixed message per stream, message ID 0.
+            // RFC 9250 section 4.2: one length-prefixed message per stream, message ID 0.
             let ok = buf.len() >= 14 && u16::from_be_bytes([buf[0], buf[1]]) as usize == buf.len() - 2 && buf[2] == 0 && buf[3] == 0;
             if !ok {
                 conn.close(VarInt::from_u32(DOQ_PROTOCOL_ERROR), b"malformed DoQ query");

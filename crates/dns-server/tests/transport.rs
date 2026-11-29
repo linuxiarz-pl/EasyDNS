@@ -302,7 +302,7 @@ zones: [ { name: example.net, type: primary, file: z.zone } ]
     let untrusted = dns_core::pin::pinned_client_config(None, &[good_pin], &[]).unwrap();
     assert!(DoqClient::new(doq, "dns.test", &untrusted).unwrap().exchange(&q, Duration::from_secs(3)).await.is_err());
 
-    // A DoQ query with a non-zero message ID is a protocol error (RFC 9250 §4.2.1).
+    // A DoQ query with a non-zero message ID is a protocol error (RFC 9250 section 4.2.1).
     {
         let mut tls = (*base).clone();
         tls.alpn_protocols = vec![b"doq".to_vec()];

@@ -3,7 +3,7 @@
 {{range .Data.Zones}}
 <div class="card"><h2><a href="/zones/{{.Zone}}?tab=dnssec">{{.Zone}}</a> <span class="pill ok">{{.Denial}}</span> <span class="pill">DS {{.DSAtParent}}</span></h2>
 <table><thead><tr><th>Tag</th><th>Role</th><th>Algorithm</th><th>State</th><th>Next event</th></tr></thead><tbody>
-{{range .Keys}}<tr><td class="n">{{.Tag}}</td><td>{{.Role}}</td><td>{{.Algorithm}}</td><td><span class="pill{{if eq .State "active"}} ok{{else}} warn{{end}}">{{.State}}</span></td><td>{{.NextEvent}} · {{rel .NextAt}}</td></tr>{{end}}
+{{range .Keys}}<tr><td class="n">{{.Tag}}</td><td>{{.Role}}</td><td>{{.Algorithm}}</td><td><span class="pill{{if eq .State "active"}} ok{{else}} warn{{end}}">{{.State}}</span></td><td>{{.NextEvent}} &middot; {{rel .NextAt}}</td></tr>{{end}}
 </tbody></table></div>
 {{end}}
 <form class="card form" method="post" action="/action/dnssec-policy"><h2>Default signing policy</h2>

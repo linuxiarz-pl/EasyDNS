@@ -3,7 +3,7 @@
 Two ways in, the same endpoints:
 
 * **Control socket** `<data_dir>/control.sock` (`api.socket`, mode 0660). No token: whoever
-  can open the socket file – root and members of the `easydns` group – acts as admin, and
+  can open the socket file - root and members of the `easydns` group - acts as admin, and
   the audit log records the caller's UID and PID (`unix:uid=0,pid=4711`). The `easydns` CLI
   uses it automatically.
 * **TCP** `127.0.0.1:9953` (`api.tcp`, `api.listen`) for the web panel, scripts and remote
@@ -27,7 +27,7 @@ Errors: `{"error": {"status": 403, "message": "..."}}`. Machine-readable descrip
 | GET/POST | `/api/v1/zones` | list (`?page&per_page&name&kind`) / create primary zone (`zone_file` or `ns` + `hostmaster`) |
 | GET/PUT/DELETE | `/api/v1/zones/{zone}` | details + ETag / replace contents (`zone_file`) / delete API-created zone (409 for config zones) |
 | GET/POST | `/api/v1/zones/{zone}/records` | list (`?name&type&page&per_page`) / add `{name,type,ttl,data}` |
-| PUT/DELETE | `/api/v1/zones/{zone}/records/{id}` | replace / delete; `If-Match: "<serial>"` → 412 on conflict |
+| PUT/DELETE | `/api/v1/zones/{zone}/records/{id}` | replace / delete; `If-Match: "<serial>"` -> 412 on conflict |
 | POST | `/api/v1/zones/{zone}/notify` | send NOTIFY |
 | POST | `/api/v1/zones/{zone}/sync` | refresh a secondary now |
 | GET | `/api/v1/zones/{zone}/transfers` | transfer history (in/out) |

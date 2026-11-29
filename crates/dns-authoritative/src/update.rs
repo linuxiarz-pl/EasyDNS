@@ -1,9 +1,9 @@
 //! RFC 2136 dynamic updates for primary zones.
 //!
 //! Authorisation models (see `ZoneConfig::update_*`), chosen per zone:
-//! * `update_policy` – every updated record must be granted by a rule for the signing key;
-//! * `update_keys` – a valid TSIG by one of these keys may change the whole zone;
-//! * only `update_acl` – unsigned updates from listed addresses (BIND `allow-update { IPs; }`).
+//! * `update_policy` - every updated record must be granted by a rule for the signing key;
+//! * `update_keys` - a valid TSIG by one of these keys may change the whole zone;
+//! * only `update_acl` - unsigned updates from listed addresses (BIND `allow-update { IPs; }`).
 //!
 //! `update_acl` also restricts sources in the first two models when set. Every accepted
 //! or refused update is logged for the audit trail by the caller.
@@ -35,7 +35,7 @@ fn same_rdata(a: &RData, b: &RData) -> bool {
     a.to_string().eq_ignore_ascii_case(&b.to_string())
 }
 
-/// Check RFC 2136 §3.2 prerequisites against `zone`.
+/// Check RFC 2136 section 3.2 prerequisites against `zone`.
 fn check_prereqs(zone: &Zone, prereqs: &[Record]) -> Result<(), UpdateOutcome> {
     // value-dependent RRset prerequisites are grouped per (name, type)
     let mut value_sets: Vec<(LowerName, RecordType, Vec<RData>)> = Vec::new();
@@ -84,7 +84,7 @@ fn check_prereqs(zone: &Zone, prereqs: &[Record]) -> Result<(), UpdateOutcome> {
     Ok(())
 }
 
-/// Translate the update section into (removed, added) record lists (RFC 2136 §3.4).
+/// Translate the update section into (removed, added) record lists (RFC 2136 section 3.4).
 fn plan(zone: &Zone, updates: &[Record]) -> Result<(Vec<Record>, Vec<Record>), UpdateOutcome> {
     let apex = zone.origin_lower().clone();
     let mut removed: Vec<Record> = Vec::new();
@@ -108,7 +108,7 @@ fn plan(zone: &Zone, updates: &[Record]) -> Result<(Vec<Record>, Vec<Record>), U
         match u.dns_class {
             DNSClass::IN => {
                 if rtype == RecordType::SOA {
-                    // SOA changes are managed by the serial strategy; ignore (RFC 2136 §3.4.2.2 allows).
+                    // SOA changes are managed by the serial strategy; ignore (RFC 2136 section 3.4.2.2 allows).
                     continue;
                 }
                 added.push(u.clone());
@@ -220,7 +220,12 @@ pub fn compile_policy(rules: &[UpdateRule]) -> Result<Vec<PolicyRule>, String> {
             } else if r.types.iter().any(|t| t == "ANY") {
                 Types::Any
             } else {
-                Types::List(r.types.iter().map(|t| t.parse::<RecordType>().map_err(|e| format!("{t}: {e}"))).collect::<Result<_, _>>()?)
+                Types::List(
+                    r.types
+                        .iter()
+                        .map(|t| dns_core::names::parse_rtype(t).ok_or_else(|| format!("{t}: unknown record type")))
+                        .collect::<Result<_, _>>()?,
+                )
             };
             Ok(PolicyRule { grant: r.grant, identity, matches: r.matches, name, types })
         })

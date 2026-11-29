@@ -174,7 +174,7 @@ pub async fn doh_exchange(
                 r
             }
             DohMethod::Get => {
-                // RFC 8484 §4.1: use ID 0 for cache friendliness.
+                // RFC 8484 section 4.1: use ID 0 for cache friendliness.
                 let mut q = query.to_vec();
                 if q.len() >= 2 {
                     q[0] = 0;

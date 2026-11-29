@@ -1,0 +1,10 @@
+; The customer's part of 203.0.113.0/24 (addresses .64-.127), RFC 2317.
+; The zone name contains a slash; the file name uses a dash.
+$ORIGIN 64/26.113.0.203.in-addr.arpa.
+$TTL 3600
+@       IN SOA  ns1.example.com. hostmaster.example.com. 2026112901 3600 600 1209600 300
+        IN NS   ns1.example.com.
+        IN NS   ns2.example.com.
+65      IN PTR  router.customer.example.
+70      IN PTR  www.customer.example.
+71      IN PTR  mail.customer.example.

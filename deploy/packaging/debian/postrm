@@ -11,7 +11,7 @@ fi
 if [ "$1" = "purge" ]; then
     # /etc/easydns holds your zone files and keys: never deleted automatically
     rm -f /etc/easydns/data/control.token
-    echo "EasyDNS purged. /etc/easydns (zones, keys, data) was kept – remove it manually if no longer needed."
+    echo "EasyDNS purged. /etc/easydns (zones, keys, data) was kept - remove it manually if no longer needed."
 
 fi
 [ -d /run/systemd/system ] && systemctl daemon-reload >/dev/null 2>&1 || true

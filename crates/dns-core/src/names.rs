@@ -10,10 +10,45 @@ pub fn parse_name(input: &str) -> CoreResult<Name> {
     if s.is_empty() {
         return Err(CoreError::Invalid("empty domain name".into()));
     }
-    let mut name = if s.is_ascii() { Name::from_ascii(s) } else { Name::from_utf8(s) }
+    let mut name = if s.is_ascii() { from_ascii_lenient(s) } else { Name::from_utf8(s) }
         .map_err(|e| CoreError::Invalid(format!("invalid domain name '{s}': {e}")))?;
     name.set_fqdn(true);
     Ok(name.to_lowercase())
+}
+
+/// Like `Name::from_ascii`, but also accepts labels with other printable characters, as
+/// BIND does - above all the slash of RFC 2317 classless reverse zones
+/// (`64/26.113.0.203.in-addr.arpa`). Escapes (`\.`, `\DDD`) still need the strict parser.
+pub fn from_ascii_lenient(s: &str) -> Result<Name, crate::proto::ProtoError> {
+    match Name::from_ascii(s) {
+        Ok(n) => Ok(n),
+        Err(e) => {
+            let plain = s.bytes().all(|b| b.is_ascii_graphic() && b != b'\\') && !s.starts_with('.') && !s.contains("..");
+            if !plain {
+                return Err(e);
+            }
+            let fqdn = s.ends_with('.');
+            let labels: Vec<&[u8]> = s.trim_end_matches('.').split('.').map(str::as_bytes).collect();
+            let mut n = Name::from_labels(labels)?;
+            n.set_fqdn(fqdn);
+            Ok(n)
+        }
+    }
+}
+
+/// Record type from its mnemonic, including types hickory has no name for (DHCID, used by
+/// DHCP servers for DDNS, RFC 4701) and the RFC 3597 form `TYPE<n>`.
+pub fn parse_rtype(s: &str) -> Option<crate::proto::rr::RecordType> {
+    use crate::proto::rr::RecordType;
+    let u = s.to_ascii_uppercase();
+    if let Some(n) = u.strip_prefix("TYPE").and_then(|n| n.parse::<u16>().ok()) {
+        return Some(RecordType::from(n));
+    }
+    match u.as_str() {
+        "DHCID" => Some(RecordType::from(49)),
+        "*" => None,
+        _ => u.parse::<RecordType>().ok().filter(|t| !matches!(t, RecordType::Unknown(_))),
+    }
 }
 
 /// Parse a name and return its [`LowerName`].
@@ -22,7 +57,7 @@ pub fn parse_lower(input: &str) -> CoreResult<LowerName> {
 }
 
 /// Iterate over `name` and all of its ancestors, most specific first
-/// (`a.b.c.` → `a.b.c.`, `b.c.`, `c.`, `.`).
+/// (`a.b.c.` -> `a.b.c.`, `b.c.`, `c.`, `.`).
 pub fn ancestors(name: &Name) -> impl Iterator<Item = Name> + '_ {
     let n = name.num_labels() as usize;
     (0..=n).map(move |i| name.trim_to(n - i))
@@ -40,7 +75,12 @@ mod tests {
     #[test]
     fn parse_and_idn() {
         assert_eq!(parse_name("Example.COM").unwrap().to_string(), "example.com.");
-        assert_eq!(parse_name("zażółć.pl").unwrap().to_ascii(), "xn--za-6ja4f8n1l.pl.");
+        // RFC 2317 classless reverse delegation names (accepted by BIND)
+        let n = parse_name("64/26.113.0.203.in-addr.arpa").unwrap();
+        assert_eq!(n.num_labels(), 6);
+        assert!(parse_name("203.0.113.in-addr.arpa").unwrap().zone_of(&parse_name("x.203.0.113.in-addr.arpa").unwrap()));
+        assert!(from_ascii_lenient("a..b").is_err());
+        assert_eq!(parse_name("za\u{17c}\u{f3}\u{142}\u{107}.pl").unwrap().to_ascii(), "xn--za-6ja4f8n1l.pl.");
         assert!(parse_name("").is_err());
         assert!(parse_name("a..b").is_err());
     }

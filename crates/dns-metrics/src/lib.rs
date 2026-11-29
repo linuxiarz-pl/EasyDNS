@@ -1,6 +1,6 @@
 //! Low-cardinality metrics with a Prometheus text renderer, plus logging setup.
 //!
-//! Labels are bounded enums (transport, rcode, qtype bucket, source) – never
+//! Labels are bounded enums (transport, rcode, qtype bucket, source) - never
 //! domain names or client IPs (unbounded cardinality).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 

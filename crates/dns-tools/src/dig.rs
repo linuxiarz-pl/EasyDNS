@@ -1,4 +1,4 @@
-//! `ed` / `easydig` – dig replacement.
+//! `ed` / `easydig` - dig replacement.
 //!
 //! Supports the common dig syntax: `@server`, `-p`, `-t`, `-c`, `-q`, `-x`, `-y`, `-4/-6`,
 //! `+short`, `+trace`, `+dnssec`, `+tcp`, `+[no]recurse`, `+cd`, `+time=`, `+tries=`,

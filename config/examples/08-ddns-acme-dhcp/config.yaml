@@ -1,0 +1,36 @@
+# Example 08 - dynamic updates (RFC 2136) for ACME and DHCP, with per-record rules
+#
+# * key "acme" (certbot dns-rfc2136, acme.sh dns_nsupdate, lego rfc2136) may only change
+#   the TXT records _acme-challenge.example.com (certificates for example.com and
+#   *.example.com) and _acme-challenge.www.example.com - useless for anything else if the
+#   key leaks
+# * key "dhcp" (ISC Kea / dhcpd DDNS) may change A/AAAA/DHCID below dhcp.example.com and
+#   PTR records in the reverse zone
+# * any of the server's keys may update the TXT record monitor.example.com (`*` = any key)
+# * updates are accepted only from the listed networks (`update_acl`, an extra check)
+# Rules are BIND `update-policy` syntax, copied unchanged from named.conf. Every update is
+# written to <data_dir>/audit.log; the zone file is rewritten and NOTIFY sent.
+#
+# certbot:
+#   certbot certonly --dns-rfc2136 --dns-rfc2136-credentials /etc/letsencrypt/rfc2136.ini \
+#     -d example.com -d '*.example.com'
+# nsupdate by hand:
+#   nsupdate -k keys.d/ddns.conf <<< $'server 192.0.2.1\nupdate add _acme-challenge.example.com 60 TXT "test"\nsend'
+include: ["keys.d/*.conf"]
+server: { mode: primary, listen: ["0.0.0.0:53", "[::]:53"], data_dir: /etc/easydns/data }
+resolution: { default: refuse }
+zones:
+  - name: example.com
+    type: primary
+    file: zones/primary/example.com.zone
+    update_acl: ["192.0.2.0/24", "2001:db8:1::/48"]
+    update_policy:                        # BIND update-policy rules; keys named in the rules
+      - "grant acme name _acme-challenge.example.com. TXT"
+      - "grant acme name _acme-challenge.www.example.com. TXT"
+      - "grant dhcp subdomain dhcp.example.com. A AAAA DHCID"
+      - "grant * name monitor.example.com. TXT"
+  - name: 2.0.192.in-addr.arpa
+    type: primary
+    file: zones/primary/2.0.192.in-addr.arpa.zone
+    update_policy:
+      - "grant dhcp subdomain 2.0.192.in-addr.arpa. PTR"

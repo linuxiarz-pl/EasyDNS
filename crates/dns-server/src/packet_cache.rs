@@ -1,8 +1,8 @@
 //! Cache of complete, encoded responses ("packet cache").
 //!
 //! A repeated query is answered by copying the stored response bytes and patching the
-//! message ID, the case of the question name (resolvers randomise it, "0x20") and – for
-//! data that did not come from a local zone – the TTLs, which are lowered by the time
+//! message ID, the case of the question name (resolvers randomise it, "0x20") and - for
+//! data that did not come from a local zone - the TTLs, which are lowered by the time
 //! the response spent in the cache. No parsing, policy evaluation, zone lookup or
 //! encoding happens on a hit, and the UDP listener answers hits inline without spawning
 //! a task. This is the main per-core speed-up of the authoritative fast path.
@@ -15,7 +15,7 @@
 //!   stream. Two clients with the same profile get byte-identical answers from the slow
 //!   path, so sharing is safe.
 //! * Only plain queries are cached: opcode QUERY, one question, no answer/authority
-//!   records and at most one additional record, which must be OPT – so TSIG-signed
+//!   records and at most one additional record, which must be OPT - so TSIG-signed
 //!   requests always take the slow path. Only NOERROR/NXDOMAIN responses are stored.
 //! * Entries are invalidated by a generation number that changes whenever a zone
 //!   snapshot is published or a zone expires (`dns_authoritative::data_generation`) and
@@ -145,7 +145,7 @@ fn query_shape(raw: &[u8]) -> Option<QueryShape> {
         if raw.get(question_end..question_end + 3)? != [0, 0, 41] {
             return None;
         }
-        // …and must end exactly at the end of the packet
+        // ...and must end exactly at the end of the packet
         let rdlen = u16::from_be_bytes([*raw.get(question_end + 9)?, *raw.get(question_end + 10)?]) as usize;
         if question_end + 11 + rdlen != raw.len() {
             return None;

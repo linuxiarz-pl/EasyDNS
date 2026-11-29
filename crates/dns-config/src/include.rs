@@ -10,7 +10,7 @@
 //! ```
 //! or simply a list of zone definitions (`- name: example.com ...`), a BIND-format key
 //! file (`key "name" { algorithm hmac-sha512; secret "..."; };`, see `bindconf`), or a
-//! BIND `named.conf` with `zone`, `acl`, `primaries` … statements (see `bindzones`).
+//! BIND `named.conf` with `zone`, `acl`, `primaries` ... statements (see `bindzones`).
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -40,7 +40,7 @@ pub(crate) fn parse(text: &str, file: &str) -> Result<IncludeFile, ConfigError> 
     if t.is_empty() {
         return Ok(IncludeFile::default());
     }
-    // a BIND named.conf (zones, ACLs, primaries lists, includes …)
+    // a BIND named.conf (zones, ACLs, primaries lists, includes ...)
     if crate::bindzones::looks_like_named_conf(text) {
         let mut warnings = Vec::new();
         let mut inc = crate::bindzones::parse(text, Path::new(file), &mut warnings).map_err(|(line, m)| perr(file, Some(line), m))?;
@@ -174,14 +174,14 @@ mod tests {
         assert_eq!(c.keys.len(), 1);
         assert!(c.validate().iter().all(|i| !i.is_error()), "{:?}", c.validate());
 
-        // duplicate zone → error naming the file
+        // duplicate zone -> error naming the file
         std::fs::write(zd.join("30-dup.yaml"), "- { name: b.example, type: secondary, primaries: [\"192.0.2.9:53\"] }\n").unwrap();
         let c = Config::load(&d.join("main.yaml")).unwrap();
         let errs: Vec<String> = c.validate().into_iter().filter(|i| i.is_error()).map(|i| i.to_string()).collect();
         assert!(errs.iter().any(|e| e.contains("duplicate zone") && e.contains("30-dup.yaml")), "{errs:?}");
         std::fs::remove_file(zd.join("30-dup.yaml")).unwrap();
 
-        // syntax error → file and line of the included file
+        // syntax error -> file and line of the included file
         std::fs::write(zd.join("40-bad.yaml"), "- { name: f.example, type: secondary }\n- { name: g.example, tpye: primary }\n").unwrap();
         let e = Config::load(&d.join("main.yaml")).unwrap_err().to_string();
         assert!(e.contains("40-bad.yaml"), "{e}");

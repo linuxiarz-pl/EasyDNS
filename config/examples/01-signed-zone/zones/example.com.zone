@@ -1,0 +1,44 @@
+; example.com - a typical company zone. Do NOT put DNSKEY/RRSIG/NSEC records here:
+; EasyDNS signs the zone itself and keeps the signed copy in data/zones/signed/.
+$ORIGIN example.com.
+$TTL 3600
+@               IN SOA   ns1.example.com. hostmaster.example.com. (
+                         2026112901 ; serial (YYYYMMDDnn)
+                         7200       ; refresh
+                         3600       ; retry
+                         1209600    ; expire
+                         300 )      ; negative TTL
+                IN NS    ns1
+                IN NS    ns2
+                IN A     192.0.2.10
+                IN AAAA  2001:db8:1::10
+                IN MX    10 mail
+                IN MX    20 mail2.example.net.
+; mail authentication
+                IN TXT   "v=spf1 mx ip4:192.0.2.0/24 ip6:2001:db8:1::/48 -all"
+_dmarc          IN TXT   "v=DMARC1; p=quarantine; rua=mailto:dmarc@example.com"
+mail2026._domainkey IN TXT "v=DKIM1; k=rsa; " "p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAx7example"
+; which CAs may issue certificates
+                IN CAA   0 issue "letsencrypt.org"
+                IN CAA   0 iodef "mailto:security@example.com"
+; name servers (glue lives in the parent; these are the in-zone addresses)
+ns1             IN A     192.0.2.1
+ns1             IN AAAA  2001:db8:1::1
+ns2             IN A     198.51.100.2
+ns2             IN AAAA  2001:db8:2::2
+; hosts
+www             IN A     192.0.2.10
+www             IN AAAA  2001:db8:1::10
+mail            IN A     192.0.2.25
+mail            IN AAAA  2001:db8:1::25
+vpn             IN A     192.0.2.30
+shop            IN CNAME www
+*.apps          IN A     192.0.2.40          ; wildcard: anything.apps.example.com
+; services
+_imaps._tcp     IN SRV   0 1 993 mail
+_submission._tcp IN SRV  0 1 587 mail
+_sip._udp       IN SRV   10 60 5060 vpn
+; DANE for the mail server (TLSA 3 1 1 = SHA-256 of the server's public key)
+_25._tcp.mail   IN TLSA  3 1 1 0C72AC70B745AC19998811B131D662C9AC69DBDBE7CB23E5B514B56664C5D3D6
+; SSH host key fingerprints (verify with: ssh -o VerifyHostKeyDNS=yes vpn.example.com)
+vpn             IN SSHFP 4 2 B7A0E4F4C3B1D1F2A3E4C5D6B7A8F9E0D1C2B3A4F5E6D7C8B9A0E1F2D3C4B5A6

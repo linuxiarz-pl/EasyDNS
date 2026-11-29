@@ -13,11 +13,11 @@ Validate offline: `easydns check-config -c config.yaml` or `econf check config.y
 |---|---|---|
 | `/etc/easydns/config.yaml` | main configuration ([config/config.yaml](../config/config.yaml)) | root:easydns 0640 |
 | `/etc/easydns/zones.d/*.yaml` | zone definitions, one file per zone (`easydns zone create` writes here) | root:easydns 0750 |
-| `/etc/easydns/keys.d/*.conf` | TSIG keys – BIND `key "…" { … };` files copied unchanged | root:easydns 0640 |
+| `/etc/easydns/keys.d/*.conf` | TSIG keys - BIND `key "..." { ... };` files copied unchanged | root:easydns 0640 |
 | `/etc/easydns/data/` | `server.data_dir`: everything the server writes | easydns:easydns 0750 |
-| `/etc/easydns/data/zones/primary/` | **your** primary zone files (`file: zones/primary/example.com.zone`); `zone create`, the API and DDNS write here too – back them up | easydns |
-| `/etc/easydns/data/zones/secondary/` | copies of secondary zones (+ `.meta.json`) – recreated by a transfer | easydns |
-| `/etc/easydns/data/zones/signed/` | signed versions of DNSSEC zones – recreated by signing | easydns |
+| `/etc/easydns/data/zones/primary/` | **your** primary zone files (`file: zones/primary/example.com.zone`); `zone create`, the API and DDNS write here too - back them up | easydns |
+| `/etc/easydns/data/zones/secondary/` | copies of secondary zones (+ `.meta.json`) - recreated by a transfer | easydns |
+| `/etc/easydns/data/zones/signed/` | signed versions of DNSSEC zones - recreated by signing | easydns |
 | `/etc/easydns/data/journal/` | IXFR journals | easydns |
 | `/etc/easydns/data/control.sock` | control socket for the CLI (no token; 0.1.4) | easydns 0660 |
 | `/etc/easydns/data/control.token` | local admin token for the TCP API (only while `api.tcp` is on) | easydns 0640 |
@@ -35,7 +35,7 @@ The default configuration runs a **hybrid** node: authoritative for the zones in
 
 A relative zone `file:` is relative to `server.data_dir`: `file: zones/primary/example.com.zone`
 is `/etc/easydns/data/zones/primary/example.com.zone`. Absolute paths are used as they are,
-and any other relative path works too – `zones/primary/` is the convention used by
+and any other relative path works too - `zones/primary/` is the convention used by
 `easydns zone create`, the API and the examples, not a requirement.
 (Older configurations whose relative paths point next to the config file keep working:
 if the file is not found under `data_dir` but exists relative to the configuration
@@ -77,13 +77,13 @@ key "ddns.example.com" {
 ```
 Only `key { algorithm; secret; };` is accepted there (comments `#`, `//`, `/* */` allowed);
 any other statement is an error with its line number. Keep such files `0640 root:easydns`
-– `check-config` warns when they are world-readable.
+- `check-config` warns when they are world-readable.
 
 Rules: include patterns are relative to the including file; zone `file:` paths are
 relative to `data_dir` (see above) and `file:` secret references to the **main**
 configuration file's directory;
 hidden files and `*~` backups are skipped; recursive/duplicate includes and redefined ACLs
-are errors; duplicate zones are reported with the file they come from; nesting depth ≤ 8.
+are errors; duplicate zones are reported with the file they come from; nesting depth <= 8.
 Includes are re-read on every reload, so adding a zone = drop a file into `zones.d/` and
 run `easydns reload`. Zone files themselves support BIND `$INCLUDE`.
 
@@ -113,7 +113,7 @@ and [primary.md](primary.md#dynamic-updates-rfc-2136)).
 Local administration goes through the **control socket** `<data_dir>/control.sock`
 (`api.socket`, mode 0660): `easydns status`, `easydns reload` etc. work right after
 installation for root and members of the `easydns` group, without a port, a token or a
-key – the file permissions are the access control, and the audit log names the caller's
+key - the file permissions are the access control, and the audit log names the caller's
 UID. The TCP API (`api.tcp`, default on, `127.0.0.1:9953`) stays for the web panel and
 scripts; for it the server creates a local token in `<data_dir>/control.token` (0640,
 `api.local_token`). A server that only needs the CLI can run with `api: { tcp: false }`.
@@ -126,7 +126,7 @@ server:
   listen: ["0.0.0.0:53", "[::1]:53"]   # [::] addresses are IPv6-only, so they can be listed next to 0.0.0.0
   udp: true
   tcp: true
-  data_dir: data          # relative to the config file → /etc/easydns/data
+  data_dir: data          # relative to the config file -> /etc/easydns/data
   max_tcp_connections: 1024
   tcp_idle_timeout: 10s
   max_udp_payload: 1232
@@ -208,8 +208,8 @@ hits are answered directly in the receive loop (batched with `sendmmsg` on Linux
 * Zone changes (file reload, API, DDNS, re-signing, secondary transfer or expiry), a
   configuration reload and `easydns cache clear` invalidate it immediately.
 * With `logging.query_log: true` the cache is bypassed, so every query is logged.
-* Memory: about 0.3–1 KiB per entry (20 000 entries ≈ 6–20 MB at most).
-* Metrics: `dns_answer_cache_hits_total`, `…_misses_total`, `…_inserts_total`, `dns_answer_cache_entries`.
+* Memory: about 0.3-1 KiB per entry (20 000 entries ~ 6-20 MB at most).
+* Metrics: `dns_answer_cache_hits_total`, `..._misses_total`, `..._inserts_total`, `dns_answer_cache_entries`.
 
 ### Block list scheduler (`policy.update_interval`)
 
@@ -224,7 +224,7 @@ Only `https://` URLs are fetched; `update_ca_file` trusts a private CA.
 ### Hosts files (`hosts`)
 
 `hosts.files: ["/etc/hosts"]` answers the names in those files (A, AAAA and PTR) before
-local zones, block lists, forwarding and recursion – the dnsmasq behaviour. A name that
+local zones, block lists, forwarding and recursion - the dnsmasq behaviour. A name that
 is in the files but lacks the asked type gets NODATA and is not forwarded. Only clients
 in `recursion.allowed_clients` get these answers. `domain: lan` also answers bare names
 as `<name>.lan`; files are re-read automatically every `reload_interval` when they

@@ -139,7 +139,7 @@ pub enum RrlClass {
     NoData,
     /// Delegation: keyed by the delegation point.
     Referral,
-    /// SERVFAIL / REFUSED / FORMERR …: keyed by client prefix only.
+    /// SERVFAIL / REFUSED / FORMERR ...: keyed by client prefix only.
     Error,
 }
 
@@ -187,7 +187,7 @@ fn skip_rr(b: &[u8], pos: usize) -> Option<usize> {
 }
 
 /// Classify an encoded response for RRL: (class, key name in wire form, query type).
-/// `None` for messages that cannot be classified (no single question, truncated, …).
+/// `None` for messages that cannot be classified (no single question, truncated, ...).
 pub fn rrl_info(b: &[u8]) -> Option<(RrlClass, Vec<u8>, u16)> {
     if b.len() < 12 || u16::from_be_bytes([b[4], b[5]]) != 1 {
         return None;

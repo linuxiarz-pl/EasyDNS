@@ -102,13 +102,13 @@ rate_limit:
     slip: 2                       # every 2nd limited response is truncated (TC=1), others dropped
     ipv4_prefix_length: 24
     ipv6_prefix_length: 56
-    exempt_clients: [loopback, "acl:internal"]   # default: 127.0.0.0/8 and ::1 – set [] to test from localhost
+    exempt_clients: [loopback, "acl:internal"]   # default: 127.0.0.0/8 and ::1 - set [] to test from localhost
 ```
 
 Responses are classified as answer, NXDOMAIN (keyed by the zone), NODATA, referral or
 error. The limit applies to every UDP response, including those from the encoded-answer
 cache; TCP, DoT, DoH, DoQ and DoH3 are not limited (a TCP client cannot be spoofed).
 Metrics: `dns_rrl_dropped_total`, `dns_rrl_slipped_total`. Check from another host (loopback is exempt by
-default): `dnsperf -d q.txt -Q 2000 -l 3` with one name – about half of the excess is dropped and
+default): `dnsperf -d q.txt -Q 2000 -l 3` with one name - about half of the excess is dropped and
 half answered with TC=1 (`slip: 2`). The per-client query limit
 (`rate_limit.per_client_qps`) is separate and still applies.

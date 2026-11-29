@@ -1,4 +1,4 @@
-//! `edot` / `easydot` – DNS-over-TLS diagnostics.
+//! `edot` / `easydot` - DNS-over-TLS diagnostics.
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ use serde_json::json;
 use crate::common::*;
 
 #[derive(Parser, Debug)]
-#[command(name = "edot", version = VERSION, about = "EasyDoT – test a DNS-over-TLS server")]
+#[command(name = "edot", version = VERSION, about = "EasyDoT - test a DNS-over-TLS server")]
 pub struct Args {
     /// Server IP[:port] (default port 853)
     pub server: String,
@@ -98,7 +98,7 @@ pub async fn run(a: Args) -> ExitCode {
                     info.cipher_suite,
                     info.alpn,
                     info.peer_certificates,
-                    if a.insecure { " — NOT VERIFIED" } else { ", verified" }
+                    if a.insecure { " - NOT VERIFIED" } else { ", verified" }
                 );
                 println!(";; connect {:.1} ms, handshake {:.1} ms, total {total:.1} ms", info.connect_ms, info.handshake_ms);
                 println!(";; status {}  flags: {}", rcode_str(m.metadata.response_code), flags_str(&m));

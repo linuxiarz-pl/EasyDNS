@@ -1,4 +1,4 @@
-//! Recursive resolver, forwarder and hybrid routing against a local root→TLD→authoritative fixture.
+//! Recursive resolver, forwarder and hybrid routing against a local root->TLD->authoritative fixture.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 
@@ -157,7 +157,7 @@ async fn iterative_resolution_from_root() {
     assert_eq!(answers(&m), vec!["A 192.0.2.1"]);
     assert!(m.metadata.recursion_available);
     assert!(!m.metadata.authoritative, "recursive answers never carry AA");
-    assert!(fx.total_queries(0) >= 1 && fx.total_queries(1) >= 1 && fx.total_queries(2) >= 1, "walked root → TLD → auth");
+    assert!(fx.total_queries(0) >= 1 && fx.total_queries(1) >= 1 && fx.total_queries(2) >= 1, "walked root -> TLD -> auth");
 
     // CNAME into another zone
     let m = q(s, "alias.example.zz.", RecordType::A).await;

@@ -5,8 +5,8 @@
 | Metric | Labels |
 |---|---|
 | `dns_queries_total` | transport (udp, tcp, dot, doh) |
-| `dns_queries_by_type_total` | qtype (A, AAAA, …, OTHER) |
-| `dns_responses_total` | rcode (NOERROR, NXDOMAIN, SERVFAIL, …) |
+| `dns_queries_by_type_total` | qtype (A, AAAA, ..., OTHER) |
+| `dns_responses_total` | rcode (NOERROR, NXDOMAIN, SERVFAIL, ...) |
 | `dns_answers_by_source_total` | source (authoritative, cache, recursive, forward, blocked, local, refused) |
 | `dns_query_duration_seconds` | histogram |
 | `dns_upstream_latency_seconds`, `dns_upstream_errors_total` | |

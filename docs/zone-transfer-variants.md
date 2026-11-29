@@ -1,4 +1,4 @@
-# Zone transfer variants (Primary ↔ Secondary)
+# Zone transfer variants (Primary <-> Secondary)
 
 Examples use documentation names and addresses: zones `example.com`, `example.net`,
 `example.org`; primary `192.0.2.10` / `2001:db8::10`; secondaries `198.51.100.20`,
@@ -7,7 +7,7 @@ or BIND key files included from `keys.d/`.
 
 ## Is a TSIG key required?
 
-**No.** The default – in the example configurations, in `easydns zone create` and below –
+**No.** The default - in the example configurations, in `easydns zone create` and below -
 is **authorisation by IP address only**, exactly like BIND's
 `allow-transfer { 198.51.100.20; }; also-notify { 198.51.100.20; };`. A TSIG key is an
 **optional** extra layer that you can add at any time without changing anything else.
@@ -15,7 +15,7 @@ is **authorisation by IP address only**, exactly like BIND's
 When the key is worth adding:
 
 * it authenticates both directions (the secondary verifies that the zone really came from
-  the primary – IP-only transfers can be spoofed or altered on the path over the Internet),
+  the primary - IP-only transfers can be spoofed or altered on the path over the Internet),
 * it protects against misconfigured or shared NAT addresses,
 * it signs NOTIFY.
 
@@ -24,7 +24,7 @@ When the key is worth adding:
 | Primary and secondary in the same private network / VPN / WireGuard tunnel | IP ACL (default) |
 | Your own servers talking over the public Internet | IP ACL; optionally + TSIG |
 | Third-party secondary service with many / changing addresses | TSIG (the IP list is impractical) |
-| DNSSEC-signed zones | IP ACL is enough – the data is verifiable anyway |
+| DNSSEC-signed zones | IP ACL is enough - the data is verifiable anyway |
 
 `easydns check-config` does not require keys. It reports an error only for a dangerous
 combination: transfers open to `any` address without a key.
@@ -33,20 +33,20 @@ combination: transfers open to `any` address without a key.
 
 | Side | Setting | Rule |
 |---|---|---|
-| Primary – AXFR/IXFR | `transfer_acl` only (default style) | client IP must be in the ACL |
+| Primary - AXFR/IXFR | `transfer_acl` only (default style) | client IP must be in the ACL |
 | | `transfer_tsig_key` only | valid TSIG with that key, any IP |
 | | both | valid TSIG **and** IP in the ACL |
 | | neither | refused (default deny) |
-| Secondary – NOTIFY | `allow_notify` (default: the `primaries` addresses) | source IP must match |
+| Secondary - NOTIFY | `allow_notify` (default: the `primaries` addresses) | source IP must match |
 | | optional `transfer.tsig_key` | NOTIFY must be signed with that key; a correctly signed NOTIFY is accepted from any address |
-| Secondary – refresh | optional `transfer.tsig_key` | SOA query, IXFR and AXFR are signed and every response message is verified |
+| Secondary - refresh | optional `transfer.tsig_key` | SOA query, IXFR and AXFR are signed and every response message is verified |
 
 NOTIFY only *triggers* a refresh; the secondary always checks the SOA serial on the
 primaries it is configured with, so a forged NOTIFY cannot inject data.
 
 ---
 
-## Variant 1 – IP only (default, no key)
+## Variant 1 - IP only (default, no key)
 
 Primary (`192.0.2.10`):
 ```yaml
@@ -69,7 +69,7 @@ The same with the CLI on the primary:
 `easydns zone create example.com --ns ns1.example.com=192.0.2.10 --ns ns2.example.net --allow-transfer 198.51.100.20 --notify 198.51.100.20`.
 Restricting port 53/TCP on the primary to the secondaries with a firewall is a good extra.
 
-## Variant 2 – optional: IP ACL + TSIG key
+## Variant 2 - optional: IP ACL + TSIG key
 
 Add the key on both sides; everything else stays as in variant 1.
 
@@ -99,7 +99,7 @@ zones:
 ```
 Generate a secret: `head -c 32 /dev/urandom | base64 > /etc/easydns/keys/xfr.secret`.
 
-## Variant 3 – optional: TSIG only (secondary with changing addresses)
+## Variant 3 - optional: TSIG only (secondary with changing addresses)
 
 ```yaml
 # primary
@@ -111,7 +111,7 @@ Generate a secret: `head -c 32 /dev/urandom | base64 > /etc/easydns/keys/xfr.sec
     notify_tsig_key: xfr-key
 ```
 
-## Variant 4 – several primaries (failover)
+## Variant 4 - several primaries (failover)
 
 ```yaml
   - name: example.com
@@ -122,13 +122,13 @@ Generate a secret: `head -c 32 /dev/urandom | base64 > /etc/easydns/keys/xfr.sec
 ```
 The first primary that answers the SOA query is used; on failure the next one is tried.
 
-## Variant 5 – hidden primary
+## Variant 5 - hidden primary
 
 The primary is not listed in the zone's NS records and is reachable only by the
 secondaries (firewall). Public servers are only the secondaries.
 
 ```yaml
-# hidden primary – listens only on the management network
+# hidden primary - listens only on the management network
 server: { mode: primary, listen: ["10.0.0.10:53"] }
 zones:
   - name: example.com
@@ -141,7 +141,7 @@ resolution: { default: refuse }
 The zone file's NS records list only the public secondaries; SOA MNAME may stay the
 hidden name (it is informational).
 
-## Variant 6 – chained secondaries (primary → secondary → secondary)
+## Variant 6 - chained secondaries (primary -> secondary -> secondary)
 
 A secondary can be the source for other secondaries:
 ```yaml
@@ -155,15 +155,15 @@ A secondary can be the source for other secondaries:
 ```
 IXFR works along the chain (the middle server keeps its own journal).
 
-## Variant 7 – polling only (no NOTIFY)
+## Variant 7 - polling only (no NOTIFY)
 
 Omit `notify` on the primary. Secondaries refresh every SOA REFRESH seconds and retry every
 RETRY seconds; set them in the zone's SOA accordingly (e.g. `REFRESH 300 RETRY 60`).
 `easydns zones sync example.com` forces an immediate refresh.
 
-## Variant 8 – BIND as primary, EasyDNS as secondary
+## Variant 8 - BIND as primary, EasyDNS as secondary
 
-Without a key (default) – BIND side:
+Without a key (default) - BIND side:
 ```
 zone "example.com" {
     type primary; file "/var/named/example.com.zone";
@@ -175,7 +175,7 @@ zone "example.com" {
 ```
 and on EasyDNS `primaries: ["192.0.2.10:53"]` with no `tsig_key`.
 
-Optional, with a key – BIND side:
+Optional, with a key - BIND side:
 ```
 key "xfr-key" { algorithm hmac-sha256; secret "<base64 from xfr.secret>"; };
 server 198.51.100.20 { keys { xfr-key; }; };      // NOTIFY to EasyDNS is signed
@@ -191,7 +191,7 @@ The same key file can be copied to EasyDNS unchanged (`/etc/easydns/keys.d/xfr.c
 included by the default configuration) and used as `tsig_key: xfr-key`.
 Details and checks: [migration-from-bind.md](migration-from-bind.md).
 
-## Variant 9 – EasyDNS as primary, BIND as secondary
+## Variant 9 - EasyDNS as primary, BIND as secondary
 
 Without a key: EasyDNS `transfer_acl: ["<BIND IP>/32"]`, `notify: ["<BIND IP>:53"]`; BIND:
 `zone "example.com" { type secondary; primaries { 192.0.2.10; }; file "secondary/example.com.db"; };`
@@ -207,7 +207,7 @@ zone "example.com" {
 };
 ```
 
-## Variant 10 – optional: different keys per zone / per secondary
+## Variant 10 - optional: different keys per zone / per secondary
 
 Keys are per zone, so different customers or providers can have separate secrets:
 ```yaml

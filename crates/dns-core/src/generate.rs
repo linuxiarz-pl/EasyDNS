@@ -1,6 +1,6 @@
 //! BIND `$GENERATE` (zone file directive), expanded before parsing.
 //!
-//! `$GENERATE start-stop[/step] lhs [ttl] [class] type rhs…`
+//! `$GENERATE start-stop[/step] lhs [ttl] [class] type rhs...`
 //!
 //! In `lhs` and `rhs`, `$` is the iterator, `${offset[,width[,base]]}` formats it
 //! (`base`: `d` decimal, `o` octal, `x`/`X` hex, `n`/`N` reversed nibbles separated by
@@ -50,7 +50,7 @@ pub fn expand(text: &str) -> CoreResult<Cow<'_, str>> {
         }
         let lhs = toks[1];
         let rest = &toks[2..];
-        // [ttl] [class] type rhs…  (ttl and class in either order)
+        // [ttl] [class] type rhs...  (ttl and class in either order)
         let mut j = 0;
         let mut middle: Vec<&str> = Vec::new();
         while j < rest.len() && j < 2 && (is_ttl(rest[j]) || is_class(rest[j])) {
@@ -100,7 +100,7 @@ fn is_ttl(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || "smhdwSMHDW".contains(c)) && s.starts_with(|c: char| c.is_ascii_digit())
 }
 
-/// Replace `$`, `${…}` and `\$` in one token.
+/// Replace `$`, `${...}` and `\$` in one token.
 fn subst(t: &str, v: u64) -> Result<String, String> {
     let mut o = String::with_capacity(t.len() + 8);
     let mut chars = t.char_indices().peekable();

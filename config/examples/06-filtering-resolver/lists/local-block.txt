@@ -1,0 +1,7 @@
+# One rule per line: example.com (name and subdomains), =example.com (only the name),
+# *.example.com (only subdomains), /regex/, or hosts-file lines (0.0.0.0 name).
+ads.example
+=exact-only.example
+*.doubleclick.example
+/^track[0-9]+\.example\.net$/
+0.0.0.0 old-hosts-format.example

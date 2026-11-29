@@ -25,6 +25,6 @@ resolution: { default: forward }   # or forwardthenrecursive
 * Forwarded answers are cached in a namespace per rule; private forward zones are never
   sent to public upstreams or the root.
 * Identical concurrent questions are sent upstream once (query coalescing).
-* **Encrypted upstreams** (`tls://…#name`, `https://…#name`) keep their connections open:
+* **Encrypted upstreams** (`tls://...#name`, `https://...#name`) keep their connections open:
   a DoT connection pool and a multiplexed HTTP/2 connection for DoH. Private CAs:
   `upstreams.tls_ca_file`. Full guide: [secure-dns.md](secure-dns.md).

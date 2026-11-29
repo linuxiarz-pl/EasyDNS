@@ -19,7 +19,7 @@ This writes `/etc/easydns/data/zones/primary/example.com.zone` and
 zones:
   - name: example.com
     type: primary
-    file: zones/primary/example.com.zone            # relative to data_dir → /etc/easydns/data/zones/primary/example.com.zone
+    file: zones/primary/example.com.zone            # relative to data_dir -> /etc/easydns/data/zones/primary/example.com.zone
     transfer_acl: ["198.51.100.20/32"]      # secondaries allowed to AXFR/IXFR (default: nobody)
     notify: ["198.51.100.20:53"]            # NOTIFY after every change
     serial_strategy: increment              # increment | unixtime | date (YYYYMMDDnn)
@@ -56,10 +56,10 @@ variants (with or without TSIG, hidden primary, BIND interop) are in
 
 ```
 $ORIGIN example.com.
-$GENERATE 1-100     host-$       A     192.0.2.$          ; host-1 … host-100
+$GENERATE 1-100     host-$       A     192.0.2.$          ; host-1 ... host-100
 $GENERATE 0-15/5    dhcp-${0,3,d} A    10.0.0.$           ; dhcp-000, dhcp-005, dhcp-010, dhcp-015
 $GENERATE 1-254     $.2.0.192.in-addr.arpa. PTR  host-$.example.com.
-$GENERATE 10-12     srv${-9,2,x}  CNAME s$                ; srv01 → s10 … (offset -9, width 2, hex)
+$GENERATE 10-12     srv${-9,2,x}  CNAME s$                ; srv01 -> s10 ... (offset -9, width 2, hex)
 ```
 
 Modifiers `${offset,width,base}` with base `d o x X n N`; at most 65 536 records per
@@ -73,7 +73,7 @@ www.new     IN A      192.0.2.9
 ```
 
 `www.old.example.com A` is answered with the DNAME, a synthesised CNAME
-(`www.old → www.new`) and the A record; when the synthesised name would be longer than
+(`www.old -> www.new`) and the A record; when the synthesised name would be longer than
 255 octets the answer is YXDOMAIN. The resolver follows DNAME chains and validates them
 in signed zones. Check: `easydig www.old.example.com A`.
 
@@ -87,14 +87,14 @@ with standard clients: `nsupdate`, ISC/Kea DHCP, certbot `dns-rfc2136`, acme.sh
 |---|---|---|
 | **IP only, no key** | `update_acl: [addresses]` (alias `allow_update`) | `allow-update { 192.0.2.7; };` |
 | **Key, whole zone** | `update_keys: [key]` (+ optional `update_acl`) | `allow-update { key k; };` |
-| **Per-record rules** | `update_policy: ["grant …", …]` (+ optional `update_acl`) | `update-policy { grant …; };` |
+| **Per-record rules** | `update_policy: ["grant ...", ...]` (+ optional `update_acl`) | `update-policy { grant ...; };` |
 
 `update_policy` and `update_keys` cannot be combined (as in BIND). When `update_acl` is
 set together with keys or a policy, the source address must match **as well**.
 Every accepted and refused update is written to the audit log
 (`<data_dir>/audit.log`, `GET /api/v1/audit`) and counted in `dns_updates_total` / `dns_updates_refused_total`.
 
-### Model 1 – IP-based updates, no keys
+### Model 1 - IP-based updates, no keys
 
 ```yaml
   - name: example.com
@@ -116,7 +116,7 @@ on networks without anti-spoofing filters, so keep the list short (single hosts,
 networks), limit port 53 with a firewall, or use a key for anything reachable from the
 Internet. `easydns check-config` refuses `update_acl: [any]` without a key.
 
-### Model 2 – one key for the whole zone
+### Model 2 - one key for the whole zone
 
 ```yaml
   - name: example.com
@@ -126,7 +126,7 @@ Internet. `easydns check-config` refuses `update_acl: [any]` without a key.
     update_acl: ["192.168.1.0/24"]       # optional extra restriction
 ```
 
-### Model 3 – per-record rules (`update_policy`, BIND `update-policy`)
+### Model 3 - per-record rules (`update_policy`, BIND `update-policy`)
 
 Rules are written exactly as in BIND (without the trailing `;`):
 
@@ -134,7 +134,7 @@ Rules are written exactly as in BIND (without the trailing `;`):
 grant|deny <key name> <rule type> [<name>] [<types> ...]
 ```
 
-| Rule type | Matches records whose owner is… | Needs `<name>` |
+| Rule type | Matches records whose owner is... | Needs `<name>` |
 |---|---|---|
 | `name` | exactly `<name>` | yes |
 | `subdomain` | `<name>` or anything below it | yes |
@@ -143,14 +143,14 @@ grant|deny <key name> <rule type> [<name>] [<types> ...]
 | `self` | equal to the key name | no (BIND's placeholder `*` is accepted) |
 | `selfsub` | the key name or below it | no |
 
-* Types: a list such as `TXT` or `A AAAA` (case-insensitive). No list = every type except
+* Types: a list such as `TXT` or `A AAAA DHCID` (case-insensitive; `TYPE<n>` for others). No list = every type except
   SOA, NS, RRSIG, NSEC, NSEC3 (as in BIND); `ANY` = every type, including deleting all
   RRsets at a name.
 * Identity: the TSIG key name; `*` = any key known to the server.
 * Every record of an update must be granted; the **first matching rule** decides
   (`deny` rules can carve out exceptions). Unsigned updates are refused.
 * Not supported: Kerberos/GSS identities (`krb5-*`, `ms-*`), `tcp-self`, `6to4-self`,
-  `external` – `check-config` reports them as errors instead of ignoring them.
+  `external` - `check-config` reports them as errors instead of ignoring them.
 
 #### Example: translating a BIND master zone
 
@@ -173,7 +173,7 @@ zone "example.com" {
 };
 ```
 
-EasyDNS – `/etc/easydns/zones.d/example.com.yaml`:
+EasyDNS - `/etc/easydns/zones.d/example.com.yaml`:
 ```yaml
 - name: example.com
   type: primary
@@ -197,7 +197,7 @@ cp /etc/bind/keys.conf /etc/easydns/keys.d/keys.conf
 chown root:easydns /etc/easydns/keys.d/keys.conf && chmod 640 /etc/easydns/keys.d/keys.conf
 ```
 ```
-# /etc/easydns/keys.d/keys.conf – BIND syntax, as is
+# /etc/easydns/keys.d/keys.conf - BIND syntax, as is
 key "wildcard.h.example.com" {
         algorithm hmac-sha512;
         secret "base64-secret";

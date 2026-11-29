@@ -1,6 +1,6 @@
 //! DNSSEC primitives shared by the signer (primary) and the validator (resolver, ednssec):
 //! key generation/loading, RRset signing, RRSIG verification, DS matching and
-//! NSEC/NSEC3 denial-of-existence checks (RFC 4033–4035, RFC 5155).
+//! NSEC/NSEC3 denial-of-existence checks (RFC 4033-4035, RFC 5155).
 use std::collections::BTreeSet;
 
 use data_encoding::{BASE32_DNSSEC, BASE64};
@@ -85,7 +85,7 @@ impl ZoneKey {
         Ok(Self { dnskey, tag, ksk, signing })
     }
 
-    /// Set the REVOKE bit (RFC 5011 §3); the key tag changes accordingly.
+    /// Set the REVOKE bit (RFC 5011 section 3); the key tag changes accordingly.
     pub fn revoke(&mut self) -> CoreResult<()> {
         let pk = self.dnskey.public_key().clone();
         self.dnskey = DNSKEY::new(true, self.ksk, true, pk);
@@ -132,7 +132,7 @@ impl ZoneKey {
 /// Serialise a private key for storage (`<zone>.<tag>.<ksk|zsk>.key`).
 pub fn key_file_contents(alg: KeyAlgorithm, ksk: bool, pkcs8: &[u8]) -> String {
     format!(
-        "; EasyDNS DNSSEC private key – keep secret\nalgorithm: {}\nflags: {}\npkcs8: {}\n",
+        "; EasyDNS DNSSEC private key - keep secret\nalgorithm: {}\nflags: {}\npkcs8: {}\n",
         serde_json::to_value(alg).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(),
         if ksk { 257 } else { 256 },
         BASE64.encode(pkcs8)
@@ -192,7 +192,7 @@ pub fn algorithm_supported(a: Algorithm) -> bool {
 }
 
 /// Verify that `rrset` is signed by one of `rrsigs` using one of `keys`, at time `now`.
-/// Returns the key tag that validated. RFC 4035 §5.3.
+/// Returns the key tag that validated. RFC 4035 section 5.3.
 pub fn verify_rrset(owner: &Name, rrset: &[Record], rrsigs: &[Record], keys: &[DNSKEY], signer: &Name, now: u32) -> Result<u16, String> {
     verify_rrset_inner(owner, rrset, rrsigs, keys, signer, now, false)
 }
@@ -249,7 +249,7 @@ fn verify_rrset_inner(
             if k.calculate_key_tag().ok() != Some(i.key_tag) {
                 continue;
             }
-            // RFC 4035 §5.3.3: verify using the original TTL, owner per labels field.
+            // RFC 4035 section 5.3.3: verify using the original TTL, owner per labels field.
             let mut set: Vec<Record> = rrset.to_vec();
             for x in &mut set {
                 x.ttl = i.original_ttl;
@@ -278,7 +278,7 @@ pub fn ds_matches(ds: &DS, owner: &Name, key: &DNSKEY) -> bool {
     ds.key_tag() == key.calculate_key_tag().unwrap_or(0) && ds.algorithm() == key.algorithm() && ds.covers(owner, key).unwrap_or(false)
 }
 
-/// RFC 4034 §6.1 canonical ordering helper: is `name` strictly between `owner` and `next`
+/// RFC 4034 section 6.1 canonical ordering helper: is `name` strictly between `owner` and `next`
 /// (taking the wrap-around at the end of the chain into account)?
 pub fn nsec_covers(owner: &Name, next: &Name, name: &Name) -> bool {
     if owner < next {

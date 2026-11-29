@@ -98,7 +98,7 @@ pub fn render(a: &CreateArgs, serial: u32) -> Result<(String, String), String> {
         ns_list.push((fqdn(n)?, ip));
     }
     let mut out = String::new();
-    out.push_str(&format!("; {zname} – created by `easydns zone create`\n$ORIGIN {zname}\n$TTL {}\n", a.ttl));
+    out.push_str(&format!("; {zname} - created by `easydns zone create`\n$ORIGIN {zname}\n$TTL {}\n", a.ttl));
     out.push_str(&format!(
         "@\tIN SOA {} {} (\n\t\t{serial} ; serial\n\t\t3600       ; refresh\n\t\t900        ; retry\n\t\t1209600    ; expire\n\t\t300 )      ; negative TTL\n",
         ns_list[0].0.to_ascii(),
@@ -137,7 +137,7 @@ pub fn render(a: &CreateArgs, serial: u32) -> Result<(String, String), String> {
     let _ = glue_used_apex;
 
     let file = format!("zones/primary/{bare}.zone");
-    let mut def = format!("# {bare} – created by `easydns zone create`\n- name: {bare}\n  type: primary\n  file: {file}\n");
+    let mut def = format!("# {bare} - created by `easydns zone create`\n- name: {bare}\n  type: primary\n  file: {file}\n");
     let list = |v: &[String]| v.iter().map(|x| format!("\"{x}\"")).collect::<Vec<_>>().join(", ");
     if !a.allow_transfer.is_empty() {
         def.push_str(&format!("  transfer_acl: [{}]      # IP only; add transfer_tsig_key to require a key\n", list(&a.allow_transfer)));

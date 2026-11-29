@@ -20,8 +20,8 @@ Life cycle:
    at the local serial and end at the announced serial; the resulting zone is fully
    validated. Only then is it swapped in atomically and persisted (tmp+fsync+rename).
    An incomplete or invalid transfer never replaces the valid copy.
-4. **Timers:** success → next refresh after REFRESH; failure → after RETRY;
-   no success within EXPIRE → the zone is **expired**: queries get SERVFAIL (never stale
+4. **Timers:** success -> next refresh after REFRESH; failure -> after RETRY;
+   no success within EXPIRE -> the zone is **expired**: queries get SERVFAIL (never stale
    authoritative data) until a refresh succeeds.
 5. **NOTIFY** from allowed sources (or signed with the zone's TSIG key) triggers an
    immediate refresh. `easydns zones sync <zone>` / `POST /api/v1/zones/{zone}/sync` too.
@@ -33,7 +33,7 @@ first primary that answers, so its TSIG signature is checked by the primary (the
 does not need the key), and the primary's answer is returned to the client. After a
 successful update the secondary refreshes the zone at once. Without the setting a
 secondary answers UPDATE with NOTIMP. Do not let two secondaries list each other as
-primaries – an update would bounce between them until it times out.
+primaries - an update would bounce between them until it times out.
 
 Status (serial, source, last/next refresh, expiry, last error):
 `easydns zones show <zone>`, `GET /api/v1/zones/{zone}`, metrics `dns_zone_serial`,
@@ -46,7 +46,7 @@ the primary. A secondary can itself NOTIFY further secondaries (`notify:`).
 
 Provision secondaries through a zone instead of editing every secondary's configuration.
 
-On the **primary** (producer) – the catalog is generated from the zones that name it:
+On the **primary** (producer) - the catalog is generated from the zones that name it:
 
 ```yaml
 zones:
@@ -59,7 +59,7 @@ The catalog (`<data_dir>/zones/catalog/catalog.example.zone`, schema version 2) 
 `<id>.zones PTR <member>.` per member; ids are stable and the serial changes only when the
 member list changes. Adding a zone with `catalog_member` and reloading is all it takes.
 
-On each **secondary** (consumer) – one entry for the catalog:
+On each **secondary** (consumer) - one entry for the catalog:
 
 ```yaml
 zones:

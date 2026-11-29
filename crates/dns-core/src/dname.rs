@@ -30,7 +30,7 @@ pub fn record(owner: Name, ttl: u32, target: &Name) -> CoreResult<Record> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TooLong;
 
-/// RFC 6672 §2.2: replace the `owner` suffix of `qname` (strictly below it) with `target`.
+/// RFC 6672 section 2.2: replace the `owner` suffix of `qname` (strictly below it) with `target`.
 /// `Ok(None)` when `qname` is not below `owner`; `Err` when the result is too long
 /// (the server answers YXDOMAIN).
 pub fn substitute(qname: &Name, owner: &Name, target: &Name) -> Result<Option<Name>, TooLong> {
@@ -71,7 +71,7 @@ mod tests {
         assert_eq!(c.ttl, 300);
         assert!(synthesize(&n("old.example."), &d).unwrap().is_none(), "the owner itself is not redirected");
         assert!(synthesize(&n("x.other.example."), &d).unwrap().is_none());
-        // too long → YXDOMAIN
+        // too long -> YXDOMAIN
         let long = format!("{}.old.example.", ["a".repeat(63), "b".repeat(63), "c".repeat(63)].join("."));
         let big = record(n("old.example."), 1, &n(&format!("{}.net.", "d".repeat(60)))).unwrap();
         assert!(synthesize(&n(&long), &big).is_err());

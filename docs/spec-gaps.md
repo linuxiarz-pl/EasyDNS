@@ -4,9 +4,9 @@ What EasyDNS 0.1.4 does not do yet, does only partly, or has not been verified o
 automated tests. Everything not listed here is implemented and covered by tests
 (see [testing.md](testing.md)). Planned work is in the README roadmap.
 
-Status: **missing** – not implemented; **partial** – implemented with the limits described;
-**untested** – implemented, but not verified by running it in a real environment;
-**done** – listed here because it was a gap in an earlier version.
+Status: **missing** - not implemented; **partial** - implemented with the limits described;
+**untested** - implemented, but not verified by running it in a real environment;
+**done** - listed here because it was a gap in an earlier version.
 
 ## Features
 
@@ -14,8 +14,8 @@ Status: **missing** – not implemented; **partial** – implemented with the li
 |---|---|---|---|
 | Listeners | several listeners with socket re-use | done | UDP socket group per address with SO_REUSEPORT (`server.udp_sockets`); one TCP listener per address |
 | Zone data | DNAME | done | zone files, API, transfers, answers with synthesised CNAME, resolver chain following and validation |
-| Zone data | `$GENERATE` in zone files | done | BIND syntax incl. modifiers; ≤ 65 536 records per directive |
-| Zone data | compact storage for very large zones | done | wire-format RRsets (0.1.4): 1 M records load in 1.6 s and need 350 MB (BIND 9.18: 1.1–2.6 s, 311 MB) |
+| Zone data | `$GENERATE` in zone files | done | BIND syntax incl. modifiers; <= 65 536 records per directive |
+| Zone data | compact storage for very large zones | done | wire-format RRsets (0.1.4): 1 M records load in 1.6 s and need 350 MB (BIND 9.18: 1.1-2.6 s, 311 MB) |
 | Zone data | RFC 3597 unknown types | done | in zone files and on the wire |
 | Primary | DNSSEC signing | done | NSEC or NSEC3 (opt-out), Ed25519/Ed448/ECDSA, automated ZSK (pre-publication) and KSK (double-KSK) rollover, CDS/CDNSKEY |
 | Primary | DNSSEC algorithm rollover | missing | changing the algorithm is a manual procedure ([dnssec.md](dnssec.md)) |
@@ -33,7 +33,7 @@ Status: **missing** – not implemented; **partial** – implemented with the li
 | Policy | block list update schedule | done | `policy.update_interval`, conditional downloads, bad downloads keep the previous list |
 | Policy | rules by record type | done | `policy.block_types`, per-list and per-client `types` |
 | Policy | per-client/per-subnet policies | done | `policy.client_policies`, per-view recursion/forwarding |
-| Local data | hosts files (`/etc/hosts`, dnsmasq style) | done | A/AAAA/PTR from hosts-format files before zones and resolution, auto-reload on change; no DHCP-lease names – see [hosts.md](hosts.md) |
+| Local data | hosts files (`/etc/hosts`, dnsmasq style) | done | A/AAAA/PTR from hosts-format files before zones and resolution, auto-reload on change; no DHCP-lease names - see [hosts.md](hosts.md) |
 | Policy | RPZ | partial | QNAME, client-IP and response-IP triggers, all common actions, feeds over AXFR/IXFR; no `NSDNAME`/`NSIP` triggers |
 | Policy | response rate limiting (RRL) | done | per client prefix and response class with slip (`rate_limit.responses`) |
 | Transports | DoH over HTTP/2 | done | server: HTTP/2 + HTTP/1.1 (ALPN), h2c behind a proxy |
@@ -42,7 +42,7 @@ Status: **missing** – not implemented; **partial** – implemented with the li
 | Operations | memory control | partial | limits on cache entries, connections, in-flight queries and sizes; no hard RSS limit |
 | Operations | hot reload of listeners / TLS settings / cache size | partial | need a restart, reported in `restart_required` (certificate files themselves are reloaded automatically) |
 | Operations | hiding domain names in logs | partial | client IPs are anonymised; names in the query log are not masked (the query log is off by default) |
-| Configuration | modular configuration (include) | done | `include: ["zones.d/*.yaml", "keys.d/*.conf"]` – zones, keys, ACLs, forward zones in separate files |
+| Configuration | modular configuration (include) | done | `include: ["zones.d/*.yaml", "keys.d/*.conf"]` - zones, keys, ACLs, forward zones in separate files |
 | API | token revocation/rotation | partial | via configuration change + reload; no endpoint; no JWT/mTLS |
 | API | users with roles | partial | tokens with admin/read-only roles; no user accounts |
 | API | path aliases | by design | only `/api/v1` |

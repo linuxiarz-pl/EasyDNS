@@ -1,5 +1,5 @@
 {{define "content"}}{{$z := .Data.Zone}}{{$back := printf "/zones/%s" $z.Name}}
-<p class="sub">{{$z.Kind}} · serial {{$z.Serial}} · {{num $z.Records}} records · views {{join $z.Views ", "}}{{if $z.Catalog}} · member of {{$z.Catalog}}{{end}}</p>
+<p class="sub">{{$z.Kind}} &middot; serial {{$z.Serial}} &middot; {{num $z.Records}} records &middot; views {{join $z.Views ", "}}{{if $z.Catalog}} &middot; member of {{$z.Catalog}}{{end}}</p>
 <nav class="tabs">
   <a href="?tab=records"{{if eq .Data.Tab "records"}} class="on"{{end}}>Records</a>
   <a href="?tab=dnssec"{{if eq .Data.Tab "dnssec"}} class="on"{{end}}>DNSSEC</a>
@@ -22,7 +22,7 @@
   <label class="grow">or <code>$GENERATE</code> <input name="generate" placeholder="1-50 host$ A 192.0.2.$"></label>
   <button class="primary">Add</button></form>
 {{else if eq .Data.Tab "dnssec"}}{{$d := .Data.DNSSEC}}
-{{if not $d.Keys}}<div class="card"><p>This zone is not signed.</p>{{template "act" (act $.CSRF "sign-zone" $back "Sign with ECDSAP256 + NSEC3…")}}</div>
+{{if not $d.Keys}}<div class="card"><p>This zone is not signed.</p>{{template "act" (act $.CSRF "sign-zone" $back "Sign with ECDSAP256 + NSEC3&hellip;")}}</div>
 {{else}}
 <div class="grid2">
 <div class="card"><h2>Denial of existence</h2><dl class="kv"><dt>Method</dt><dd>{{$d.Denial}}</dd><dt>Iterations</dt><dd>{{$d.NSEC3Iter}} (RFC 9276)</dd><dt>Salt</dt><dd>{{$d.NSEC3Salt}}</dd><dt>Opt-out</dt><dd>{{$d.NSEC3OptOut}}</dd></dl></div>
@@ -48,6 +48,6 @@
 {{end}}
 {{define "keys"}}
 <div class="card"><h2>Keys &amp; rollover schedule</h2><table><thead><tr><th>Tag</th><th>Role</th><th>Algorithm</th><th>State</th><th>Created</th><th>Next event</th><th></th></tr></thead><tbody>
-{{range .Keys}}<tr><td class="n">{{.Tag}}</td><td>{{.Role}}</td><td>{{.Algorithm}}</td><td><span class="pill{{if eq .State "active"}} ok{{else}} warn{{end}}">{{.State}}</span></td><td>{{date .Created}}</td><td>{{.NextEvent}} · {{rel .NextAt}}</td>
+{{range .Keys}}<tr><td class="n">{{.Tag}}</td><td>{{.Role}}</td><td>{{.Algorithm}}</td><td><span class="pill{{if eq .State "active"}} ok{{else}} warn{{end}}">{{.State}}</span></td><td>{{date .Created}}</td><td>{{.NextEvent}} &middot; {{rel .NextAt}}</td>
 <td>{{template "act" (act $.CSRF "key-roll-now" $.Back "Roll now")}}</td></tr>{{end}}</tbody></table></div>
 {{end}}

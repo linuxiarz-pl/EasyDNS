@@ -1,4 +1,4 @@
-//! `ednssec` / `easydnssec` – DNSSEC chain-of-trust diagnostics (delv-like).
+//! `ednssec` / `easydnssec` - DNSSEC chain-of-trust diagnostics (delv-like).
 //!
 //! Resolves iteratively from the root with validation and reports, for every zone cut on
 //! the way to the name, its DS/DNSKEY key tags and key state, then the validation result
@@ -16,7 +16,7 @@ use serde_json::json;
 use crate::common::*;
 
 #[derive(Parser, Debug)]
-#[command(name = "ednssec", version = VERSION, about = "EasyDNSSEC – validate a name and show the chain of trust")]
+#[command(name = "ednssec", version = VERSION, about = "EasyDNSSEC - validate a name and show the chain of trust")]
 pub struct Args {
     pub name: String,
     #[arg(default_value = "A")]

@@ -1,0 +1,10 @@
+$ORIGIN example.com.
+$TTL 3600
+; ns1/ns2 are the public BIND secondaries; the hidden primary is not listed in NS
+@          IN SOA ns1 hostmaster 2026112901 3600 600 1209600 300
+           IN NS  ns1
+           IN NS  ns2
+ns1        IN A   198.51.100.53
+ns1        IN AAAA 2001:db8:53::53
+ns2        IN A   203.0.113.53
+www        IN A   192.0.2.10

@@ -1,4 +1,4 @@
-//! `easydns` (short: `edns`) – run and administer an EasyDNS server.
+//! `easydns` (short: `edns`) - run and administer an EasyDNS server.
 //!
 //! Exit codes: 0 ok, 1 runtime/operation error, 2 invalid usage or configuration,
 //! 3 cannot reach the local API.
@@ -457,7 +457,7 @@ fn api_token(cli: &Cli) -> Result<Option<String>, ExitCode> {
             );
             Err(ExitCode::from(1))
         }
-        // server not started yet (token not created) – let the request report the real problem
+        // server not started yet (token not created) - let the request report the real problem
         Err(_) => Ok(None),
     }
 }

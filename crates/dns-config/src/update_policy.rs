@@ -117,8 +117,7 @@ fn looks_like_type(s: &str) -> bool {
     if s == "*" {
         return false; // hickory parses "*" as ANY; in rules it is a name/identity placeholder
     }
-    let u = s.to_ascii_uppercase();
-    u == "ANY" || u.parse::<dns_core::proto::rr::RecordType>().is_ok_and(|t| !matches!(t, dns_core::proto::rr::RecordType::Unknown(_)))
+    s.eq_ignore_ascii_case("ANY") || dns_core::names::parse_rtype(s).is_some()
 }
 
 impl UpdateRule {
@@ -197,6 +196,9 @@ mod tests {
         let r = UpdateRule::parse("grant host-key. selfsub AAAA").unwrap();
         assert_eq!(r.types, vec!["AAAA"]);
         assert!(UpdateRule::parse("grant k zonesub").unwrap().types.is_empty());
+        // DHCID (RFC 4701, DHCP DDNS) and RFC 3597 TYPEnnn are accepted
+        assert_eq!(UpdateRule::parse("grant dhcp subdomain dhcp.example.com. A AAAA DHCID").unwrap().types.len(), 3);
+        assert!(UpdateRule::parse("grant k zonesub TYPE65280").is_ok());
     }
 
     #[test]

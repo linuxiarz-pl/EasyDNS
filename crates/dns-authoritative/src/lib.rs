@@ -1,11 +1,11 @@
 //! EasyDNS authoritative engine.
 //!
-//! * [`zone`] – validated immutable zone snapshots and the lookup algorithm.
-//! * [`journal`] – persistent IXFR journal.
-//! * [`xfr`] – AXFR/IXFR response generation (server side) and IXFR application.
-//! * [`store`] – the set of served zones (Primary/Secondary) with atomic swaps.
-//! * [`secondary`] – SOA-timer driven synchronisation.
-//! * [`update`] – RFC 2136 dynamic updates.
+//! * [`zone`] - validated immutable zone snapshots and the lookup algorithm.
+//! * [`journal`] - persistent IXFR journal.
+//! * [`xfr`] - AXFR/IXFR response generation (server side) and IXFR application.
+//! * [`store`] - the set of served zones (Primary/Secondary) with atomic swaps.
+//! * [`secondary`] - SOA-timer driven synchronisation.
+//! * [`update`] - RFC 2136 dynamic updates.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod journal;

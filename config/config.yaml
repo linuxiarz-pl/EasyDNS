@@ -1,10 +1,10 @@
-# EasyDNS – default configuration, installed as /etc/easydns/config.yaml.
+# EasyDNS - default configuration, installed as /etc/easydns/config.yaml.
 #
 # Hybrid node: authoritative for your own zones + recursive resolver for the LAN.
 #   check:     easydns check-config
 #   new zone:  easydns zone create example.com --ns ns1.example.com --ip 192.0.2.1
 #   reload:    easydns reload        (or: systemctl reload easydns)
-#   status:    easydns status        (no API key needed – see api.local_token)
+#   status:    easydns status        (no API key needed - see api.local_token)
 
 # Zone definitions (one file per zone) and TSIG keys (BIND `key "..." { ... };` files can
 # be copied here unchanged).

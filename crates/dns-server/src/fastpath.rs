@@ -1,11 +1,11 @@
 //! Cache-miss fast path for authoritative answers.
 //!
-//! For the common query shape – one question, class IN, at most an OPT record, no TSIG –
+//! For the common query shape - one question, class IN, at most an OPT record, no TSIG -
 //! the question is read straight from the wire (no `Message` decode) and the answer is
 //! written straight into the output buffer (no `Message` assembly; records are emitted by
 //! one encoder positioned in the buffer, so name compression stays correct). Everything
 //! else (CNAMEs leaving the zone, referrals, truncation, TSIG, EDNS versions > 0, hosts
-//! files, query logging …) falls back to the full path, which remains the reference: a
+//! files, query logging ...) falls back to the full path, which remains the reference: a
 //! differential test checks that both produce the same message.
 use std::net::IpAddr;
 

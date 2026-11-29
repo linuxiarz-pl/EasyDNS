@@ -152,7 +152,7 @@ pub fn error(status: StatusCode, msg: &str) -> Response {
     (status, axum::Json(serde_json::json!({ "error": { "status": status.as_u16(), "message": msg } }))).into_response()
 }
 
-/// Middleware: ACL → rate limit → authentication → role check.
+/// Middleware: ACL -> rate limit -> authentication -> role check.
 /// Control socket: whoever can open the socket file is an administrator.
 #[cfg(unix)]
 pub async fn guard_unix(ConnectInfo(peer): ConnectInfo<crate::UnixPeer>, mut req: Request, next: Next) -> Response {

@@ -249,7 +249,7 @@ policy: {{ rpz: [ {{ zone: rpz.local }} ] }}
     assert_eq!(rc(&q(s, "x.y.ads.example.net.", RecordType::A).await), ResponseCode::NXDomain);
     assert_eq!(answers(&q(s, "ok.ads.example.net.", RecordType::A).await), vec!["A 192.0.2.82"], "passthru");
     assert_eq!(answers(&q(s, "shop.example.net.", RecordType::A).await), vec!["A 192.0.2.99"], "local data");
-    // response IP trigger: the real answer contains a listed address → NODATA
+    // response IP trigger: the real answer contains a listed address -> NODATA
     let m = q(s, "evil.example.net.", RecordType::A).await;
     assert_eq!((rc(&m), m.answers.len()), (ResponseCode::NoError, 0));
     // the feed changes: the new rule applies without a reload

@@ -10,7 +10,7 @@ zones:
     # copy kept in /etc/easydns/data/zones/secondary/example.com.zone
 resolution: { default: refuse }
 
-# Optional – sign transfer requests with a TSIG key (the primary must require the same key):
+# Optional - sign transfer requests with a TSIG key (the primary must require the same key):
 # keys:
 #   - { name: xfr-key, algorithm: hmac-sha256, secret: "file:/etc/easydns/keys/xfr-key.secret" }
 # and in the zone:

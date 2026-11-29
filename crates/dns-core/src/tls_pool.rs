@@ -4,9 +4,9 @@
 //! doing it per query (as the one-shot helpers in [`crate::tls`] do) makes encrypted
 //! forwarding several times slower than plain DNS. These clients keep connections open:
 //!
-//! * [`DotPool`] – DNS-over-TLS (RFC 7858): a small pool of idle connections, each used
+//! * [`DotPool`] - DNS-over-TLS (RFC 7858): a small pool of idle connections, each used
 //!   for one query at a time (RFC 7766 framing), reused while the server keeps it open.
-//! * [`DohClient`] – DNS-over-HTTPS (RFC 8484) over **HTTP/2**: one multiplexed
+//! * [`DohClient`] - DNS-over-HTTPS (RFC 8484) over **HTTP/2**: one multiplexed
 //!   connection carries all concurrent queries; falls back to HTTP/1.1 when the server
 //!   does not offer `h2` in ALPN.
 //!
@@ -28,7 +28,7 @@ use crate::client::{read_tcp_msg, write_tcp_msg};
 use crate::tls::{DohMethod, connect_tls_stream, doh_exchange};
 use crate::{CoreError, CoreResult};
 
-/// Idle connections older than this are not reused (servers close idle DoT after ~10–30 s).
+/// Idle connections older than this are not reused (servers close idle DoT after ~10-30 s).
 const MAX_IDLE: Duration = Duration::from_secs(20);
 /// Largest accepted DoH response body.
 const MAX_BODY: usize = 65_535;
@@ -179,7 +179,7 @@ impl DohClient {
                 let mut q = query.to_vec();
                 if q.len() >= 2 {
                     q[0] = 0;
-                    q[1] = 0; // RFC 8484 §4.1: ID 0 for cache friendliness
+                    q[1] = 0; // RFC 8484 section 4.1: ID 0 for cache friendliness
                 }
                 let sep = if base.contains('?') { '&' } else { '?' };
                 hyper::Request::get(format!("{base}{sep}dns={}", data_encoding::BASE64URL_NOPAD.encode(&q)))

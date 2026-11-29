@@ -10,5 +10,5 @@
 <input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="back" value="/transports">
 <label>Transport <select name="transport"><option>udp</option><option>dot</option><option>doh</option><option>doq</option><option>doh3</option></select></label>
 <label class="grow">Address <input name="address" placeholder="tls://dns.example@192.0.2.53:853"></label>
-<label class="grow">SPKI pin (sha256/base64) <input name="pin" placeholder="sha256/…"></label><button class="primary">Add</button></form>
+<label class="grow">SPKI pin (sha256/base64) <input name="pin" placeholder="sha256/&hellip;"></label><button class="primary">Add</button></form>
 {{end}}

@@ -23,8 +23,8 @@ Global: `-c/--config` (default `/etc/easydns/config.yaml`), `--api URL`, `--toke
 Exit codes: 0 ok, 1 operation failed, 2 invalid usage/configuration, 3 API unreachable.
 
 **No port, no key needed locally.** Commands that talk to the running server (`status`,
-`reload`, `zones …`, `cache …`, `query`) use the control socket `<data_dir>/control.sock`
-(0.1.4): no TCP port, no token – the socket's file permissions (root and the `easydns`
+`reload`, `zones ...`, `cache ...`, `query`) use the control socket `<data_dir>/control.sock`
+(0.1.4): no TCP port, no token - the socket's file permissions (root and the `easydns`
 group) decide, and every change is audited with your UID. So after installation
 `sudo easydns status` simply works; add your admin user to the `easydns` group to drop
 `sudo`. Without the socket (older server, `api.socket: null`, or `--api URL` given) the CLI
@@ -33,8 +33,8 @@ uses the TCP API on `127.0.0.1:9953` with the local control token
 
 ### Creating a zone
 
-`easydns zone create` writes a minimal, valid primary zone – SOA, NS, glue for in-zone
-name servers and optional apex addresses – into `<data_dir>/zones/primary/<zone>.zone`
+`easydns zone create` writes a minimal, valid primary zone - SOA, NS, glue for in-zone
+name servers and optional apex addresses - into `<data_dir>/zones/primary/<zone>.zone`
 (`/etc/easydns/data/zones/primary/`) and its definition into `/etc/easydns/zones.d/<zone>.yaml`.
 The zone is parsed and validated before anything is written; existing files are never
 overwritten without `--force`.
@@ -51,7 +51,7 @@ easydns zone create example.net --ns ns.example.org --dry-run
 
 Result for the first command:
 ```
-; example.com. – created by `easydns zone create`
+; example.com. - created by `easydns zone create`
 $ORIGIN example.com.
 $TTL 3600
 @	IN SOA ns1.example.com. hostmaster.example.com. (
@@ -78,7 +78,7 @@ ns1	IN A    192.0.2.10
 | `--ip IP` | `@ A`/`@ AAAA`, repeatable; also glue for a default `ns1` without its own address |
 | `--email` | SOA mailbox (`hostmaster@<zone>`) |
 | `--ttl` | `$TTL` (3600) |
-| `--allow-transfer IP` | `transfer_acl` – secondaries allowed to transfer, **no key needed** |
+| `--allow-transfer IP` | `transfer_acl` - secondaries allowed to transfer, **no key needed** |
 | `--notify IP[:PORT]` | secondaries to NOTIFY |
 | `--allow-update IP` | RFC 2136 updates from these addresses without a key |
 | `--no-config` | write only the zone file and print the definition |
@@ -105,9 +105,9 @@ output is structured. Exit codes: 0 success (a DNS answer, also NXDOMAIN for `ed
 | `ezone` / `easyzone` | named-checkzone | `ezone check zones/primary/example.com.zone --origin example.com`, `ezone validate --all -c config.yaml`, `ezone canonical ...` |
 | `econf` / `easyconf` | named-checkconf | `econf check config.yaml`, `econf print config.yaml` |
 | `ebench` / `easybench` | dnsperf | `ebench @127.0.0.1 --qps 1000 --duration 30s -c 50 -d queries.txt` (high load needs `--i-own-this-server`) |
-| `ediff` / `easydiff` | – | `ediff example.com MX @1.1.1.1 @8.8.8.8 --json` (order-insensitive, TTL shown not compared) |
-| `edoh` / `easydoh` | – | `edoh https://1.1.1.1/dns-query example.com --method get`, `--http2` (reports whether h2 was negotiated) |
-| `edot` / `easydot` | – | `edot 1.1.1.1 example.com --tls-name cloudflare-dns.com` |
+| `ediff` / `easydiff` | - | `ediff example.com MX @1.1.1.1 @8.8.8.8 --json` (order-insensitive, TTL shown not compared) |
+| `edoh` / `easydoh` | - | `edoh https://1.1.1.1/dns-query example.com --method get`, `--http2` (reports whether h2 was negotiated) |
+| `edot` / `easydot` | - | `edot 1.1.1.1 example.com --tls-name cloudflare-dns.com` |
 | `ewhois` / `easywhois` | whois | `ewhois example.com` (RDAP via IANA bootstrap), `ewhois --whois 192.0.2.1` |
 
 Output colours are used only on a TTY (`--no-color`, `NO_COLOR`). The default server is the
@@ -116,5 +116,5 @@ first `nameserver` in `/etc/resolv.conf`.
 `ed` and `eh` can clash with existing commands (`ed` is the classic editor). The installer
 links short names only when they are free; long names are always installed.
 
-Compatibility is tested by *meaning*: `scripts/e2e.sh` compares `ed … +short` with `dig … +short`
+Compatibility is tested by *meaning*: `scripts/e2e.sh` compares `ed ... +short` with `dig ... +short`
 after sorting (RRset order and TTLs may differ).

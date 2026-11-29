@@ -1,0 +1,10 @@
+$ORIGIN example.com.
+$TTL 3600
+@          IN SOA ns1 hostmaster 2026112901 3600 600 1209600 300
+           IN NS  ns1
+ns1        IN A   192.0.2.1
+www        IN A   192.0.2.10
+monitor    IN A   192.0.2.90
+monitor    IN TXT "status=ok"
+; dhcp.example.com is filled by the DHCP server (only the apex of the subtree is here)
+dhcp       IN TXT "dynamic names below this point"

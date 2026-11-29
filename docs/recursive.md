@@ -9,7 +9,7 @@ recursion:
 resolution: { default: recursive }
 ```
 
-* Real iterative resolution: root hints → root → TLD → authoritative; no upstream resolver.
+* Real iterative resolution: root hints -> root -> TLD -> authoritative; no upstream resolver.
 * **Anti-poisoning:** random 16-bit IDs, a fresh random source port per query, connected
   UDP sockets, question matching, bailiwick filtering (answers/authority only inside the
   queried server's zone, glue only for names inside the delegating zone), referral sanity
@@ -25,4 +25,4 @@ resolution: { default: recursive }
 * **Access:** recursion only for `allowed_clients` (default loopback). Other clients get
   REFUSED for non-local names; local zones remain visible to them.
 * **Offline testing:** set `authority_port` and point `root_hints` at local test servers
-  (this is how the integration tests run a root→TLD→authoritative chain on 127.0.0.x).
+  (this is how the integration tests run a root->TLD->authoritative chain on 127.0.0.x).

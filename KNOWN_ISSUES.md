@@ -3,20 +3,20 @@
 Items that are **not** implemented are listed explicitly; none of them is faked by a stub.
 
 ## Not implemented
-- **Web panel** – developed as a separate project on top of the REST API (mockup in
+- **Web panel** - developed as a separate project on top of the REST API (mockup in
   `easydns-web/`, not packaged).
-- **RPZ `NSDNAME` / `NSIP` triggers** – zones using them load; those rules are reported and
+- **RPZ `NSDNAME` / `NSIP` triggers** - zones using them load; those rules are reported and
   ignored. QNAME, client-IP and response-IP triggers work.
-- **Catalog zone properties** (`group`, `coo`) – producers do not write them, consumers
+- **Catalog zone properties** (`group`, `coo`) - producers do not write them, consumers
   ignore them; every member is provisioned with the consumer's template.
-- **DNSSEC algorithm rollover** – key rollover within one algorithm is automated; changing
+- **DNSSEC algorithm rollover** - key rollover within one algorithm is automated; changing
   the algorithm is a manual procedure (docs/dnssec.md).
-- **Memory of large zones** – about 10–30 % above BIND 9.18 (1 M records: 350 MB vs 311 MB;
+- **Memory of large zones** - about 10-30 % above BIND 9.18 (1 M records: 350 MB vs 311 MB;
   100 000 signed names: 220 MB vs 172 MB). The first signing of a large zone needs about
   20 % more memory than serving it (100 000 names: ~260 MB while signing).
 - `update_policy` rule types for Kerberos/GSS identities (`krb5-*`, `ms-*`), `tcp-self`,
-  `6to4-self`, `external` – reported as configuration errors.
-- BIND `view` statements in included `named.conf` files – an error; translate views to
+  `6to4-self`, `external` - reported as configuration errors.
+- BIND `view` statements in included `named.conf` files - an error; translate views to
   `resolution.views` (docs/migration-from-bind.md).
 - Conditional forwarding per record type.
 - API token management endpoints, JWT/mTLS, user accounts.
@@ -34,7 +34,7 @@ Items that are **not** implemented are listed explicitly; none of them is faked 
   configuration (by design: answers could otherwise come from the wrong route).
 - DoQ/DoH3 do not accept 0-RTT data (replay protection); clients fall back to 1-RTT.
 - IP-only dynamic updates (`update_acl` without keys) trust the UDP source address, which
-  can be spoofed on networks without ingress filtering – keep such lists to single hosts.
+  can be spoofed on networks without ingress filtering - keep such lists to single hosts.
 - DoH behind a TLS-terminating proxy sees the proxy's address (no `X-Forwarded-For`/PROXY
   protocol support), so ACLs and rate limits apply to the proxy.
 - Rate limiting is per client prefix (IPv4 /32, IPv6 /56) and optionally global; response RRL

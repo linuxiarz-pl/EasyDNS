@@ -1,0 +1,27 @@
+# Example 03 - reverse DNS for IPv6 (ip6.arpa)
+#
+# The prefix 2001:db8:1::/48 has the reverse zone 1.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa:
+# the first 12 hex digits (nibbles) of the address, reversed, one per label.
+# A record's owner name is the remaining 20 nibbles, also reversed.
+#
+#   python3 -c 'import ipaddress; print(ipaddress.ip_address("2001:db8:1::53").reverse_pointer)'
+#   -> 3.5.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.1.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa
+#
+# * servers' PTRs written by hand (with $ORIGIN per /64 to keep the names short)
+# * hosts with SLAAC/DHCPv6 addresses: PTRs added by the DHCPv6 server or the hosts
+#   themselves through dynamic updates (TSIG key), restricted to PTR records
+# * a /56 delegated to a customer with NS records (the customer runs its own reverse zone)
+#
+# Test:  easydig -x 2001:db8:1::53 @::1        eptr 2001:db8:1::53 --check
+keys:
+  - { name: dhcpv6-ddns, algorithm: hmac-sha256, secret: "file:/etc/easydns/keys.d/dhcpv6-ddns.secret" }
+server: { mode: primary, listen: ["0.0.0.0:53", "[::]:53"], data_dir: /etc/easydns/data }
+resolution: { default: refuse }
+zones:
+  - name: 1.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa
+    type: primary
+    file: zones/primary/1.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa.zone
+    transfer_acl: ["2001:db8:53::53/128"]
+    notify: ["[2001:db8:53::53]:53"]
+    update_policy:                        # the key is named in the rule (BIND update-policy)
+      - "grant dhcpv6-ddns subdomain 1.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa. PTR"

@@ -1,4 +1,4 @@
-//! Online DNSSEC signing of primary zones (RFC 4033–4035) with NSEC or NSEC3 (RFC 5155,
+//! Online DNSSEC signing of primary zones (RFC 4033-4035) with NSEC or NSEC3 (RFC 5155,
 //! parameters per RFC 9276) denial of existence.
 //!
 //! Keys live in `keys_dir` as `<zone>.<tag>.<ksk|zsk|csk>.key` (PKCS#8). A KSK (flag 257)
@@ -408,7 +408,7 @@ impl ZoneSigner {
         Zone::from_records(&origin, out).map_err(|e| e.to_string())
     }
 
-    /// Build the NSEC3 chain (RFC 5155 §7.1): one NSEC3 per authoritative name, empty
+    /// Build the NSEC3 chain (RFC 5155 section 7.1): one NSEC3 per authoritative name, empty
     /// non-terminal and delegation point (insecure delegations skipped with opt-out),
     /// ordered by hash, plus NSEC3PARAM at the apex.
     #[allow(clippy::too_many_arguments)]

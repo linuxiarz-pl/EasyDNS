@@ -1,5 +1,5 @@
 //! Reading BIND `named.conf` files directly: `zone`, `acl`, `key`, `masters`/`primaries`
-//! lists, `include` and `options { directory … }`.
+//! lists, `include` and `options { directory ... }`.
 //!
 //! ```text
 //! acl internal { 10.0.0.0/8; 192.168.0.0/16; };
@@ -8,14 +8,14 @@
 //!     file "db.example.com";              // relative to options.directory or this file
 //!     allow-transfer { 192.0.2.2; key xfr-key; };
 //!     also-notify { 192.0.2.2; };
-//!     allow-update { key ddns-key; };      // or update-policy { grant … ; };
+//!     allow-update { key ddns-key; };      // or update-policy { grant ... ; };
 //! };
 //! zone "example.net" { type secondary; primaries { 192.0.2.1 port 5353 key xfr-key; }; };
 //! ```
 //!
 //! Options that EasyDNS does not translate are reported as warnings (logged when the file is
-//! loaded), never silently changed in meaning. Constructs whose meaning cannot be kept –
-//! negated ACL elements (`!10.1.2.3`), `view` – are errors.
+//! loaded), never silently changed in meaning. Constructs whose meaning cannot be kept -
+//! negated ACL elements (`!10.1.2.3`), `view` - are errors.
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ use crate::include::IncludeFile;
 use crate::update_policy::UpdateRule;
 use crate::{ForwardZoneConfig, ZoneConfig, ZoneType};
 
-/// A statement: words, then an optional `{ … }` block of statements.
+/// A statement: words, then an optional `{ ... }` block of statements.
 #[derive(Debug, Clone)]
 struct Stmt {
     words: Vec<String>,
@@ -65,7 +65,7 @@ fn parse_block(toks: &[(Tok, usize)], i: &mut usize, nested: bool) -> Result<Vec
                 Tok::Open => {
                     *i += 1;
                     s.block = Some(parse_block(toks, i, true)?);
-                    // trailing words after the block (`primaries { … } ;`) are not used
+                    // trailing words after the block (`primaries { ... } ;`) are not used
                 }
                 Tok::Semi => {
                     *i += 1;
@@ -111,7 +111,7 @@ pub(crate) fn looks_like_named_conf(text: &str) -> bool {
     first.is_some_and(|w| TOP.contains(&w)) && t.iter().any(|(t, _)| matches!(t, Tok::Word(w) if w != "key" && TOP.contains(&w.as_str())))
 }
 
-/// Address-match list → ACL strings (and keys mentioned with `key name`).
+/// Address-match list -> ACL strings (and keys mentioned with `key name`).
 fn match_list(items: &[Stmt], what: &str) -> Result<(Vec<String>, Vec<String>), Err> {
     let (mut acl, mut keys) = (Vec::new(), Vec::new());
     for it in items {
@@ -139,7 +139,7 @@ fn servers(items: &[Stmt], lists: &BTreeMap<String, Vec<Stmt>>, what: &str, dept
         let w: Vec<&str> = it.words.iter().map(String::as_str).collect();
         let Some(first) = w.first() else { continue };
         let Ok(ip) = first.parse::<IpAddr>() else {
-            // reference to a `primaries name { … };` list
+            // reference to a `primaries name { ... };` list
             let list = lists.get(*first).ok_or_else(|| (it.line, format!("{what}: unknown server list '{first}'")))?;
             if depth > 4 {
                 return Err((it.line, format!("{what}: server lists nested too deeply")));
@@ -165,7 +165,7 @@ fn servers(items: &[Stmt], lists: &BTreeMap<String, Vec<Stmt>>, what: &str, dept
 }
 
 fn block<'a>(s: &'a Stmt, what: &str) -> Result<&'a [Stmt], Err> {
-    s.block.as_deref().ok_or_else(|| (s.line, format!("{what}: expected '{{ … }}'")))
+    s.block.as_deref().ok_or_else(|| (s.line, format!("{what}: expected '{{ ... }}'")))
 }
 
 /// Parse a named.conf-style file. `path` locates relative zone files; `warnings` collects

@@ -1,0 +1,4 @@
+# hosts-format file: address name [aliases...]
+192.168.10.50  lab-server lab
+192.168.10.51  lab-switch
+fd10::50       lab-server

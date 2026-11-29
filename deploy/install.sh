@@ -16,7 +16,7 @@ for pair in edns:easydns ed:easydig eh:easyhost ens:easynslookup etrace:easytrac
   install -m 0755 "$SRC/$long" "$BIN/$long"
   existing="$(command -v "$short" 2>/dev/null || true)"
   if [ -n "$existing" ] && [ "$existing" != "$BIN/$short" ] && [ "$FORCE" != "--force-short-names" ]; then
-    echo "skip: '$short' already exists at $existing – use '$long' (or --force-short-names)"
+    echo "skip: '$short' already exists at $existing - use '$long' (or --force-short-names)"
     continue
   fi
   ln -sf "$long" "$BIN/$short"

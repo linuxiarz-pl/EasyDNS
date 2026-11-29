@@ -182,7 +182,7 @@ type View struct {
 	Forwarders []string `json:"forwarders"`
 }
 
-// CatalogZone (RFC 9432) – planned.
+// CatalogZone (RFC 9432) - planned.
 type CatalogZone struct {
 	Name    string   `json:"name"`
 	Role    string   `json:"role"` // producer | consumer
@@ -191,7 +191,7 @@ type CatalogZone struct {
 	Serial  uint32   `json:"serial"`
 }
 
-// CacheInfo – /cache plus planned persistence fields.
+// CacheInfo - /cache plus planned persistence fields.
 type CacheInfo struct {
 	Entries        int       `json:"entries"`
 	Capacity       int       `json:"capacity"`

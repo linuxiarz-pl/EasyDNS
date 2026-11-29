@@ -9,5 +9,5 @@
 <input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="back" value="/policy">
 <label>Responses/s <input name="rps" value="{{$r.ResponsesPerSecond}}"></label><label>NXDOMAIN/s <input name="nx" value="{{$r.NXDomainsPerSecond}}"></label>
 <label>Errors/s <input name="err" value="{{$r.ErrorsPerSecond}}"></label><label>Window (s) <input name="win" value="{{$r.Window}}"></label><label>Slip <input name="slip" value="{{$r.Slip}}"></label>
-<button class="primary">Save</button><p class="muted grow">Dropped {{num $r.Dropped}} · truncated (slip) {{num $r.Slipped}}</p></form>
+<button class="primary">Save</button><p class="muted grow">Dropped {{num $r.Dropped}} &middot; truncated (slip) {{num $r.Slipped}}</p></form>
 {{end}}

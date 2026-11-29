@@ -9,8 +9,8 @@
 //!
 //! Format (all integers big-endian):
 //! `"EDNSCACHE" 0x01 | u16 fp_len | fp | u64 unix_secs | u32 count |`
-//! `count × { u16 ns | u8 name_len | name (ASCII) | u16 rtype | u8 do | u16 rcode | u8 security |`
-//! `          u8 rank | u32 ttl | u16 n_ans | n_ans × (u16 len | record) | u16 n_auth | … }`
+//! `count x { u16 ns | u8 name_len | name (ASCII) | u16 rtype | u8 do | u16 rcode | u8 security |`
+//! `          u8 rank | u32 ttl | u16 n_ans | n_ans x (u16 len | record) | u16 n_auth | ... }`
 //! Records are DNS wire format without name compression. A damaged file is rejected
 //! as a whole and never panics the loader.
 use std::io::{Read, Write};

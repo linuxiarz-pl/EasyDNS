@@ -1,0 +1,37 @@
+# Example 01 - a DNSSEC-signed primary zone
+#
+# * NSEC3 with the RFC 9276 parameters (0 extra iterations, no salt)
+# * ECDSA P-256 (algorithm 13 - accepted by every registrar), separate KSK and ZSK
+# * automated rollover: ZSK every 90 days (pre-publication), KSK every year (double-KSK);
+#   the old KSK is removed only after the new DS is seen at the parent
+# * CDS/CDNSKEY published, so registries that scan them (.ch, .cz, .se, ...) update the DS
+#
+# Install: copy zones/example.com.zone to /etc/easydns/data/zones/primary/, then
+#   sudo easydns check-config && sudo systemctl reload easydns
+#   sudo easydns dnssec ds --zone example.com --dir /etc/easydns/data/keys/example.com
+# and submit the DS (or DNSKEY) at the registrar. Step-by-step guide: docs/dnssec.md
+server: { mode: primary, listen: ["0.0.0.0:53", "[::]:53"], data_dir: /etc/easydns/data }
+resolution: { default: refuse }          # authoritative only, no recursion
+zones:
+  - name: example.com
+    type: primary
+    file: zones/primary/example.com.zone
+    serial_strategy: date                 # YYYYMMDDnn, bumped on every API/DDNS change
+    transfer_acl: ["192.0.2.53/32", "2001:db8:53::53/128"]   # the secondaries
+    notify: ["192.0.2.53:53", "[2001:db8:53::53]:53"]
+    dnssec:
+      keys_dir: /etc/easydns/data/keys/example.com
+      algorithm: ecdsap256                # ed25519 | ecdsap256 | ecdsap384 | ed448
+      auto_generate: true                 # create the keys on first start
+      split_keys: true                    # KSK + ZSK (false: one CSK)
+      denial: nsec3                       # nsec | nsec3
+      nsec3_iterations: 0
+      nsec3_salt: ""
+      signature_validity: 14d
+      resign_before: 7d
+      zsk_lifetime: 90d                   # 0 = manual rollover
+      ksk_lifetime: 365d
+      propagation_delay: 1h               # time for a change to reach every secondary
+      parent_ds_ttl: 1d                   # TTL of the DS record at the parent
+      publish_cds: true
+      # parental_agents: ["198.51.100.53:53"]   # parent servers asked for the new DS

@@ -5,7 +5,7 @@
 #
 # Scenarios, each run against BIND and EasyDNS with the same data, servers pinned to the
 # first N cores and dnsperf to the rest:
-#   mix        10 000-record zone, 80 % A / 10 % MX / 10 % NXDOMAIN – saturation
+#   mix        10 000-record zone, 80 % A / 10 % MX / 10 % NXDOMAIN - saturation
 #   latency    the same with one query in flight (round trip incl. dnsperf, no queueing)
 #   unique     1 000 000 random non-existent names (no answer reuse: cache-miss path)
 #   dnssec     signed zone (NSEC3, ECDSA P-256), DO=1, 80 % A / 20 % NXDOMAIN
@@ -81,7 +81,7 @@ EOF
 start_bind() { taskset -c "$SRV" "$NAMED" -g -n "$CORES" -c "$W/bind/named.conf" >"$W/named.log" 2>&1 & echo $!; }
 start_easy() { taskset -c "$SRV" "$EASYDNS" run --config "$W/easy.yaml" >"$W/easy.log" 2>&1 & echo $!; }
 wait_port() { for _ in $(seq 1 600); do dig +short +time=1 +tries=1 @127.0.0.1 -p "$1" ns1.example.com 2>/dev/null | grep -q '^127\.' && return; sleep 0.2; done; }
-perf() { # $1 port, $2 queries, $3 extra dnsperf args → "qps avg_ms sd_ms lost%"
+perf() { # $1 port, $2 queries, $3 extra dnsperf args -> "qps avg_ms sd_ms lost%"
   taskset -c "$GEN" dnsperf -s 127.0.0.1 -p "$1" -d "$2" -c 100 -T "$GT" -q 1000 $3 > "$W/p.txt" 2>&1 || true
   python3 - "$W/p.txt" <<'PY'
 import re, sys
@@ -116,7 +116,7 @@ for srv in bind easy; do
   read -r q a s l < <(perf $port "$W/mix.txt" "-l $DURATION");            row "mix (saturation)" "$name" "$q QPS, avg $a ms, lost $l %" "RSS $(rss $pid) MB"
   taskset -c "$GEN" dnsperf -s 127.0.0.1 -p $port -d "$W/mix.txt" -l "$DURATION" -c 1 -q 1 > "$W/lat.txt" 2>&1 || true
   a=$(awk '/Average Latency/{printf "%.1f", $4*1e6}' "$W/lat.txt"); s=$(awk '/Latency StdDev/{printf "%.1f", $4*1e6}' "$W/lat.txt")
-  row "latency, 1 query in flight" "$name" "avg $a µs, stddev $s µs" ""
+  row "latency, 1 query in flight" "$name" "avg $a us, stddev $s us" ""
   read -r q a s l < <(perf $port "$W/unique.txt" "-l $DURATION");          row "unique NXDOMAIN names" "$name" "$q QPS, avg $a ms, lost $l %" ""
   read -r q a s l < <(perf $port "$W/dnssec.txt" "-l $DURATION -D");       row "signed zone, DO=1" "$name" "$q QPS, avg $a ms, lost $l %" "RSS $(rss $pid) MB"
   stop $pid $port
@@ -153,7 +153,7 @@ for srv in bind easy; do
 done
 
 mkdir -p "$OUT"; F="$OUT/scenarios-$(date +%Y%m%d-%H%M%S).md"
-{ echo "# EasyDNS vs BIND – scenarios, $(date -Iseconds)"; echo
-  echo "CPU: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs) · $(nproc) CPUs · server on $CORES core(s), dnsperf on the rest · $DURATION s per run"; echo
+{ echo "# EasyDNS vs BIND - scenarios, $(date -Iseconds)"; echo
+  echo "CPU: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs) - $(nproc) CPUs - server on $CORES core(s), dnsperf on the rest - $DURATION s per run"; echo
   echo "| Scenario | Server | Result | Memory |"; echo "|---|---|---|---|"; printf '%s\n' "${ROWS[@]}"; } > "$F"
 echo ">> $F"; cat "$F"

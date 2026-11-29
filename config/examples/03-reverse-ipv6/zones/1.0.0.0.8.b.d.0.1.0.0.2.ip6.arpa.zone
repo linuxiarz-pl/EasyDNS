@@ -1,0 +1,33 @@
+; Reverse zone for 2001:db8:1::/48.
+$ORIGIN 1.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa.
+$TTL 3600
+@       IN SOA  ns1.example.com. hostmaster.example.com. 2026112901 3600 600 1209600 300
+        IN NS   ns1.example.com.
+        IN NS   ns2.example.com.
+
+; --- subnet 2001:db8:1:0::/64 (servers) ---------------------------------------------
+$ORIGIN 0.0.0.0.1.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa.
+; 2001:db8:1::1
+1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0  IN PTR ns1.example.com.
+; 2001:db8:1::10
+0.1.0.0.0.0.0.0.0.0.0.0.0.0.0.0  IN PTR www.example.com.
+; 2001:db8:1::25
+5.2.0.0.0.0.0.0.0.0.0.0.0.0.0.0  IN PTR mail.example.com.
+; 2001:db8:1::53
+3.5.0.0.0.0.0.0.0.0.0.0.0.0.0.0  IN PTR ns3.example.com.
+; 2001:db8:1::5054:ff:fe12:3456 (SLAAC address of a VM, EUI-64 from MAC 52:54:00:12:34:56)
+6.5.4.3.2.1.e.f.f.f.0.0.4.5.0.5  IN PTR vm1.example.com.
+
+; --- subnet 2001:db8:1:10::/64 (office) ---------------------------------------------
+$ORIGIN 0.1.0.0.1.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa.
+; 2001:db8:1:10::1 (gateway)
+1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0  IN PTR gw-office.example.com.
+; 2001:db8:1:10::80
+0.8.0.0.0.0.0.0.0.0.0.0.0.0.0.0  IN PTR printer.example.com.
+; 2001:db8:1:10::100 ... ::10f - a small static range, generated
+$GENERATE 0-15 ${0,1,x}.0.1.0.0.0.0.0.0.0.0.0.0.0.0.0 PTR host-10${0,1,x}.example.com.
+
+; --- 2001:db8:1:ff00::/56 delegated to a customer ----------------------------------
+$ORIGIN 1.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa.
+f.f     IN NS   ns1.customer.example.
+f.f     IN NS   ns2.customer.example.

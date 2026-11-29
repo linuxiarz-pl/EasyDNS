@@ -1,4 +1,4 @@
-//! `ediff` / `easydiff` – compare answers from several resolvers.
+//! `ediff` / `easydiff` - compare answers from several resolvers.
 //! RRset order is ignored; TTL differences are reported separately and do not
 //! count as a mismatch (TTLs decrease in caches).
 use std::process::ExitCode;
@@ -11,7 +11,7 @@ use serde_json::json;
 use crate::common::*;
 
 #[derive(Parser, Debug)]
-#[command(name = "ediff", version = VERSION, about = "EasyDiff – compare DNS answers from several servers")]
+#[command(name = "ediff", version = VERSION, about = "EasyDiff - compare DNS answers from several servers")]
 pub struct Args {
     pub name: String,
     /// Record type and servers (@1.1.1.1 @8.8.8.8 ...); type defaults to A

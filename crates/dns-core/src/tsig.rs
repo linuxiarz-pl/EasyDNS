@@ -1,10 +1,10 @@
 //! TSIG (RFC 8945) helpers built on hickory-proto's HMAC primitives.
 //!
-//! * [`TsigKey::sign_request`] – client side request signing.
-//! * [`verify_request`] – server side verification of a signed request.
-//! * [`ResponseSigner`] – server side signing of (multi-message) responses.
-//! * [`ResponseVerifier`] – client side verification of (multi-message) responses,
-//!   including the RFC 8945 §5.3.1 rule that intermediate messages may be unsigned.
+//! * [`TsigKey::sign_request`] - client side request signing.
+//! * [`verify_request`] - server side verification of a signed request.
+//! * [`ResponseSigner`] - server side signing of (multi-message) responses.
+//! * [`ResponseVerifier`] - client side verification of (multi-message) responses,
+//!   including the RFC 8945 section 5.3.1 rule that intermediate messages may be unsigned.
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,7 +18,7 @@ use crate::{CoreError, CoreResult};
 
 /// Default allowed clock skew in seconds.
 pub const DEFAULT_FUDGE: u16 = 300;
-/// RFC 8945 §5.3.1: at most 99 unsigned messages between signed ones.
+/// RFC 8945 section 5.3.1: at most 99 unsigned messages between signed ones.
 pub const MAX_UNSIGNED_RUN: usize = 99;
 
 /// Current UNIX time in seconds.
@@ -158,7 +158,7 @@ impl ResponseSigner {
         Self { key, prev_mac: request_mac, first: true, pending: Vec::new() }
     }
 
-    /// Encode an intermediate message without a signature (RFC 8945 §5.3.1).
+    /// Encode an intermediate message without a signature (RFC 8945 section 5.3.1).
     /// The next signed message covers it.
     pub fn emit_unsigned(&mut self, msg: &mut Message) -> CoreResult<Vec<u8>> {
         if self.first {

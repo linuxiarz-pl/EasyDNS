@@ -1,0 +1,40 @@
+# Example 10 - one box for a small office: local names, Active Directory, filtering,
+# encrypted forwarding, administration only through the local control socket
+#
+# * office.lan            - local zone (printers, NAS, ...) with reverse zone
+# * /etc/hosts + hosts.d/ - names answered first, like dnsmasq (bare names too)
+# * corp.example          - the Active Directory domain, forwarded to the domain controllers
+# * everything else       - forwarded over DNS-over-TLS, recursion as a fallback
+# * no API port at all: `sudo easydns status` / `reload` / `zones` use data/control.sock
+server: { mode: hybrid, listen: ["0.0.0.0:53", "[::]:53"], data_dir: /etc/easydns/data }
+api: { tcp: false }                       # only the control socket (root and group easydns)
+metrics: { listen: "127.0.0.1:9090" }
+hosts:
+  files: ["/etc/hosts", "/etc/easydns/hosts.d/*.hosts"]
+  domain: office.lan                      # "nas" is also answered as nas.office.lan
+  ttl: 60
+recursion:
+  enabled: true
+  allowed_clients: ["192.168.10.0/24", "fd10::/64", "127.0.0.1/32", "::1/128"]
+  dnssec_validation: true
+  local_only_suffixes: ["office.lan", "10.168.192.in-addr.arpa"]   # never sent upstream
+resolution: { default: forwardthenrecursive }
+upstreams:
+  strategy: failover
+  servers: ["tls://9.9.9.9#dns.quad9.net", "tls://149.112.112.112#dns.quad9.net"]
+forward_zones:
+  - { domain: corp.example, upstreams: ["192.168.10.11", "192.168.10.12"] }
+  - { domain: _msdcs.corp.example, upstreams: ["192.168.10.11", "192.168.10.12"] }
+cache: { persist: true, serve_stale: true }
+policy:
+  update_interval: 12h
+  blocklists: [ { name: ads, url: "https://lists.example/ads.txt" } ]
+zones:
+  - name: office.lan
+    type: primary
+    file: zones/primary/office.lan.zone
+    update_acl: ["192.168.10.1/32"]          # the router's DHCP server registers clients
+  - name: 10.168.192.in-addr.arpa
+    type: primary
+    file: zones/primary/10.168.192.in-addr.arpa.zone
+    update_acl: ["192.168.10.1/32"]

@@ -1,0 +1,11 @@
+; example.com as seen from the LAN (view "internal")
+$ORIGIN example.com.
+$TTL 300
+@          IN SOA ns1 hostmaster 2026112901 3600 600 1209600 300
+           IN NS  ns1
+ns1        IN A   10.1.0.1
+www        IN A   10.1.0.10
+mail       IN A   10.1.0.25
+intranet   IN A   10.1.0.80
+git        IN A   10.1.0.81
+printer    IN A   10.1.20.5

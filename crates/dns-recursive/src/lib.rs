@@ -365,7 +365,7 @@ impl Resolver {
             }
         }
         // A CNAME synthesised from a DNAME in the same answer is not signed (RFC 6672
-        // §5.3.3): it is checked against the (validated) DNAME instead.
+        // section 5.3.3): it is checked against the (validated) DNAME instead.
         let synthesized = |r: &Record| {
             r.record_type() == RecordType::CNAME
                 && a.answers

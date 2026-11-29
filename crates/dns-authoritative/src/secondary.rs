@@ -1,4 +1,4 @@
-//! Secondary zone synchronisation driven by SOA timers (RFC 1034 §4.3.5, RFC 1996).
+//! Secondary zone synchronisation driven by SOA timers (RFC 1034 section 4.3.5, RFC 1996).
 //!
 //! * startup: load the last persisted snapshot (if still within EXPIRE),
 //! * refresh: SOA query to the primaries; IXFR (fallback AXFR) when the serial is newer,

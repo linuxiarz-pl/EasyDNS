@@ -421,7 +421,7 @@ impl ZoneEntry {
                     false
                 } else if !dns_core::serial::is_newer(new.serial(), old.serial()) {
                     return Err(format!(
-                        "zone {} changed but SOA serial {} is not newer than {} – keeping the old version",
+                        "zone {} changed but SOA serial {} is not newer than {} - keeping the old version",
                         self.name,
                         new.serial(),
                         old.serial()

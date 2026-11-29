@@ -1,4 +1,4 @@
-# easydns-web — web panel mockup
+# easydns-web - web panel mockup
 
 A clickable mockup of the EasyDNS web panel, written in Go (standard library only, no
 JavaScript). It shows every planned screen with fixed sample data and **does not connect to
@@ -27,10 +27,10 @@ go test -race ./...
 
 ## Design
 
-* `internal/api` — types that mirror the JSON of the EasyDNS REST API, plus the `Backend`
+* `internal/api` - types that mirror the JSON of the EasyDNS REST API, plus the `Backend`
   interface the pages read from. Fields marked *planned* need new API endpoints.
-* `internal/mock` — the fixed sample backend used by the mockup.
-* `internal/web` — server-rendered `html/template` pages and one embedded stylesheet.
+* `internal/mock` - the fixed sample backend used by the mockup.
+* `internal/web` - server-rendered `html/template` pages and one embedded stylesheet.
 
 Security choices that the real panel will keep: strict `Content-Security-Policy`
 (`default-src 'none'`, no inline styles or scripts), `X-Frame-Options: DENY`, `no-referrer`,

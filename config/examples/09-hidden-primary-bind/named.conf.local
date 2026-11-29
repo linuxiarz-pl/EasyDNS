@@ -1,0 +1,27 @@
+// Zone statements in BIND syntax, read by EasyDNS as they are.
+key "xfr-key" {
+    algorithm hmac-sha256;
+    secret "Q2hhbmdlIHRoaXMgZXhhbXBsZSBzZWNyZXQgcGxlYXNlISE=";   // EXAMPLE - replace
+};
+key "ddns" {
+    algorithm hmac-sha256;
+    secret "QW5vdGhlciBleGFtcGxlIHNlY3JldCAtIHJlcGxhY2UgaXQ=";   // EXAMPLE - replace
+};
+acl "public-secondaries" { 198.51.100.53; 203.0.113.53; 2001:db8:53::53; };
+
+zone "example.com" {
+    type master;
+    file "/etc/easydns/data/zones/primary/example.com.zone";
+    allow-transfer { key "xfr-key"; };
+    also-notify { 198.51.100.53; 203.0.113.53; };
+    update-policy {
+        grant ddns zonesub A AAAA TXT;
+    };
+};
+
+zone "example.org" {
+    type primary;
+    file "/etc/easydns/data/zones/primary/example.org.zone";
+    allow-transfer { public-secondaries; };
+    also-notify { 198.51.100.53; 203.0.113.53; };
+};

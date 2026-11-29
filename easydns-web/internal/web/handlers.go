@@ -217,7 +217,7 @@ func (s *Server) funcs() template.FuncMap {
 		"pct": func(f float64) string { return fmt.Sprintf("%.1f%%", f*100) },
 		"ms": func(sec float64) string {
 			if sec < 0.001 {
-				return fmt.Sprintf("%.0f µs", sec*1e6)
+				return fmt.Sprintf("%.0f us", sec*1e6)
 			}
 			return fmt.Sprintf("%.1f ms", sec*1e3)
 		},
@@ -313,7 +313,7 @@ func relTime(now, t time.Time) string {
 	return v + " ago"
 }
 
-// sparkline returns SVG polyline points scaled into a w×h box.
+// sparkline returns SVG polyline points scaled into a wxh box.
 func sparkline(vals []float64, w, h float64) string {
 	if len(vals) < 2 {
 		return ""

@@ -1,4 +1,4 @@
-//! EasyDNS Tools – practical replacements for common BIND utilities, built on the
+//! EasyDNS Tools - practical replacements for common BIND utilities, built on the
 //! shared EasyDNS engine. Each tool lives in its own module and is exposed as two
 //! binaries (short and long name, e.g. `ed` and `easydig`).
 //!

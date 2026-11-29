@@ -1,4 +1,4 @@
-//! `eh` / `easyhost` – host replacement.
+//! `eh` / `easyhost` - host replacement.
 use std::net::IpAddr;
 use std::process::ExitCode;
 
@@ -11,9 +11,9 @@ use serde_json::json;
 use crate::common::*;
 
 #[derive(Parser, Debug)]
-#[command(name = "eh", version = VERSION, about = "EasyHost – simple DNS lookups (host replacement)")]
+#[command(name = "eh", version = VERSION, about = "EasyHost - simple DNS lookups (host replacement)")]
 pub struct Args {
-    /// Name or IP address (IP → reverse lookup)
+    /// Name or IP address (IP -> reverse lookup)
     pub target: String,
     /// Server to query
     pub server: Option<String>,

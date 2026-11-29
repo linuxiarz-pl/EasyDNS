@@ -651,7 +651,7 @@ fn apply_block(rt: &Runtime, action: BlockAction, name: &Name, qtype: RecordType
 
 fn finish_answer(ctx: &Ctx<'_>, req: &Message, mut resp: Message, mut a: Answer) -> Reply {
     if a.security == dns_core::answer::Security::Bogus && !req.metadata.checking_disabled {
-        // RFC 4035 §5.5: bogus data is not returned unless the client disabled checking.
+        // RFC 4035 section 5.5: bogus data is not returned unless the client disabled checking.
         ctx.shared.metrics.dnssec_bogus.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         resp.metadata.response_code = ResponseCode::ServFail;
         resp.metadata.authoritative = false;
@@ -734,7 +734,7 @@ fn handle_xfr(ctx: &Ctx<'_>, req: &Message, mut resp: Message) -> Reply {
         let (recs, incremental) = dns_authoritative::xfr::ixfr_records(&zone, &journal, cs);
         drop(journal);
         if ctx.transport == Transport::Udp && recs.len() > 1 {
-            // Too big for UDP: tell the client to retry over TCP (RFC 1995 §2).
+            // Too big for UDP: tell the client to retry over TCP (RFC 1995 section 2).
             resp.metadata.authoritative = true;
             resp.answers.push(zone.soa().clone());
             return ctx.finish(req, resp, Source::Authoritative, Some("IXFR via TCP"));

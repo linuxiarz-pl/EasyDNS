@@ -1,4 +1,4 @@
-//! `ebench` / `easybench` – DNS load testing (dnsperf-like).
+//! `ebench` / `easybench` - DNS load testing (dnsperf-like).
 //!
 //! Only use against servers you operate or are authorised to test. Safe defaults:
 //! 100 QPS for 10 s, 10 concurrent workers; `--qps` above 5000 requires `--i-own-this-server`.
@@ -16,7 +16,7 @@ use serde_json::json;
 use crate::common::*;
 
 #[derive(Parser, Debug)]
-#[command(name = "ebench", version = VERSION, about = "EasyBench – DNS load testing for servers you are authorised to test")]
+#[command(name = "ebench", version = VERSION, about = "EasyBench - DNS load testing for servers you are authorised to test")]
 pub struct Args {
     /// Target server (@IP or IP[:port])
     pub server: String,

@@ -1,4 +1,4 @@
-//! `ens` / `easynslookup` – nslookup replacement with interactive mode.
+//! `ens` / `easynslookup` - nslookup replacement with interactive mode.
 use std::io::{BufRead, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::process::ExitCode;

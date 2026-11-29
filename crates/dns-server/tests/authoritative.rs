@@ -1,4 +1,4 @@
-//! Authoritative behaviour, Primary↔Secondary synchronisation, TSIG/ACL, DDNS.
+//! Authoritative behaviour, Primary<->Secondary synchronisation, TSIG/ACL, DDNS.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 

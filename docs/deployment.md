@@ -41,7 +41,7 @@ are in `/usr/share/doc/easydns/examples/`.
 
 ### Port 53 and systemd-resolved
 
-The default `0.0.0.0:53` cannot be bound while another service holds any address on port 53 –
+The default `0.0.0.0:53` cannot be bound while another service holds any address on port 53 -
 including the `127.0.0.53:53` stub of systemd-resolved (Ubuntu, Fedora, some Debian
 installs); the server then stops with `Address already in use`. Either turn the stub off and
 let the host use EasyDNS:
@@ -66,14 +66,14 @@ sudo apt update && sudo apt install -o Dpkg::Options::=--force-confold easydns
 ```
 * `/etc/easydns/config.yaml` and `root.hints` are conffiles: `--force-confold` keeps your
   version without asking; the new default is saved next to it as `config.yaml.dpkg-dist`
-  (without the option dpkg asks – answer **N** to keep yours). RPM keeps a modified file and
+  (without the option dpkg asks - answer **N** to keep yours). RPM keeps a modified file and
   writes the new default as `config.yaml.rpmnew`.
 * Files in `zones.d/`, `keys.d/` and `data/` are never touched by the package.
 * A running server is restarted only if the new version accepts the configuration
   (`easydns check-config` as the `easydns` user); otherwise the old version keeps
   running and the reason is in `/tmp/easydns-upgrade-check.log`.
 * Files the server keeps are moved automatically on the first start: secondary copies
-  `data/secondary/` → `data/zones/secondary/` (0.1.1) and signed zones `data/signed/` →
+  `data/secondary/` -> `data/zones/secondary/` (0.1.1) and signed zones `data/signed/` ->
   `data/zones/signed/` (0.1.2), so zones are served at once and signatures are reused.
 * Your own primary zone files are **not** moved: `file:` in `zones.d/` points at them and
   keeps working. To adopt the 0.1.2 layout (`data/zones/primary/`), move them and fix the
@@ -95,7 +95,7 @@ sudo useradd --system --home /etc/easydns/data --shell /usr/sbin/nologin easydns
 sudo deploy/install.sh /usr            # binaries (+ short tool names when free)
 sudo install -d -o root -g easydns -m 0750 /etc/easydns /etc/easydns/zones.d /etc/easydns/keys.d
 sudo install -d -o easydns -g easydns -m 0750 /etc/easydns/data /etc/easydns/data/zones /etc/easydns/data/zones/primary
-sudo install -m 0640 -g easydns config/config.yaml /etc/easydns/config.yaml   # or config/primary.yaml, secondary.yaml, …
+sudo install -m 0640 -g easydns config/config.yaml /etc/easydns/config.yaml   # or config/primary.yaml, secondary.yaml, ...
 sudo cp deploy/systemd/easydns.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now easydns
 sudo systemctl reload easydns          # hot reload (SIGHUP)
@@ -134,7 +134,7 @@ builds .deb/.rpm (`nfpm pkg -p deb|rpm`). `cargo install --path crates/dns-cli` 
 
 ## Backup / restore / upgrade
 
-* Back up `/etc/easydns` – one directory holds everything: config, `zones.d/`,
+* Back up `/etc/easydns` - one directory holds everything: config, `zones.d/`,
   `keys.d/` (secrets!) and `data/` (zone files, snapshots, journals, signed zones, audit log).
 * Purging the package never deletes `/etc/easydns` (your zones and keys).
 * Restore: put the directories back and start; secondaries re-validate EXPIRE on startup.

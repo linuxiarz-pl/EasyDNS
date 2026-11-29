@@ -36,16 +36,16 @@ without auth (error), inline secrets, plaintext DoH on non-loopback addresses.
   zone file size limit, HTTP header/body limits, resolver budgets.
 * UDP sockets use SO_REUSEPORT (`server.udp_sockets`). On Linux only processes running
   under the same effective UID can join the socket group, so run EasyDNS under its own
-  dedicated user (as the systemd unit does) – another process of that user could
+  dedicated user (as the systemd unit does) - another process of that user could
   otherwise bind the same port and receive part of the queries. Set `udp_sockets: 1` to
   disable SO_REUSEPORT.
 * Rate limiting: per-client buckets are on by default; the server-wide cap
   (`rate_limit.global_qps`) is off by default (0) because it drops legitimate and
-  attack traffic alike – set it only if you need a hard ceiling.
+  attack traffic alike - set it only if you need a hard ceiling.
 * Identical concurrent questions are coalesced into one upstream resolution, which
   reduces the number of outstanding queries a spoofing ("birthday") attack can race.
 * TSIG: HMAC-SHA256/384/512 (MD5 rejected), constant-time MAC check, fudge window,
-  every message of a transfer verified (RFC 8945 §5.3.1 unsigned intermediate rule).
+  every message of a transfer verified (RFC 8945 section 5.3.1 unsigned intermediate rule).
 * Secrets: references (`env:`, `file:`), redacted in `Debug`, never logged. Key files are
   created with mode 0600 in 0700 directories.
 * API tokens are compared by SHA-256 in constant time; tokens can be configured as hashes.

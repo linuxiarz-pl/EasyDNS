@@ -136,7 +136,7 @@ pub enum LogFormat {
 pub struct LoggingConfig {
     pub level: String,
     pub format: LogFormat,
-    /// Per-query logging (off by default – privacy).
+    /// Per-query logging (off by default - privacy).
     pub query_log: bool,
     /// Mask client IPs in query logs (/24 and /48).
     pub anonymize_clients: bool,
@@ -321,9 +321,9 @@ pub struct ZoneConfig {
     #[serde(default)]
     pub allow_notify: Vec<String>,
     /// RFC 2136 dynamic updates. Exactly one model is used, chosen by what is set:
-    /// * `update_policy` – per-record rules by TSIG key (BIND `update-policy`);
-    /// * `update_keys` – any of these keys may change the whole zone;
-    /// * only `update_acl` – unsigned updates from these addresses (BIND `allow-update { IPs; }`).
+    /// * `update_policy` - per-record rules by TSIG key (BIND `update-policy`);
+    /// * `update_keys` - any of these keys may change the whole zone;
+    /// * only `update_acl` - unsigned updates from these addresses (BIND `allow-update { IPs; }`).
     ///
     /// `update_acl`, when set together with keys or a policy, additionally restricts the
     /// source addresses. Nothing set = updates refused.
@@ -541,7 +541,7 @@ pub struct CacheConfig {
     pub serve_stale: bool,
     pub stale_ttl: u32,
     /// Cache of complete encoded answers (packet cache) answering repeated queries without
-    /// parsing or lookup; 0 disables it. Bounded memory: about 0.3–1 KiB per entry.
+    /// parsing or lookup; 0 disables it. Bounded memory: about 0.3-1 KiB per entry.
     pub answer_entries: usize,
     /// How long an answer from a local zone is reused. Zone changes invalidate it at once;
     /// this only bounds the age. Resolved answers use their TTL (max 60 s).
@@ -1181,7 +1181,7 @@ impl Config {
     }
 
     /// Resolve a zone `file:`. Relative paths are relative to the data directory
-    /// (`zones/primary/example.com.zone` → `<data_dir>/zones/primary/example.com.zone`). For configurations
+    /// (`zones/primary/example.com.zone` -> `<data_dir>/zones/primary/example.com.zone`). For configurations
     /// written before this rule, a relative path that exists only relative to the config
     /// directory is still accepted.
     pub fn zone_file_path(&self, p: &Path) -> PathBuf {

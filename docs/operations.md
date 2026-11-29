@@ -4,7 +4,7 @@ Example names only (`example.com`, `example.net`, documentation IP ranges).
 
 ---
 
-## Part 1 – Running as master (primary)
+## Part 1 - Running as master (primary)
 
 ### 1.1 Minimal public master
 
@@ -16,7 +16,7 @@ server:
   listen: ["0.0.0.0:53", "[::]:53"]
   data_dir: /etc/easydns/data
 recursion: { enabled: false }
-resolution: { default: refuse }          # authoritative only: foreign names → REFUSED
+resolution: { default: refuse }          # authoritative only: foreign names -> REFUSED
 rate_limit: { enabled: true, per_client_qps: 100, burst: 200, slip: 2 }
 api: { listen: "127.0.0.1:9953" }     # the CLI uses the control socket data/control.sock automatically
 ```
@@ -34,9 +34,9 @@ api: { listen: "127.0.0.1:9953" }     # the CLI uses the control socket data/con
 $TTL 3600
 @   IN SOA ns1.example.com. hostmaster.example.com. (
         2026112101 ; serial
-        3600       ; refresh – how often secondaries check (without NOTIFY)
-        600        ; retry   – after a failed check
-        1209600    ; expire  – secondaries stop answering after 14 days without contact
+        3600       ; refresh - how often secondaries check (without NOTIFY)
+        600        ; retry   - after a failed check
+        1209600    ; expire  - secondaries stop answering after 14 days without contact
         300 )      ; negative TTL (NXDOMAIN/NODATA caching)
     IN NS  ns1.example.com.
     IN NS  ns2.example.com.            ; the secondary
@@ -55,10 +55,10 @@ Validate and start: `easydns check-config` (also parses every zone), `systemctl 
 |---|---|---|
 | **Edit the file** + raise the serial + `easydns reload` | manual administration, Git-managed zones | the file is re-read; if the content changed and the serial is newer, the new version is published atomically, the diff goes to the IXFR journal and NOTIFY is sent. A changed file with an old serial is **rejected** (old version stays). |
 | **REST API** (`POST/PUT/DELETE /api/v1/zones/{zone}/records`) | automation, panels, CI | serial bumped by `serial_strategy`, zone validated, file rewritten atomically (canonical form, comments lost), journal + NOTIFY. `If-Match` protects against concurrent edits. |
-| **Dynamic update** (RFC 2136, `nsupdate`, DHCP, ACME clients) | machines updating their own records | by source IP (`update_acl`), by key (`update_keys`) or per record (`update_policy`, BIND syntax) – see [primary.md](primary.md#dynamic-updates-rfc-2136); prerequisites supported; audited. |
+| **Dynamic update** (RFC 2136, `nsupdate`, DHCP, ACME clients) | machines updating their own records | by source IP (`update_acl`), by key (`update_keys`) or per record (`update_policy`, BIND syntax) - see [primary.md](primary.md#dynamic-updates-rfc-2136); prerequisites supported; audited. |
 
 Do not mix manual file edits with API/DDNS on the same zone without care: after an API
-change the file on disk is the canonical version – edit that, not an old copy.
+change the file on disk is the canonical version - edit that, not an old copy.
 
 ```bash
 nsupdate -y hmac-sha256:ddns-key:$(cat ddns.secret) <<'EOF2'
@@ -80,8 +80,8 @@ EOF2
 
 * answers from the zone with the **AA** flag; NXDOMAIN/NODATA with the SOA (negative TTL =
   min(SOA TTL, SOA minimum));
-* wildcards (`*.apps IN A …`) expand for names that do not exist; empty non-terminals give NODATA;
-* delegations (`sub IN NS …`) give referrals (no AA) with glue;
+* wildcards (`*.apps IN A ...`) expand for names that do not exist; empty non-terminals give NODATA;
+* delegations (`sub IN NS ...`) give referrals (no AA) with glue;
 * MX/NS/SRV targets inside the zone are added to the additional section;
 * with DNSSEC signing (`dnssec:` in the zone) and the DO bit: RRSIGs and NSEC proofs.
 
@@ -104,7 +104,7 @@ All authentication variants: [zone-transfer-variants.md](zone-transfer-variants.
 | compare primary with secondaries | `easydiff example.com SOA @192.0.2.10 @198.51.100.20` |
 | DS for the registrar (signed zone) | `easydns dnssec ds --zone example.com --dir /etc/easydns/data/keys/example.com` |
 | audit of changes | `GET /api/v1/audit` or `<data_dir>/audit.log` |
-| backup now | `easydns backup create` (→ `<data_dir>/backups/easydns-<time>.tar.gz`) |
+| backup now | `easydns backup create` (-> `<data_dir>/backups/easydns-<time>.tar.gz`) |
 
 ### 1.7 Backup and restore
 
@@ -137,25 +137,25 @@ easydns backup list
 start, so a restart does not start cold. Remaining TTLs are reduced by the time the server
 was down; nothing is served longer than its TTL. The snapshot is used only by the same
 EasyDNS version with the same routing configuration (resolution, forward zones,
-upstreams, recursion/trust anchors, TTL limits) – otherwise it is ignored, so data of one
+upstreams, recursion/trust anchors, TTL limits) - otherwise it is ignored, so data of one
 route never answers another. A damaged file is ignored. Changing `cache.persist` needs a
 restart.
 
 ---
 
-## Part 2 – Name resolution (resolver)
+## Part 2 - Name resolution (resolver)
 
 ### 2.1 How EasyDNS answers a query
 
 For each query the server walks this decision list (first match wins):
 
-1. **Local zone** (primary or secondary, most specific, visible in the client's view) →
+1. **Local zone** (primary or secondary, most specific, visible in the client's view) ->
    authoritative answer. Names under a local zone are never looked up elsewhere.
-2. Client **not allowed** to use resolution (`recursion.allowed_clients`) → REFUSED.
+2. Client **not allowed** to use resolution (`recursion.allowed_clients`) -> REFUSED.
 3. **Local-only names** (`localhost`, `local`, `test`, `invalid`, `home.arpa`, private
-   reverse zones, `recursion.local_only_suffixes`) → NXDOMAIN, nothing leaves the host.
-4. **Block/allow lists** → NXDOMAIN / REFUSED / 0.0.0.0 according to `policy.block_action`.
-5. **Conditional forwarding** (`forward_zones`, longest suffix) → the configured upstreams.
+   reverse zones, `recursion.local_only_suffixes`) -> NXDOMAIN, nothing leaves the host.
+4. **Block/allow lists** -> NXDOMAIN / REFUSED / 0.0.0.0 according to `policy.block_action`.
+5. **Conditional forwarding** (`forward_zones`, longest suffix) -> the configured upstreams.
 6. **Default:** `recursive` (iterative from the root), `forward` (upstreams),
    `forwardthenrecursive`, or `refuse`.
 
@@ -164,9 +164,9 @@ For each query the server walks this decision list (first match wins):
 Query `www.example.com A` with an empty cache:
 ```
 client --> EasyDNS
-           ├-> root server (from root hints)      "com" ?  → referral to com NS + glue
-           ├-> com server                         "example.com" ? → referral to example.com NS
-           └-> example.com server                 "www.example.com A" → answer (AA)
+           |--> root server (from root hints)      "com" ?  -> referral to com NS + glue
+           |--> com server                         "example.com" ? -> referral to example.com NS
+           `--> example.com server                 "www.example.com A" -> answer (AA)
 client <-- answer (RA=1, AA=0), cached for its TTL
 ```
 * With **QNAME minimisation** the root only learns `com`, the TLD only `example.com`.
@@ -176,7 +176,7 @@ client <-- answer (RA=1, AA=0), cached for its TTL
   across zones (max `max_cname_chain`).
 * Limits per query: `max_queries` upstream queries, `max_depth` referrals, `total_timeout`.
 * With `dnssec_validation: true` every answer is validated from the root trust anchor:
-  secure → AD flag for clients that ask (DO/AD), insecure → plain answer, bogus → SERVFAIL
+  secure -> AD flag for clients that ask (DO/AD), insecure -> plain answer, bogus -> SERVFAIL
   (unless the client sets CD).
 * The second identical query is answered from cache (`dns_cache_hits_total`); delegations
   are cached too, so `mail.example.com` goes straight to the example.com servers.

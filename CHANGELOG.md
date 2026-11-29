@@ -2,7 +2,7 @@
 
 All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and SemVer.
 
-## [0.1.4] – 2026-11-29
+## [0.1.4] - 2026-11-29
 
 Beta. Local administration without a port or token, and the memory/load-time gap to BIND
 measured in 0.1.3. Configuration files of 0.1.3 load unchanged.
@@ -21,27 +21,44 @@ measured in 0.1.3. Configuration files of 0.1.3 load unchanged.
 ### Added
 
 - **Control socket** (`api.socket`, default `control.sock` in `data_dir`): the REST API over a
-  UNIX socket. No token – the socket's file permissions decide – and callers act as admin;
+  UNIX socket. No token - the socket's file permissions decide - and callers act as admin;
   the audit log records their UID and PID (`unix:uid=0,pid=4711`). The `easydns` CLI uses it
   automatically (no port needed); `curl --unix-socket` works too.
-- `api.tcp` (default `true`): `false` serves the API only on the control socket – no TCP
+- `api.tcp` (default `true`): `false` serves the API only on the control socket - no TCP
   port at all, and no `control.token` file is created.
 - `Zone::from_file` / `ZoneBuilder`: zones are built record by record from the parser.
 - `scripts/bench-scenarios.sh`: also used for the 0.1.4 measurements.
+- **Example configurations** in `config/examples/` with a guide in `docs/examples.md`: signed
+  zone (NSEC3, automated rollover, CDS, CAA/TLSA/SSHFP), IPv4 reverse zones with
+  `$GENERATE` and RFC 2317 classless delegation, IPv6 reverse zones (`ip6.arpa`, nibbles,
+  /56 delegation), catalog zones with TSIG, split horizon, filtering resolver (RPZ, block
+  lists, per-subnet rules, RRL), encrypted DNS (DoT/DoQ/DoH/DoH3, pinning), DDNS for ACME and
+  DHCP, hidden primary with BIND secondaries, small office.
+- `scripts/check-examples.sh`: checks every example with `easydns check-config` and
+  `ezone check`.
+- RFC 2317 zone and owner names with a slash (`64/26.113.0.203.in-addr.arpa`), as BIND
+  accepts them.
+- `update_policy`: record type `DHCID` (RFC 4701, written by ISC Kea/dhcpd DDNS) and the
+  RFC 3597 form `TYPE<n>`.
 
 ### Changed
 
+- SOA records are read by the fast zone file path too; the generic parser is only used for
+  the record types the fast path does not handle.
+- Documentation, configuration files and messages use plain ASCII punctuation (`-`, `->`,
+  `...`, `x`, `us`) instead of typographic characters, so Gitea/GitHub no longer flag
+  "ambiguous Unicode characters"; the web panel templates use HTML entities.
 - **Compact zone storage**: RRsets are kept in wire format (TTL + RDATA, uncompressed names)
   per owner instead of `Record` objects; records are rebuilt only for the RRsets an answer
   needs. Measured on the same machine as 0.1.3 (one core):
-  - two 10 000-record zones (one signed): 141–153 MB → 65–77 MB (BIND 9.18: 52–53 MB);
-  - 1 000 000-record zone: load 10 s → 1.6 s, memory 1.35–1.6 GB → 350 MB (BIND: 1.1–2.6 s,
+  - two 10 000-record zones (one signed): 141-153 MB -> 65-77 MB (BIND 9.18: 52-53 MB);
+  - 1 000 000-record zone: load 10 s -> 1.6 s, memory 1.35-1.6 GB -> 350 MB (BIND: 1.1-2.6 s,
     311 MB);
-  - 100 000 names signed with NSEC3, restart with the persisted signed zone: 4.9 s → 2.4 s,
-    545 MB → 220 MB (BIND with the zone pre-signed: 2.0 s, 172 MB);
+  - 100 000 names signed with NSEC3, restart with the persisted signed zone: 4.9 s -> 2.4 s,
+    545 MB -> 220 MB (BIND with the zone pre-signed: 2.0 s, 172 MB);
   - query throughput unchanged or better (authoritative mix 324 k QPS, BIND 213 k).
 - Zone file parsing: common types (A, AAAA, NS, CNAME, PTR, MX, SRV, plain TXT) are read
-  directly instead of through the generic parser (same records – checked by a differential
+  directly instead of through the generic parser (same records - checked by a differential
   test), lines are tokenised lazily and records are passed on one at a time.
 - `easydns run` parses each zone file once (it was parsed a second time for the start-up
   check); zone lint warnings are logged after start-up, in the background.
@@ -50,7 +67,7 @@ measured in 0.1.3. Configuration files of 0.1.3 load unchanged.
   serial no longer rebuilds the zone; the hourly re-signing check scans the zone without
   copying it.
 
-## [0.1.3] – 2026-11-29
+## [0.1.3] - 2026-11-29
 
 Beta. Every item of the 0.1.2 roadmap except the API work and the multi-core benchmark.
 Configuration files of 0.1.2 load unchanged; see *Upgrading from 0.1.2* for the defaults
@@ -98,9 +115,9 @@ that change behaviour.
 - **Per-view resolution policy**: `resolution.views[]` can set `recursion` (allow/refuse for the view, overriding `recursion.allowed_clients`), `resolution` (default route), `upstreams` (own forwarders) and `forward_zones` (own conditional forwarding).
 - **Catalog zones** (RFC 9432, schema version 2): `catalog: producer` generates a catalog from the primaries with `catalog_member`; `catalog: consumer` turns the members into secondary zones, added and removed without a restart.
 - **`easydns backup create | verify | restore | list`**: tar.gz archive with a SHA-256 manifest of the configuration and data directories (keys optional); restore validates paths, checksums and the configuration, saves the current state first and reloads the server.
-- **Fast path for authoritative UDP queries**: plain questions (one question, class IN, at most an OPT record, no TSIG) are read straight from the wire and the answer is written straight into the output buffer, without building `Message` objects; CNAMEs leaving the zone, referrals, truncation, EDNS versions > 0, hosts files and query logging take the full path. Server CPU per query on a cache miss: ~17 µs → ~9–10 µs (2-vCPU container), close to the encoded-answer cache (~8 µs). Answers are byte-identical to the full path (test `fast_path_matches_full_path`).
-- **Large zones**: zone files are parsed in chunks of 20 000 lines and records are de-duplicated per RRset instead of per zone; a 1 000 000-record zone loads in ~14 s instead of ~20 s and the parser's peak memory halves (1.15 GB → 0.61 GB). Test `bigzone` (ignored by default; `cargo test -- --ignored`).
-- **Aggressive use of the DNSSEC-validated cache** (RFC 8198, `recursion.aggressive_nsec`): NXDOMAIN and NODATA answers synthesised from validated NSEC/NSEC3 records (bounded: 10 000 zones × 2 000 records; never from opt-out NSEC3 or for DS). Metric `dns_resolver_aggressive_answers_total`.
+- **Fast path for authoritative UDP queries**: plain questions (one question, class IN, at most an OPT record, no TSIG) are read straight from the wire and the answer is written straight into the output buffer, without building `Message` objects; CNAMEs leaving the zone, referrals, truncation, EDNS versions > 0, hosts files and query logging take the full path. Server CPU per query on a cache miss: ~17 us -> ~9-10 us (2-vCPU container), close to the encoded-answer cache (~8 us). Answers are byte-identical to the full path (test `fast_path_matches_full_path`).
+- **Large zones**: zone files are parsed in chunks of 20 000 lines and records are de-duplicated per RRset instead of per zone; a 1 000 000-record zone loads in ~14 s instead of ~20 s and the parser's peak memory halves (1.15 GB -> 0.61 GB). Test `bigzone` (ignored by default; `cargo test -- --ignored`).
+- **Aggressive use of the DNSSEC-validated cache** (RFC 8198, `recursion.aggressive_nsec`): NXDOMAIN and NODATA answers synthesised from validated NSEC/NSEC3 records (bounded: 10 000 zones x 2 000 records; never from opt-out NSEC3 or for DS). Metric `dns_resolver_aggressive_answers_total`.
 - Metrics `dns_rrl_dropped_total`, `dns_rrl_slipped_total`.
 - `easydns-web/`: mockup of the web panel as a separate Go project (standard library only, talks to the REST API, strict CSP and CSRF protection). Not built or packaged with EasyDNS.
 
@@ -112,27 +129,27 @@ that change behaviour.
 ### Fixed
 
 - `dns_recursion_queries_sent_total` was always 0; it now reports the resolver's counter.
-- Validating resolver: a DNAME (or CNAME) chain ending in NXDOMAIN or NODATA in a signed zone was SERVFAIL – the denial proof was checked for the query name instead of the chain target. Found against a BIND-signed NSEC3 zone.
+- Validating resolver: a DNAME (or CNAME) chain ending in NXDOMAIN or NODATA in a signed zone was SERVFAIL - the denial proof was checked for the query name instead of the chain target. Found against a BIND-signed NSEC3 zone.
 - `listen: x:0` (tests): when the UDP port number was taken for TCP by another process, start-up failed with "Address already in use"; another port is tried now.
 - `rust-version` is 1.88, the version the dependencies already required.
 
 ### Tested
 
 - Interoperability with BIND 9.18 and kdig (catalog zones, NSEC3/split-key signing checked by `dnssec-verify`, UPDATE forwarding, DoT/DoQ/DoH, validation of a BIND-signed hierarchy, RFC 8198): `docs/testing.md`.
-- Performance against BIND 9.18 on the same machine (one core each): 1.1–1.6× BIND's throughput for query workloads; large and signed zones use 3–5× more memory and a 1 M-record zone loads 4–9× slower: `docs/performance.md`. New `scripts/bench-scenarios.sh`.
+- Performance against BIND 9.18 on the same machine (one core each): 1.1-1.6x BIND's throughput for query workloads; large and signed zones use 3-5x more memory and a 1 M-record zone loads 4-9x slower: `docs/performance.md`. New `scripts/bench-scenarios.sh`.
 
 ## [0.1.2]
 
 ### Changed
 
-- **Zone data layout**: `data/zones/` is split by owner – `zones/primary/` (your zone files; default of `easydns zone create` and of zones created through the API), `zones/secondary/` (transferred copies, as before) and `zones/signed/` (DNSSEC, was `data/signed/`). Signed zones are moved automatically on the first start, so signatures are reused. Existing primary zones keep working from their current `file:` path; moving them is optional (commands in `docs/deployment.md`).
+- **Zone data layout**: `data/zones/` is split by owner - `zones/primary/` (your zone files; default of `easydns zone create` and of zones created through the API), `zones/secondary/` (transferred copies, as before) and `zones/signed/` (DNSSEC, was `data/signed/`). Signed zones are moved automatically on the first start, so signatures are reused. Existing primary zones keep working from their current `file:` path; moving them is optional (commands in `docs/deployment.md`).
 - Example configurations, `dev.sh`, the container (`compose.yaml` mounts `./zones/primary`) and the packages use the installed layout; sample zone files moved to `zones/primary/` in the repository, `config/hybrid.yaml` no longer uses `../` paths.
 - Sample zone definitions in `config/zones.d/` are named after the zone (`example.org.yaml`), the same as `easydns zone create` writes them.
-- systemd unit: removed `StateDirectory=easydns` – it created an unused, empty `/var/lib/easydns` (data lives in `/etc/easydns/data`).
+- systemd unit: removed `StateDirectory=easydns` - it created an unused, empty `/var/lib/easydns` (data lives in `/etc/easydns/data`).
 
 ### Added
 
-- **Hosts files** (`hosts:`), like dnsmasq: names from `/etc/hosts`-format files (`hosts.files`, globs allowed) are answered before local zones, block lists, forwarding and recursion – A/AAAA for every name and alias, PTR for the address (first name), NODATA for other types so the name never leaves the host. Only for clients in `recursion.allowed_clients`. `hosts.domain` also answers bare names as `<name>.<domain>` (`expand-hosts`), `hosts.ttl` sets the TTL (default 0, like `local-ttl`), and changed files are re-read every `hosts.reload_interval` (default 5 s) without a reload. Missing files are a `check-config` warning and are read once they appear. Guide with a dnsmasq translation table: `docs/hosts.md`.
+- **Hosts files** (`hosts:`), like dnsmasq: names from `/etc/hosts`-format files (`hosts.files`, globs allowed) are answered before local zones, block lists, forwarding and recursion - A/AAAA for every name and alias, PTR for the address (first name), NODATA for other types so the name never leaves the host. Only for clients in `recursion.allowed_clients`. `hosts.domain` also answers bare names as `<name>.<domain>` (`expand-hosts`), `hosts.ttl` sets the TTL (default 0, like `local-ttl`), and changed files are re-read every `hosts.reload_interval` (default 5 s) without a reload. Missing files are a `check-config` warning and are read once they appear. Guide with a dnsmasq translation table: `docs/hosts.md`.
 
 ## [0.1.1]
 
@@ -143,9 +160,9 @@ First public release. Packages (DEB, RPM for RHEL, RPM for SUSE; amd64) are publ
 
 - **Defaults**: hybrid mode listening on `0.0.0.0:53` and `[::1]:53`; recursion allowed for `192.168.0.0/16`, `10.0.0.0/8`, `127.0.0.1/32`, `::1/128`; the installed `/etc/easydns/config.yaml` is a ready hybrid node (previous example moved to `config/hybrid.yaml`).
 - **Data directory** of packages, systemd unit and container: `/etc/easydns/data` (was `/var/lib/easydns`). Purging the package no longer deletes it.
-- **Zone `file:` paths are relative to `data_dir`** (`file: zones/example.com.zone` → `/etc/easydns/data/zones/example.com.zone`); old configs with paths relative to the config directory still load. Secondary copies default to `<data_dir>/zones/secondary/`.
+- **Zone `file:` paths are relative to `data_dir`** (`file: zones/example.com.zone` -> `/etc/easydns/data/zones/example.com.zone`); old configs with paths relative to the config directory still load. Secondary copies default to `<data_dir>/zones/secondary/`.
 - **TSIG keys are optional everywhere**: examples, docs and `zone create` use IP ACLs; `check-config` no longer warns about secondaries without TSIG or update keys without an ACL.
-- **API** default listener `127.0.0.1:9953` (was 8080). The server creates a local admin token (`<data_dir>/control.token`, 0640) that the CLI reads automatically – no key to generate or pass locally (`api.local_token`).
+- **API** default listener `127.0.0.1:9953` (was 8080). The server creates a local admin token (`<data_dir>/control.token`, 0640) that the CLI reads automatically - no key to generate or pass locally (`api.local_token`).
 - DoH server rewritten on hyper: **HTTP/2** and HTTP/1.1 (ALPN), h2c behind a proxy, 100 streams per connection, body size/time limits.
 - `[::]` listeners are IPv6-only (as in BIND), so `0.0.0.0:53` and `[::]:53` can be configured together; TCP listeners use SO_REUSEADDR.
 - The server CLI is now `easydns` (short alias `edns`) instead of `mydns`.
@@ -157,14 +174,14 @@ First public release. Packages (DEB, RPM for RHEL, RPM for SUSE; amd64) are publ
 
 ### Added
 
-- **Encoded-answer cache** (`cache.answer_entries`, default 20 000; `cache.answer_max_age`): repeated queries are answered by copying stored response bytes (ID, question case and TTLs patched); UDP hits are served inline in the receive loop. Key includes the client profile (view, recursion ACL, block-list exemption, client-specific forward rules, transport); TSIG queries are never cached; zone changes, expiry, reloads and cache flushes invalidate it immediately. Measured: 2.2× less server CPU per query for repeated names and for cached forwarder answers, 1.65× for a realistic authoritative mix. Metrics `dns_answer_cache_*`.
+- **Encoded-answer cache** (`cache.answer_entries`, default 20 000; `cache.answer_max_age`): repeated queries are answered by copying stored response bytes (ID, question case and TTLs patched); UDP hits are served inline in the receive loop. Key includes the client profile (view, recursion ACL, block-list exemption, client-specific forward rules, transport); TSIG queries are never cached; zone changes, expiry, reloads and cache flushes invalidate it immediately. Measured: 2.2x less server CPU per query for repeated names and for cached forwarder answers, 1.65x for a realistic authoritative mix. Metrics `dns_answer_cache_*`.
 - Batched UDP receive/send on Linux (`recvmmsg`/`sendmmsg`, 32 packets per call) through `nix`'s safe wrappers; other systems keep one call per packet.
 - Resolver **prefetch** (`cache.prefetch`, default on): popular entries are refreshed in the background shortly before expiry (recursion and forwarding); metric `dns_cache_prefetches_total`.
 - `scripts/bench-vs-bind.sh`: EasyDNS vs BIND on the same machine and cores with dnsperf (zone, query mix and report generated).
 - `easydns zone create` (alias of `zones create`): minimal valid zone (SOA, NS, glue, apex addresses) in `<data_dir>/zones/` plus its `zones.d/` definition; `--allow-transfer`, `--notify`, `--allow-update`, `--dry-run`, `--reload`.
 - RFC 2136 without keys: `update_acl` (alias `allow_update`) alone authorises updates by source address (BIND `allow-update { IPs; }`).
 - `update_policy`: BIND `update-policy` rules (`grant|deny <key> name|subdomain|wildcard|zonesub|self|selfsub [name] [types]`), as strings or mappings; first match decides.
-- BIND key files (`key "…" { algorithm …; secret "…"; };`) can be included unchanged; default config includes `keys.d/*.conf`.
+- BIND key files (`key "..." { algorithm ...; secret "..."; };`) can be included unchanged; default config includes `keys.d/*.conf`.
 - Persistent encrypted upstreams: DoT connection pool and multiplexed HTTP/2 DoH client (HTTP/1.1 fallback); `upstreams.tls_ca_file` for private CAs.
 - TLS certificates (DoT/DoH) are re-read within 60 s after the files change; a broken pair is rejected and the old one kept.
 - `edoh --http2`.
@@ -172,7 +189,7 @@ First public release. Packages (DEB, RPM for RHEL, RPM for SUSE; amd64) are publ
 - Docs: `docs/secure-dns.md` (DoT/DoH server and secure forwarder), RFC 2136 section with a BIND translation in `docs/primary.md`, default installation layout.
 - Tests: update policy + BIND key file + IP-only updates, BIND key parser, update rule parser, zone create, DoH HTTP/2 with 50 concurrent queries, DoT pool reuse, secure forwarder over DoT and DoH, certificate reload.
 - Coalescing of identical in-flight resolutions (forwarder and recursion): concurrent cache misses for the same question share one upstream query.
-- Tests: socket group, coalescing (burst of 40 → 1 upstream query, cancelled leader), cache sharding and concurrency, rate limiter bounds.
+- Tests: socket group, coalescing (burst of 40 -> 1 upstream query, cancelled leader), cache sharding and concurrency, rate limiter bounds.
 - `.gitignore` covering build output, packages, runtime state, secrets, editors and OS files.
 - `include:` in the configuration: zone definitions, keys, ACLs and forward zones in separate files (`zones.d/*.yaml`).
 - Docs: zone transfer variants (with/without TSIG), operations guide (master, name resolution), performance estimates vs BIND.
@@ -186,19 +203,19 @@ First public release. Packages (DEB, RPM for RHEL, RPM for SUSE; amd64) are publ
 - Package upgrade restarts a running server only after the new version accepted the configuration (checked as the `easydns` user); previously the old binary kept running until a manual restart.
 - Zone `file:` paths with `..` relative to `data_dir` failed while the data directory did not exist yet; paths are now normalised lexically.
 - `easydns dnssec keygen`: key directory created 0700 and key file created 0600 from the start (it was briefly readable before `chmod`); when run as root both are owned by the data directory's owner (`easydns`), so the service can read the key.
-- One-shot commands and tools no longer panic when their output pipe is closed early (`easydns … | head`); they exit with status 141 like classic Unix tools.
-- DoT listener: TCP_NODELAY was not set, so every new DoT connection waited ~40 ms on delayed ACKs during the TLS handshake (measured 44 ms → 0.5 ms).
+- One-shot commands and tools no longer panic when their output pipe is closed early (`easydns ... | head`); they exit with status 141 like classic Unix tools.
+- DoT listener: TCP_NODELAY was not set, so every new DoT connection waited ~40 ms on delayed ACKs during the TLS handshake (measured 44 ms -> 0.5 ms).
 - DoH: a request announcing an oversized body could keep the connection waiting; it is now rejected at once (413) and the connection closed.
 - `0.0.0.0:53` together with `[::]:53` failed with "address in use" on Linux.
 - Zone files: a `$TTL` directive in the middle of a file was ignored for following records that had no TTL of their own (they kept the previous record's TTL). Files written by BIND (`rndc sync`, `named-compilezone`) change `$TTL` per block, so migrated zones could be served with wrong TTLs. Records now get the `$TTL` in force at their line (RFC 2308), or the last explicit TTL when the file has no `$TTL`.
-- Zone files written after a dynamic update or an API change lost the quoting of TXT and HINFO data (`v=spf1 … -all` became separate strings, DKIM keys were split), and SVCB/HTTPS records got a trailing comma. Character strings are now always quoted and escaped; written files are re-read in tests for every record type.
+- Zone files written after a dynamic update or an API change lost the quoting of TXT and HINFO data (`v=spf1 ... -all` became separate strings, DKIM keys were split), and SVCB/HTTPS records got a trailing comma. Character strings are now always quoted and escaped; written files are re-read in tests for every record type.
 - A bare `@` in record data (`www CNAME @`, `MX 10 @`) was rejected; it now means the current origin, as in BIND.
 
 ### Packaging
 
 - Built and signed by repo.linuxiarz.pl for Debian/Ubuntu, RHEL/Alma/Rocky and SUSE: `/usr/bin/easydns` + the EasyDNS Tools, `easydns.service`, block list timer, `/etc/easydns/{config.yaml,root.hints}` as configuration files, examples in `/usr/share/doc/easydns/examples/`. The service is not started on install (port 53 is often in use); on upgrade a running server is restarted only after the new version accepts its configuration.
 
-## [0.1.0] – 2026-11-21
+## [0.1.0] - 2026-11-21
 
 Internal preview, not published.
 

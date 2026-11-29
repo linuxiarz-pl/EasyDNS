@@ -3,9 +3,9 @@
 //! An RPZ is an ordinary zone (a local file or a feed transferred by AXFR/IXFR) whose
 //! records are rules. Supported triggers, in this order per zone:
 //!
-//! * **client IP** – `<prefix>.<reversed address>.rpz-client-ip.<zone>`,
-//! * **QNAME** – `<name>.<zone>` and `*.<name>.<zone>` (subdomains),
-//! * **response IP** – `<prefix>.<reversed address>.rpz-ip.<zone>` (A/AAAA in the answer).
+//! * **client IP** - `<prefix>.<reversed address>.rpz-client-ip.<zone>`,
+//! * **QNAME** - `<name>.<zone>` and `*.<name>.<zone>` (subdomains),
+//! * **response IP** - `<prefix>.<reversed address>.rpz-ip.<zone>` (A/AAAA in the answer).
 //!
 //! Actions (the RDATA of the rule): `CNAME .` NXDOMAIN, `CNAME *.` NODATA,
 //! `CNAME rpz-passthru.` allow, `CNAME rpz-drop.` no answer, `CNAME rpz-tcp-only.` TC=1 over
@@ -79,7 +79,7 @@ fn special(target: &Name, origin: &Name) -> Option<Action> {
     }
 }
 
-/// `32.1.2.0.192` → 192.0.2.1/32; `128.zz.1.db8.2001` → 2001:db8:1::/128.
+/// `32.1.2.0.192` -> 192.0.2.1/32; `128.zz.1.db8.2001` -> 2001:db8:1::/128.
 fn parse_ip_trigger(labels: &[String]) -> Option<IpNet> {
     let (len, rest) = labels.split_first()?;
     let len: u8 = len.parse().ok()?;
@@ -310,7 +310,7 @@ pub fn local_answer(records: &[Record], qname: &Name, qtype: RecordType) -> (Vec
     }) {
         let (target, ttl) = c;
         let target = if target.is_wildcard() {
-            // `*.walled.example.` → `<qname>.walled.example.`
+            // `*.walled.example.` -> `<qname>.walled.example.`
             let mut labels: Vec<Vec<u8>> = qname.iter().map(<[u8]>::to_vec).collect();
             labels.extend(target.base_name().iter().map(<[u8]>::to_vec));
             Name::from_labels(labels)

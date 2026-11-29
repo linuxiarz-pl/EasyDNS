@@ -2,7 +2,7 @@
 
 ```
 crates/
-  dns-core           protocol helpers on hickory-proto: client (UDP→TCP, AXFR/IXFR streams, NOTIFY),
+  dns-core           protocol helpers on hickory-proto: client (UDP->TCP, AXFR/IXFR streams, NOTIFY),
                      TSIG (RFC 8945, multi-message), RFC 1982 serials, zone files (+DNSSEC/RFC 3597
                      pre-processor), DNSSEC primitives (sign/verify/DS/NSEC/NSEC3), DoT/DoH client
   dns-config         YAML/JSON schema, ENV/CLI precedence, offline validation with locations
@@ -33,7 +33,7 @@ started with and a failed reload leaves the old one active (rollback).
 Fast path: before parsing, `handler::handle_with` (and, for UDP, `udp_fast_path` inside
 the receive loop) looks the raw query up in the **encoded-answer cache**
 (`packet_cache.rs`), keyed by the query bytes and the client profile. A hit is the
-stored response with the ID, question case and TTLs patched – no parsing, policy,
+stored response with the ID, question case and TTLs patched - no parsing, policy,
 lookup or encoding. Misses take the full path; their responses are stored if cacheable.
 Zone publication (`ZoneEntry::install`), expiry changes, reloads and cache flushes bump a
 generation number that invalidates all stored answers. On Linux the UDP loop receives
@@ -53,7 +53,7 @@ The spec asks for a durable backend for zones, transfer journals and admin data 
 justify the choice. EasyDNS uses plain files because:
 * zones stay in BIND format, editable and diffable by operators (spec: "identycznie do bind");
 * the only mutable data is append-only (journal, audit) or replaced atomically
-  (`write tmp → fsync → rename → fsync dir`), which needs no transactions;
+  (`write tmp -> fsync -> rename -> fsync dir`), which needs no transactions;
 * no extra native dependency, trivial backup (`tar` of `/etc/easydns` + `/etc/easydns/data`).
 Schema "migrations" are version-tolerant readers: unknown journal lines truncate the
 journal (IXFR then falls back to AXFR); snapshots are plain zone files.
@@ -70,10 +70,10 @@ journal (IXFR then falls back to AXFR); snapshots are plain zone files.
 
 ## Hybrid decision order
 
-0. hosts files (`hosts.files`), for clients allowed to resolve → AA answer, NODATA for other types;
-1. local authoritative zone (most specific, visible in the client's view) → AA answer;
-2. client not allowed to recurse → REFUSED;
-3. local-only names (RFC 6761/6303, configurable) → NXDOMAIN, never sent out;
+0. hosts files (`hosts.files`), for clients allowed to resolve -> AA answer, NODATA for other types;
+1. local authoritative zone (most specific, visible in the client's view) -> AA answer;
+2. client not allowed to recurse -> REFUSED;
+3. local-only names (RFC 6761/6303, configurable) -> NXDOMAIN, never sent out;
 4. allow/block policy;
 5. conditional forwarding (longest suffix, optional client ACL);
 6. default resolution: `recursive`, `forward`, `forwardthenrecursive` or `refuse`.

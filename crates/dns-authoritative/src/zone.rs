@@ -1,4 +1,4 @@
-//! Immutable zone snapshot and the RFC 1034 §4.3.2 / RFC 4592 lookup algorithm.
+//! Immutable zone snapshot and the RFC 1034 section 4.3.2 / RFC 4592 lookup algorithm.
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -93,7 +93,7 @@ struct BuildSet {
 }
 
 impl BuildSet {
-    /// Append unless an equal RR is already there (RFC 2181 §5). Names compare without
+    /// Append unless an equal RR is already there (RFC 2181 section 5). Names compare without
     /// regard to case, so an RR that differs from another only in the case of a name is a
     /// duplicate: same length and equal ignoring ASCII case are checked by decoding.
     fn push(&mut self, sig: bool, ttl: u32, rd: &[u8], rtype: RecordType, seen: Option<&mut HashSet<Vec<u8>>>) -> bool {
@@ -117,7 +117,7 @@ impl BuildSet {
         true
     }
 
-    /// RFC 2181 §5.2: one TTL per RRset – the minimum.
+    /// RFC 2181 section 5.2: one TTL per RRset - the minimum.
     fn finish(mut self, rtype: RecordType) -> Packed {
         if let Some(min) = entries(&self.data).map(|(t, _)| t).min() {
             let mut i = 0;
@@ -201,7 +201,7 @@ pub struct Zone {
     ents: HashSet<LowerName>,
     soa: Record,
     count: usize,
-    /// Owners of NSEC records (canonical order) – non-empty for NSEC-signed zones.
+    /// Owners of NSEC records (canonical order) - non-empty for NSEC-signed zones.
     nsec_names: BTreeSet<Name>,
     /// NSEC3 chain (zones with NSEC3PARAM at the apex).
     nsec3: Option<Nsec3Index>,
@@ -230,7 +230,7 @@ pub enum Lookup {
     NxDomain { soa: Record, answers: Vec<Record>, proof: Vec<Record> },
     /// Delegation to a child zone (not authoritative).
     Referral { ns: Vec<Record>, glue: Vec<Record>, ds: Vec<Record> },
-    /// DNAME substitution would exceed the name length limit (RFC 6672 §2.2): YXDOMAIN.
+    /// DNAME substitution would exceed the name length limit (RFC 6672 section 2.2): YXDOMAIN.
     YxDomain { answers: Vec<Record> },
 }
 
@@ -324,7 +324,7 @@ impl Zone {
         self.count
     }
 
-    /// Negative-answer SOA with TTL = min(SOA TTL, SOA MINIMUM) (RFC 2308 §3).
+    /// Negative-answer SOA with TTL = min(SOA TTL, SOA MINIMUM) (RFC 2308 section 3).
     pub fn negative_soa(&self) -> Record {
         let mut s = self.soa.clone();
         if let RData::SOA(d) = &self.soa.data {
@@ -355,7 +355,7 @@ impl Zone {
         out
     }
 
-    /// Visit every record (RRSIGs included, SOA once), one RRset decoded at a time – for
+    /// Visit every record (RRSIGs included, SOA once), one RRset decoded at a time - for
     /// scans of large zones that must not build a list of all records.
     pub fn for_each_record(&self, mut f: impl FnMut(Record)) {
         for (k, node) in &self.nodes {
@@ -419,7 +419,7 @@ impl Zone {
     }
 
     /// Closest (provable) encloser proof for `name`: NSEC3 matching the closest ancestor
-    /// that has one, plus NSEC3 covering the next closer name (RFC 5155 §7.2.1).
+    /// that has one, plus NSEC3 covering the next closer name (RFC 5155 section 7.2.1).
     fn n3_closest_encloser_proof(&self, name: &Name) -> Vec<Record> {
         let mut out = Vec::new();
         let mut child = name.clone();
@@ -647,7 +647,7 @@ impl Zone {
                     return Lookup::Referral { ns: ns.records, glue, ds };
                 }
             }
-            // DNAME at a proper ancestor redirects the whole subtree (RFC 6672 §3.2).
+            // DNAME at a proper ancestor redirects the whole subtree (RFC 6672 section 3.2).
             if self.has_dname
                 && let Some(set) = self.dname_above(&lq)
                 && let Some(d) = set.records.first()
@@ -1008,7 +1008,7 @@ pub fn lint(zone: &Zone) -> Vec<String> {
                         let has_addr = zone.has(&lt, RecordType::A) || zone.has(&lt, RecordType::AAAA);
                         let is_cname = zone.has(&lt, RecordType::CNAME);
                         if is_cname {
-                            w.push(format!("{name} {kind} target {t} is a CNAME (RFC 2181 §10.3)"));
+                            w.push(format!("{name} {kind} target {t} is a CNAME (RFC 2181 section 10.3)"));
                         } else if !has_addr && !(kind == "SRV" && t.is_root()) {
                             w.push(format!("{name} {kind} target {t} has no A/AAAA record in the zone"));
                         }
@@ -1089,7 +1089,7 @@ sub     IN DS 12345 8 2 49FD46E6C4B45C55D4AC69CBD3CD34AC1AFE51DE1A6D5C4C9F2A4DFA
             o => panic!("{o:?}"),
         }
         assert!(matches!(z.lookup(&n("nope.example.com."), RecordType::A, false), Lookup::NxDomain { .. }));
-        // empty non-terminal b.c → NODATA, not NXDOMAIN
+        // empty non-terminal b.c -> NODATA, not NXDOMAIN
         assert!(matches!(z.lookup(&n("b.c.example.com."), RecordType::A, false), Lookup::NoData { .. }));
         assert!(matches!(z.lookup(&n("c.example.com."), RecordType::A, false), Lookup::NoData { .. }));
     }

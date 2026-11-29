@@ -45,12 +45,14 @@ pub fn parse_str_with(text: &str, origin: &Name, path: Option<&Path>, sink: &mut
     // Every pre-processed line carries its owner, TTL and class and `$ORIGIN` lines are
     // absolute, so the text is parsed in chunks: the parser's intermediate structures
     // (several copies of every name) then exist for one chunk at a time, not for the
-    // whole zone – this bounds peak memory for large zones.
+    // whole zone - this bounds peak memory for large zones.
     let mut cur_origin = origin.to_string();
     let mut chunk = String::with_capacity(1 << 20);
     let mut lines = 0usize;
-    let mut flush = |chunk: &mut String, start_origin: &str| -> CoreResult<()> {
-        if chunk.is_empty() {
+    let mut records = 0usize; // lines left to the generic parser in this chunk
+    let mut flush = |chunk: &mut String, start_origin: &str, records: usize| -> CoreResult<()> {
+        if records == 0 {
+            chunk.clear(); // only directives: nothing for the generic parser to do
             return Ok(());
         }
         let text = format!("$TTL {DEFAULT_TTL}\n$ORIGIN {start_origin}\n{chunk}");
@@ -72,13 +74,17 @@ pub fn parse_str_with(text: &str, origin: &Name, path: Option<&Path>, sink: &mut
         chunk.push_str(line);
         chunk.push('\n');
         lines += 1;
+        if !line.starts_with('$') {
+            records += 1;
+        }
         if lines >= PARSE_CHUNK_LINES {
-            flush(&mut chunk, &chunk_origin)?;
+            flush(&mut chunk, &chunk_origin, records)?;
             chunk_origin = cur_origin.clone();
             lines = 0;
+            records = 0;
         }
     }
-    flush(&mut chunk, &chunk_origin)
+    flush(&mut chunk, &chunk_origin, records)
 }
 
 /// Read and parse a zone file from disk.
@@ -141,7 +147,7 @@ pub fn emit(origin: &Name, records: &[Record]) -> String {
     s
 }
 
-/// RFC 1035 §5.1 <character-string> in quotes: `"` and `\\` escaped, control bytes as
+/// RFC 1035 section 5.1 <character-string> in quotes: `"` and `\\` escaped, control bytes as
 /// `\DDD`. Valid UTF-8 text is written as is (the zone parser reads it back byte-exact;
 /// it would misread `\DDD` escapes above 127).
 fn quote_character_string(s: &[u8]) -> String {
@@ -348,7 +354,7 @@ mod roundtrip_tests {
         roundtrip(
             "$TTL 300\n@ SOA ns hm 1 1 1 1 1\n@ NS ns\n@ TXT \"v=spf1 include:_spf.example.net -all\"\n\
              @ TXT \"a\" \"b c\"\nx TXT \"quote \\\"inside\\\" and ; semicolon \\\\ backslash\"\n\
-             y TXT \"zażółć gęślą jaźń \\009tab\"\nz TXT \"\"\n\
+             y TXT \"za\u{17c}\u{f3}\u{142}\u{107} g\u{119}\u{15b}l\u{105} ja\u{17a}\u{144} \\009tab\"\nz TXT \"\"\n\
              dkim._domainkey TXT \"v=DKIM1; k=rsa; \" \"p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA\"\n",
             "example.com.",
         );

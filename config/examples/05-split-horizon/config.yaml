@@ -1,0 +1,42 @@
+# Example 05 - split horizon: one name, different answers inside and outside
+#
+# * clients from the LAN see example.com with private addresses and get recursion
+# * the guest Wi-Fi gets recursion through a filtering forwarder, but not the internal zone
+# * everybody else (the Internet) sees the public zone only, no recursion (no open resolver)
+#
+# Views are matched in order; the first match wins. A zone without `views:` is visible to
+# every view. Test from a LAN host and from outside:
+#   easydig intranet.example.com @192.0.2.1      (LAN: 10.1.0.80, outside: NXDOMAIN)
+#   easydig www.example.com @192.0.2.1           (LAN: 10.1.0.10, outside: 192.0.2.10)
+acls:
+  lan: ["10.0.0.0/8", "fd00::/8"]
+  guests: ["172.16.0.0/22"]
+server: { mode: hybrid, listen: ["0.0.0.0:53", "[::]:53"], data_dir: /etc/easydns/data }
+recursion:
+  enabled: true
+  allowed_clients: ["acl:lan"]           # recursion for these clients (all views)
+  dnssec_validation: true
+resolution:
+  default: recursive
+  views:
+    - name: internal
+      clients: ["acl:lan", "127.0.0.1/32", "::1/128"]
+    - name: guests
+      clients: ["acl:guests"]
+      recursion: true                     # allowed although not in recursion.allowed_clients
+      resolution: forward                 # ... through a filtering resolver
+      upstreams: ["tls://9.9.9.9#dns.quad9.net", "tls://149.112.112.112#dns.quad9.net"]
+    - name: external
+      clients: [any]
+      recursion: false                    # authoritative answers only
+zones:
+  - name: example.com
+    type: primary
+    views: [internal]
+    file: zones/primary/example.com.internal.zone
+  - name: example.com
+    type: primary
+    views: [guests, external]
+    file: zones/primary/example.com.external.zone
+    transfer_acl: ["198.51.100.53/32"]
+    notify: ["198.51.100.53:53"]

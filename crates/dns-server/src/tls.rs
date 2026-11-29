@@ -288,7 +288,7 @@ where
     }
 }
 
-/// Serve DoH (TLS, or plaintext when `tls` is `None` – only behind a reverse proxy).
+/// Serve DoH (TLS, or plaintext when `tls` is `None` - only behind a reverse proxy).
 pub async fn serve_doh(shared: Arc<Shared>, listener: TcpListener, tls: Option<Arc<ServerConfig>>, mut shutdown: watch::Receiver<bool>) {
     let acceptor = tls.map(TlsAcceptor::from);
     let cfg = shared.rt().cfg.clone();

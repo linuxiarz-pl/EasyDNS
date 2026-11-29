@@ -1,4 +1,4 @@
-//! Automated DNSSEC key rollover (RFC 6781 §4.1, timing per RFC 7583).
+//! Automated DNSSEC key rollover (RFC 6781 section 4.1, timing per RFC 7583).
 //!
 //! Every key file `<zone>.<tag>.<ksk|zsk|csk>.key` may have a state file
 //! `<zone>.<tag>.<role>.state` (JSON) with the key's planned timeline. A key without a
@@ -6,12 +6,12 @@
 //! before). All times of a rollover are fixed when the successor is created; signing
 //! only compares them with the clock, so a restart never changes the plan.
 //!
-//! * **ZSK – pre-publication.** `zsk_lifetime` before the old key expires, a successor
+//! * **ZSK - pre-publication.** `zsk_lifetime` before the old key expires, a successor
 //!   is published; it becomes active after `Ipub` = DNSKEY TTL + propagation delay, when
 //!   the old key stops signing. The old key stays published for the largest TTL in the
 //!   zone + propagation delay (signatures made with it may still be cached), then it is
 //!   removed.
-//! * **KSK / CSK – double-KSK with CDS.** A successor is published; after `Ipub` it signs
+//! * **KSK / CSK - double-KSK with CDS.** A successor is published; after `Ipub` it signs
 //!   the DNSKEY RRset (a CSK successor also takes over the zone data) and CDS/CDNSKEY
 //!   point to it, so a parent that scans CDS (RFC 7344/8078) replaces the DS. The old key
 //!   is kept until the new DS is seen at the parent (`parental_agents` are queried, or

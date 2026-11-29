@@ -1,4 +1,4 @@
-//! `eptr` / `easyptr` – reverse DNS for IPv4/IPv6 (several addresses at once).
+//! `eptr` / `easyptr` - reverse DNS for IPv4/IPv6 (several addresses at once).
 use std::net::IpAddr;
 use std::process::ExitCode;
 
@@ -11,7 +11,7 @@ use serde_json::json;
 use crate::common::*;
 
 #[derive(Parser, Debug)]
-#[command(name = "eptr", version = VERSION, about = "EasyPTR – reverse DNS lookups")]
+#[command(name = "eptr", version = VERSION, about = "EasyPTR - reverse DNS lookups")]
 pub struct Args {
     /// IPv4/IPv6 addresses
     #[arg(required = true)]
@@ -21,7 +21,7 @@ pub struct Args {
     pub server: Option<String>,
     #[arg(short, long, default_value_t = 53)]
     pub port: u16,
-    /// Also verify forward-confirmed reverse DNS (PTR → A/AAAA matches)
+    /// Also verify forward-confirmed reverse DNS (PTR -> A/AAAA matches)
     #[arg(long)]
     pub verify: bool,
     #[arg(long)]

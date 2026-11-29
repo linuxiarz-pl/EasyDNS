@@ -1,4 +1,4 @@
-//! `econf` / `easyconf` – configuration validation (named-checkconf).
+//! `econf` / `easyconf` - configuration validation (named-checkconf).
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use crate::common::*;
 
 #[derive(Parser, Debug)]
-#[command(name = "econf", version = VERSION, about = "EasyConf – validate EasyDNS configuration")]
+#[command(name = "econf", version = VERSION, about = "EasyConf - validate EasyDNS configuration")]
 pub struct Args {
     #[command(subcommand)]
     pub cmd: Cmd,

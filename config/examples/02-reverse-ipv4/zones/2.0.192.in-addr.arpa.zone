@@ -1,0 +1,17 @@
+; Reverse zone for 192.0.2.0/24. Owner names are the last octet.
+$ORIGIN 2.0.192.in-addr.arpa.
+$TTL 3600
+@       IN SOA  ns1.example.com. hostmaster.example.com. 2026112901 3600 600 1209600 300
+        IN NS   ns1.example.com.
+        IN NS   ns2.example.com.
+1       IN PTR  ns1.example.com.
+10      IN PTR  www.example.com.
+25      IN PTR  mail.example.com.
+30      IN PTR  vpn.example.com.
+53      IN PTR  ns3.example.com.
+67      IN PTR  dhcp.example.com.
+; DHCP pool 192.0.2.100-199: dhcp-100.example.com ... dhcp-199.example.com
+; (the DHCP server replaces these with the client's name through dynamic updates)
+$GENERATE 100-199 $ PTR dhcp-$.example.com.
+; with a zero-padded, offset counter: 192.0.2.200-209 -> pc-001 ... pc-010
+$GENERATE 200-209 $ PTR pc-${-199,3,d}.example.com.

@@ -2,7 +2,7 @@
 
 This guide covers the common BIND deployments. In every case the safe pattern is the
 same: **run EasyDNS next to BIND, compare answers, switch traffic, keep BIND ready for
-rollback.** Commands use the long tool names; short names (`ed`, `ediff`, …) work too.
+rollback.** Commands use the long tool names; short names (`ed`, `ediff`, ...) work too.
 
 ## 0. Inventory and translation table
 
@@ -30,31 +30,31 @@ rndc zonestatus example.com                      # type, serial, files, signing
 |---|---|
 | `listen-on port 53 { 192.0.2.1; };` / `listen-on-v6` | `server.listen: ["192.0.2.1:53", "[2001:db8::1]:53"]` |
 | `directory "/var/named";` | `server.data_dir` (default install: `/etc/easydns/data`); zone `file:` paths are relative to it (`zones/primary/example.com.zone`) |
-| `key "xfr" { algorithm hmac-sha256; secret "…"; };` | copy the BIND key file unchanged to `/etc/easydns/keys.d/` (included by default), or `keys: [ { name: xfr, secret: "file:…" } ]` |
+| `key "xfr" { algorithm hmac-sha256; secret "..."; };` | copy the BIND key file unchanged to `/etc/easydns/keys.d/` (included by default), or `keys: [ { name: xfr, secret: "file:..." } ]` |
 | `acl lan { 10.0.0.0/8; };` | `acls: { lan: ["10.0.0.0/8"] }`, referenced as `acl:lan` |
-| `zone "x" { type master; file "…"; };` | `zones: [ { name: x, type: primary, file: … } ]` |
+| `zone "x" { type master; file "..."; };` | `zones: [ { name: x, type: primary, file: ... } ]` |
 | `allow-transfer { 192.0.2.20; };` | `transfer_acl: ["192.0.2.20/32"]` |
 | `allow-transfer { 192.0.2.20; key xfr; };` | `transfer_acl: ["192.0.2.20/32"]` + optional `transfer_tsig_key: xfr` (both must match when the key is set) |
 | `also-notify { 192.0.2.20; };` / `notify yes;` | `notify: ["192.0.2.20:53"]` (+ optional `notify_tsig_key: xfr`) |
-| `zone "x" { type slave; masters { 192.0.2.10; }; };` | `type: secondary`, `primaries: ["192.0.2.10:53"]` (+ optional `transfer: { tsig_key: xfr }` for `masters { … key xfr; }`) |
-| `allow-notify { … };` | `allow_notify: [...]` (default: the primaries' addresses) |
-| `allow-update { 192.0.2.7; };` | `update_acl: ["192.0.2.7"]` (alias `allow_update`) – updates without a key |
+| `zone "x" { type slave; masters { 192.0.2.10; }; };` | `type: secondary`, `primaries: ["192.0.2.10:53"]` (+ optional `transfer: { tsig_key: xfr }` for `masters { ... key xfr; }`) |
+| `allow-notify { ... };` | `allow_notify: [...]` (default: the primaries' addresses) |
+| `allow-update { 192.0.2.7; };` | `update_acl: ["192.0.2.7"]` (alias `allow_update`) - updates without a key |
 | `allow-update { key ddns; };` | `update_keys: [ddns]`, optional `update_acl` |
-| `update-policy { grant k name x. TXT; … };` | `update_policy: ["grant k name x. TXT", …]` – same syntax |
+| `update-policy { grant k name x. TXT; ... };` | `update_policy: ["grant k name x. TXT", ...]` - same syntax |
 | `recursion yes; allow-recursion { lan; };` | `recursion: { enabled: true, allowed_clients: ["acl:lan"] }` + `resolution: { default: recursive }` |
 | `forwarders { 1.1.1.1; }; forward only;` | `upstreams: { servers: ["1.1.1.1"] }` + `resolution: { default: forward }` |
 | `forward first;` | `resolution: { default: forwardthenrecursive }` |
 | `zone "corp" { type forward; forwarders { 10.0.0.53; }; };` | `forward_zones: [ { domain: corp, upstreams: ["10.0.0.53"] } ]` |
 | `dnssec-validation auto;` | `recursion.dnssec_validation: true` (built-in IANA root anchors) |
-| `trust-anchors { … initial-key …; };` | `recursion.trust_anchors: file` with DNSKEY records, updated by RFC 5011 (`recursion.rfc5011`, default on); DS anchors stay static |
-| `view "lan" { match-clients { lan; }; zone … };` | `resolution.views: [ { name: lan, clients: ["acl:lan"] } ]` + `zones[].views: [lan]` |
+| `trust-anchors { ... initial-key ...; };` | `recursion.trust_anchors: file` with DNSKEY records, updated by RFC 5011 (`recursion.rfc5011`, default on); DS anchors stay static |
+| `view "lan" { match-clients { lan; }; zone ... };` | `resolution.views: [ { name: lan, clients: ["acl:lan"] } ]` + `zones[].views: [lan]` |
 | `response-policy { zone "rpz"; };` | `policy.rpz: [ { zone: rpz } ]` (section 8) |
 | `rate-limit { responses-per-second 10; slip 2; };` | `rate_limit.responses: { enabled: true, responses_per_second: 10, slip: 2 }` |
-| `allow-update-forwarding { … };` (secondary) | `allow_update_forwarding: [...]` |
-| `dnssec-policy { keys { zsk lifetime P90D; … }; nsec3param; };` | `dnssec: { zsk_lifetime: 90d, denial: nsec3 }` |
-| `catalog-zones { zone "cat" … };` | secondary zone with `catalog: consumer` ([secondary.md](secondary.md)) |
+| `allow-update-forwarding { ... };` (secondary) | `allow_update_forwarding: [...]` |
+| `dnssec-policy { keys { zsk lifetime P90D; ... }; nsec3param; };` | `dnssec: { zsk_lifetime: 90d, denial: nsec3 }` |
+| `catalog-zones { zone "cat" ... };` | secondary zone with `catalog: consumer` ([secondary.md](secondary.md)) |
 | `$GENERATE`, DNAME in zone files | supported as is |
-| DoT/DoH/DoQ listeners (`tls`, `http`, `listen-on tls … http …`) | `tls.dot_listen`, `doh_listen`, `doq_listen`, `doh3_listen` ([secure-dns.md](secure-dns.md)) |
+| DoT/DoH/DoQ listeners (`tls`, `http`, `listen-on tls ... http ...`) | `tls.dot_listen`, `doh_listen`, `doq_listen`, `doh3_listen` ([secure-dns.md](secure-dns.md)) |
 | `statistics-channels` | `metrics.listen` (Prometheus) + `GET /api/v1/stats` |
 | `controls` / `rndc` | REST API on loopback + `easydns` (table below) |
 | `version "none";` | default: `version.bind` is REFUSED unless `server.identity` is set |
@@ -84,7 +84,7 @@ for f in /var/named/*.zone; do easyzone check "$f" --origin "$(basename "$f" .zo
 `$GENERATE` (BIND syntax, expanded when the zone is loaded; a zone changed through the
 API/DDNS is written back expanded) and DNAME records are supported. Not supported:
 DNSSEC/RFC 3597/DNAME records inside `$INCLUDE`d files (move them into the main file). Files without `$TTL` get 3600 s for records
-without an explicit TTL (BIND uses the SOA MINIMUM and warns) – add `$TTL` to be explicit.
+without an explicit TTL (BIND uses the SOA MINIMUM and warns) - add `$TTL` to be explicit.
 Zones changed through the EasyDNS API/DDNS are rewritten in canonical form (comments are lost).
 
 ## 1. Authoritative primary (hidden or public master)
@@ -100,8 +100,8 @@ Zones changed through the EasyDNS API/DDNS are rewritten in canonical form (comm
    done
    easydiff www.example.com A @127.0.0.1:53 @127.0.0.1:5300
    ```
-5. Cut over: stop BIND, start EasyDNS on port 53 (same IPs → secondaries and the registry
-   need no change). Make sure the **SOA serial does not go backwards** – keep the files'
+5. Cut over: stop BIND, start EasyDNS on port 53 (same IPs -> secondaries and the registry
+   need no change). Make sure the **SOA serial does not go backwards** - keep the files'
    serials or raise them.
 6. Secondaries (BIND or others) keep working: EasyDNS answers SOA/IXFR/AXFR with TSIG and
    sends NOTIFY to `notify:` targets. Watch `easydns zones transfers ZONE`.
@@ -147,7 +147,7 @@ stage: make EasyDNS a secondary first, then promote it (next section).
 ## 4. Forwarder
 
 `forwarders` + `forward only|first` and `type forward` zones map 1:1 (table above).
-EasyDNS adds strategies (`failover` ≈ BIND order, `fastest` ≈ BIND RTT selection),
+EasyDNS adds strategies (`failover` ~ BIND order, `fastest` ~ BIND RTT selection),
 health checks and encrypted upstreams (`tls://ip#name`, `https://ip/dns-query#name`).
 
 ## 5. DNSSEC-signed zones
@@ -179,14 +179,14 @@ each zone inside a view gets `views: [name]`; the same zone name may be defined 
 view with different files. `recursion`, `forwarders` and `type forward` zones of a BIND view
 become `recursion`, `upstreams`/`resolution` and `forward_zones` of the EasyDNS view
 (example in [hybrid.md](hybrid.md#views-split-horizon)). A `named.conf` with `view`
-statements cannot be included directly (`check-config` reports an error) – translate the
+statements cannot be included directly (`check-config` reports an error) - translate the
 views and include the zone statements without them.
 
 ## 7. Dynamic DNS (DHCP, ACME, nsupdate)
 
-* `allow-update { 192.0.2.7; };` → `update_acl: ["192.0.2.7"]` (no key).
-* `allow-update { key k; };` → `update_keys: [k]` (+ `update_acl`).
-* `update-policy { … };` → `update_policy:` with the rules copied as strings (rule types
+* `allow-update { 192.0.2.7; };` -> `update_acl: ["192.0.2.7"]` (no key).
+* `allow-update { key k; };` -> `update_keys: [k]` (+ `update_acl`).
+* `update-policy { ... };` -> `update_policy:` with the rules copied as strings (rule types
   `name`, `subdomain`, `wildcard`, `zonesub`, `self`, `selfsub`; Kerberos identities are not
   supported).
 * Keys: copy `keys.conf` from BIND into `/etc/easydns/keys.d/` unchanged.
@@ -198,7 +198,7 @@ Every update is in `<data_dir>/audit.log`.
 ## 8. RPZ (response policy zones)
 
 RPZ zones are supported: keep the zone (file or secondary feed) and list it in
-`policy.rpz` – `response-policy { zone "rpz.local"; };` becomes
+`policy.rpz` - `response-policy { zone "rpz.local"; };` becomes
 `policy: { rpz: [ { zone: rpz.local } ] }`, `policy nxdomain` etc. become `policy: nxdomain`.
 QNAME, client-IP and response-IP triggers work; NSDNAME/NSIP triggers do not. Details:
 [policy.md](policy.md). Plain block lists (`policy.blocklists`, hosts or domain lists) are
@@ -210,8 +210,8 @@ an alternative; feeds (`url:`) are refreshed by the built-in scheduler
 - [ ] `easyconf check` clean, every zone passes `easyzone check`
 - [ ] `easydiff`/AXFR comparison done for every zone
 - [ ] transfers and NOTIFY verified with every secondary (`easydns zones transfers`)
-- [ ] DNSSEC: `easydnssec` → *secure* for signed zones, DS at the parent matches
-- [ ] recursion not open (`easydig @PUBLIC_IP example.org` from outside → REFUSED)
+- [ ] DNSSEC: `easydnssec` -> *secure* for signed zones, DS at the parent matches
+- [ ] recursion not open (`easydig @PUBLIC_IP example.org` from outside -> REFUSED)
 - [ ] API and metrics only on loopback / behind a firewall
 - [ ] monitoring (`/metrics`), log shipping, backups of `/etc/easydns` and `/etc/easydns/data`
 - [ ] rollback plan: BIND config and files untouched and startable

@@ -1,0 +1,41 @@
+# Example 07 - encrypted DNS in both directions
+#
+# Clients -> EasyDNS: DNS over TLS (853/tcp), DNS over QUIC (853/udp), DNS over HTTPS
+# (443/tcp, HTTP/2) and DNS over HTTP/3 (443/udp). One certificate for all of them,
+# re-read automatically within 60 s after a renewal (certbot, acme.sh, ...).
+# EasyDNS -> upstreams: DoT/DoQ/DoH/DoH3 with persistent connections; the own upstream is
+# additionally pinned to its public key (a certificate wrongly issued for the same name
+# is rejected).
+#
+# Pin of your server's key:
+#   openssl x509 -in fullchain.pem -pubkey -noout | openssl pkey -pubin -outform der \
+#     | openssl dgst -sha256 -binary | base64
+# Test the listeners:
+#   edot dns.example.com:853 example.com --tls-name dns.example.com
+#   edot dns.example.com:853 example.com --quic --tls-name dns.example.com
+#   edoh https://dns.example.com/dns-query example.com
+#   edoh https://dns.example.com/dns-query example.com --http3
+#   kdig +quic @dns.example.com example.com          (Knot, independent client)
+server: { mode: forwarder, listen: ["0.0.0.0:53", "[::]:53"], data_dir: /etc/easydns/data }
+recursion: { allowed_clients: ["192.168.0.0/16", "10.0.0.0/8", "fd00::/8", "127.0.0.1/32", "::1/128"] }
+resolution: { default: forward }
+tls:
+  cert_file: /etc/easydns/tls/fullchain.pem
+  key_file: /etc/easydns/tls/privkey.pem
+  dot_listen:  ["0.0.0.0:853", "[::]:853"]
+  doq_listen:  ["0.0.0.0:853", "[::]:853"]      # UDP, same port number as DoT (TCP)
+  doh_listen:  ["0.0.0.0:443", "[::]:443"]      # HTTPS answers carry Alt-Svc: h3=":443"
+  doh3_listen: ["0.0.0.0:443", "[::]:443"]
+upstreams:
+  strategy: fastest
+  timeout: 2s
+  servers:
+    # own resolver in the data centre, CA check + pinned key (replace the example pin)
+    - "quic://198.51.100.53#resolver.example.com;pin-sha256=6Bz2XbK5Fh3d6oW0p7O6m3cM8n9zY4o2kJ1QnU5rX0c="
+    # public resolvers, CA check only
+    - "tls://9.9.9.9#dns.quad9.net"
+    - "https://1.1.1.1/dns-query#cloudflare-dns.com"
+    - "h3://8.8.8.8/dns-query#dns.google"
+forward_zones:
+  # the company domain goes to the internal servers over DoT, never to the public resolvers
+  - { domain: corp.example, upstreams: ["tls://10.0.0.53#ns.corp.example"] }

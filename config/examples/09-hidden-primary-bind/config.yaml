@@ -1,0 +1,13 @@
+# Example 09 - EasyDNS as a hidden primary, BIND as the public secondaries
+#
+# The zones are defined in BIND syntax (named.conf.local, taken over unchanged from an
+# existing BIND primary) and included directly - no translation to YAML. The public name
+# servers are BIND secondaries (bind-secondary.conf); they forward dynamic updates they
+# receive to this primary (allow-update-forwarding), so DHCP/ACME clients may talk to them.
+# Tested against BIND 9.18 (AXFR/IXFR/NOTIFY/TSIG, UPDATE forwarding: docs/testing.md).
+#
+#   easydns check-config     # lists the named.conf options that have no EasyDNS equivalent
+#   easydns zones            # the zones from named.conf.local
+include: ["named.conf.local"]
+server: { mode: primary, listen: ["192.0.2.1:53", "[2001:db8:1::1]:53"], data_dir: /etc/easydns/data }
+resolution: { default: refuse }

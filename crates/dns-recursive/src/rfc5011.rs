@@ -5,7 +5,7 @@
 //! already trusted. Then, per key with the SEP flag:
 //!
 //! * a new key becomes **AddPend** and is trusted only after it has been seen
-//!   continuously for the add hold-down time (30 days) – a stolen key published for a
+//!   continuously for the add hold-down time (30 days) - a stolen key published for a
 //!   short time never becomes an anchor;
 //! * a key with the REVOKE bit that signs the RRset itself becomes **Revoked** and is no
 //!   longer trusted (dropped after the remove hold-down, 30 days);
@@ -22,9 +22,9 @@ use dns_core::proto::dnssec::rdata::DNSKEY;
 use dns_core::proto::rr::{Name, Record, RecordType};
 use serde::{Deserialize, Serialize};
 
-/// RFC 5011 §2.4.1: add hold-down.
+/// RFC 5011 section 2.4.1: add hold-down.
 pub const ADD_HOLD_DOWN: u64 = 30 * 86_400;
-/// RFC 5011 §2.4.2: remove hold-down.
+/// RFC 5011 section 2.4.2: remove hold-down.
 pub const REMOVE_HOLD_DOWN: u64 = 30 * 86_400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,7 +140,7 @@ impl ManagedKeys {
             let (alg, pk) = id(k);
             let pos = list.iter().position(|m| m.algorithm == alg && m.public_key == pk);
             if k.revoke() {
-                // RFC 5011 §2.1: a revoked key must sign the RRset itself
+                // RFC 5011 section 2.1: a revoked key must sign the RRset itself
                 if dns_core::dnssec::verify_rrset_revoked(zone, &set, &sigs, std::slice::from_ref(k), zone, now32).is_err() {
                     continue;
                 }

@@ -47,7 +47,7 @@ audit.log
 !.env.example
 
 # --- Secrets: TSIG keys, API tokens, DNSSEC private keys, TLS keys ----------
-# Configs reference secrets as "file:..." or "env:..." – the files stay local.
+# Configs reference secrets as "file:..." or "env:..." - the files stay local.
 *.secret
 *.token
 *.key

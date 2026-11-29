@@ -8,7 +8,7 @@ use dns_core::proto::rr::Record;
 use dns_core::proto::serialize::binary::{BinDecodable, BinEncodable};
 use serde::{Deserialize, Serialize};
 
-/// One zone version change: `from` → `to`.
+/// One zone version change: `from` -> `to`.
 #[derive(Debug, Clone)]
 pub struct Diff {
     pub from_soa: Record,

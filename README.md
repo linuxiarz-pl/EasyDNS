@@ -1,18 +1,18 @@
 # EasyDNS
 
 **EasyDNS** is a self-hosted DNS server for Linux written in Rust. One binary covers every
-DNS role – authoritative **Primary** and **Secondary**, an iterative validating **Recursive
-resolver**, a **Forwarder** and any **Hybrid** combination of them – and comes with the
+DNS role - authoritative **Primary** and **Secondary**, an iterative validating **Recursive
+resolver**, a **Forwarder** and any **Hybrid** combination of them - and comes with the
 **EasyDNS Tools**, practical replacements for `dig`, `host`, `nslookup`, `delv`,
 `named-checkzone`, `named-checkconf` and `dnsperf`.
 
-> Migration from BIND: [docs/migration-from-bind.md](docs/migration-from-bind.md) · Feature status and gaps: [docs/spec-gaps.md](docs/spec-gaps.md)
+> Migration from BIND: [docs/migration-from-bind.md](docs/migration-from-bind.md) - Feature status and gaps: [docs/spec-gaps.md](docs/spec-gaps.md)
 
-## Project status: 0.1.4 – beta
+## Project status: 0.1.4 - beta
 
 All DNS roles listed below are implemented and covered by automated
 tests (unit, integration with real servers on loopback, DNSSEC chains, DoT/DoH/DoQ/DoH3,
-API, CLI, robustness – 161 test cases, `cargo clippy -D warnings` clean). Version 0.1.2
+API, CLI, robustness - 161 test cases, `cargo clippy -D warnings` clean). Version 0.1.2
 runs in production in the author's network (hybrid node: own zones with DDNS, LAN
 resolver); the features added in 0.1.3 and 0.1.4 ([changelog](CHANGELOG.md)) are **beta**:
 covered by tests, not yet run in production. Before EasyDNS can be called production-ready (1.0), the
@@ -26,24 +26,24 @@ items in [Production readiness](#production-readiness) must be completed. Until 
 
 ## Features
 
-### Authoritative – Primary (master)
+### Authoritative - Primary (master)
 
 * BIND-format zone files (`$ORIGIN`, `$TTL`, `$INCLUDE`, `$GENERATE`, parentheses, all
   common types incl. **DNAME**, DNSKEY/RRSIG/NSEC/NSEC3/CDS/CDNSKEY and RFC 3597 `\#` generic
   records); zones of millions of records load in chunks with bounded memory
 * validation on load: SOA/NS at apex, CNAME conflicts, out-of-zone data, duplicates; lint
-  warnings (missing glue, MX/NS → CNAME, SOA timers)
+  warnings (missing glue, MX/NS -> CNAME, SOA timers)
 * wildcards (RFC 4592), empty non-terminals, delegations with glue, DS at the cut,
   additional-section processing, negative answers with SOA (RFC 2308)
-* **atomic publication** – a query never sees a half-applied change
+* **atomic publication** - a query never sees a half-applied change
 * AXFR, **IXFR** from a persistent journal with AXFR-style fallback, **NOTIFY** with retries
 * transfers authorised by **IP ACL** (default, no key needed) with optional **TSIG**
-  (HMAC-SHA256/384/512, multi-message verification) – any combination
+  (HMAC-SHA256/384/512, multi-message verification) - any combination
 * **Dynamic DNS** (RFC 2136): by source IP without keys (BIND `allow-update`), by key, or
   per-record **`update_policy`** rules in BIND syntax (`grant key zonesub TXT`, `name`,
   `subdomain`, `wildcard`, `self`, `selfsub`); prerequisites, audit log
-* **BIND key files** (`key "…" { algorithm …; secret "…"; };`) included unchanged
-* `easydns zone create` – a valid minimal zone (SOA, NS, glue) and its definition in one command
+* **BIND key files** (`key "..." { algorithm ...; secret "..."; };`) included unchanged
+* `easydns zone create` - a valid minimal zone (SOA, NS, glue) and its definition in one command
 * serial strategies: increment, unixtime, date (RFC 1982 arithmetic everywhere)
 * **online DNSSEC signing**: Ed25519 / Ed448 / ECDSA P-256/P-384, KSK/ZSK/CSK, **NSEC or
   NSEC3** (RFC 9276 parameters, opt-out), automatic re-signing, stable signatures across
@@ -52,7 +52,7 @@ items in [Production readiness](#production-readiness) must be completed. Until 
 * **catalog zones** (RFC 9432) as producer
 * BIND `named.conf` `zone`/`acl`/`key`/`masters` statements read directly
 
-### Authoritative – Secondary (slave)
+### Authoritative - Secondary (slave)
 
 * any number of zones, several primaries per zone with failover
 * initial AXFR, IXFR with AXFR fallback, NOTIFY (ACL and/or TSIG)
@@ -65,9 +65,9 @@ items in [Production readiness](#production-readiness) must be completed. Until 
 
 ### Recursive resolver
 
-* real iteration from the root hints – no upstream resolver needed
+* real iteration from the root hints - no upstream resolver needed
 * bailiwick checks, random IDs and source ports, glueless delegations, CNAME chains
-* QNAME minimisation (RFC 9156), EDNS(0), UDP→TCP fallback, budgets and timeouts
+* QNAME minimisation (RFC 9156), EDNS(0), UDP->TCP fallback, budgets and timeouts
 * positive and negative cache (RFC 2308) with LRU bound, TTL clamping, optional serve-stale
 * **DNSSEC validation**: chain of trust from the IANA root KSKs (or own anchors),
   NSEC and NSEC3 proofs, secure / insecure / bogus / indeterminate, AD and CD bits,
@@ -75,7 +75,7 @@ items in [Production readiness](#production-readiness) must be completed. Until 
 * **aggressive use of validated NSEC/NSEC3** (RFC 8198): answers inside proven gaps
   without asking upstream; DNAME chain following
 * optional **persistent cache** across restarts
-* recursion only for allowed clients (default: `192.168.0.0/16`, `10.0.0.0/8`, loopback) – no open resolver
+* recursion only for allowed clients (default: `192.168.0.0/16`, `10.0.0.0/8`, loopback) - no open resolver
 
 ### Forwarder and hybrid routing
 
@@ -83,14 +83,14 @@ items in [Production readiness](#production-readiness) must be completed. Until 
   multiplexed **HTTP/2**); private CAs; strategies round-robin, fastest, failover, random,
   priority; health checks and circuit breaker; identical concurrent queries coalesced
 * conditional forwarding per domain (and per client network), fallback to recursion
-* hybrid: local zones → policy → forward zones → recursion/forwarding, with separate cache
+* hybrid: local zones -> policy -> forward zones -> recursion/forwarding, with separate cache
   namespaces; private names never leak to the Internet (RFC 6761/6303 local-only names)
 * split-horizon **views** with their own recursion/forwarding policy, block/allow lists
   (exact, suffix, wildcard, regex, hosts files) downloaded by a **built-in scheduler**
 * **RPZ** (response policy zones; QNAME, client-IP, response-IP triggers, from files or
-  AXFR/IXFR feeds), **per-subnet and per-record-type policies** – [docs/policy.md](docs/policy.md)
+  AXFR/IXFR feeds), **per-subnet and per-record-type policies** - [docs/policy.md](docs/policy.md)
 * **local names from `/etc/hosts`** (and other hosts-format files) answered first, like
-  dnsmasq: A/AAAA/PTR, optional domain for bare names, re-read automatically on change –
+  dnsmasq: A/AAAA/PTR, optional domain for bare names, re-read automatically on change -
   [docs/hosts.md](docs/hosts.md)
 
 ### Transport and security
@@ -99,7 +99,7 @@ items in [Production readiness](#production-readiness) must be completed. Until 
   (GET/POST, **HTTP/2** and HTTP/1.1, h2c behind a proxy), **DNS-over-QUIC** (RFC 9250)
   and **DoH over HTTP/3** listeners on rustls/quinn; the same four transports for upstreams,
   with optional **certificate pinning** (`pin-sha256`);
-  certificates reloaded automatically after renewal – guide: [docs/secure-dns.md](docs/secure-dns.md)
+  certificates reloaded automatically after renewal - guide: [docs/secure-dns.md](docs/secure-dns.md)
 * per-client and optional global rate limiting, **response rate limiting** (BIND-style RRL
   with slip), connection and in-flight limits
 * secure defaults: no open recursion, transfers denied by default, API/metrics on loopback,
@@ -116,7 +116,7 @@ items in [Production readiness](#production-readiness) must be completed. Until 
 * **Prometheus** metrics (low cardinality), JSON logs, optional privacy-friendly query log,
   audit log, Grafana dashboard
 * `easydns` / `edns` CLI: run, check-config, status, zone create, zones, cache, upstreams,
-  block lists, root hints, DNSSEC keys, **backup create/verify/restore**, completions, man page – works locally **without
+  block lists, root hints, DNSSEC keys, **backup create/verify/restore**, completions, man page - works locally **without
   generating or passing an API key or using a port** (control socket `data/control.sock`;
   the TCP API on `127.0.0.1:9953` stays for the panel and scripts)
 * one directory for everything: `/etc/easydns` (config, `zones.d/`, `keys.d/`; data in
@@ -196,6 +196,10 @@ The installed default ([config/config.yaml](config/config.yaml)): hybrid mode,
 `0.0.0.0:53` + `[::1]:53`, recursion for `acl:lan`, zone files in `/etc/easydns/data/zones/primary/`,
 definitions in `/etc/easydns/zones.d/`, BIND key files in `/etc/easydns/keys.d/`.
 
+**More examples** - DNSSEC, IPv4 and IPv6 reverse zones, catalog zones, split horizon,
+filtering resolver, encrypted DNS, DDNS for ACME/DHCP, hidden primary with BIND, small
+office: [docs/examples.md](docs/examples.md) (all checked by `scripts/check-examples.sh`).
+
 Example configurations: [primary](config/primary.yaml), [secondary](config/secondary.yaml),
 [resolver](config/resolver.yaml), [forwarder](config/forwarder.yaml),
 [hybrid example](config/hybrid.yaml) with [zones.d](config/zones.d/). None of them needs a
@@ -207,11 +211,11 @@ EasyDNS will be declared production-ready (1.0) when all of the following are do
 documented in [docs/testing.md](docs/testing.md):
 
 * [ ] `scripts/e2e.sh` passes against real BIND tools (`dig`, `host`, `nslookup`)
-* [ ] interoperability: BIND/Knot/PowerDNS primary → EasyDNS secondary and
-      EasyDNS primary → BIND secondary (AXFR, IXFR, NOTIFY, TSIG, signed zones)
+* [ ] interoperability: BIND/Knot/PowerDNS primary -> EasyDNS secondary and
+      EasyDNS primary -> BIND secondary (AXFR, IXFR, NOTIFY, TSIG, signed zones)
 * [ ] validating resolver tested on the real Internet (DNSSEC test domains, broken chains)
 * [ ] 72-hour soak test at sustained load: no growth of memory, tasks or file descriptors
-* [ ] `cargo fuzz` campaign (≥ 24 h per target) without findings
+* [ ] `cargo fuzz` campaign (>= 24 h per target) without findings
 * [ ] packages installed on Debian 12 / Ubuntu 22.04 & 24.04 / Rocky 9 / openSUSE (amd64);
       systemd hardening verified; upgrade and rollback tested
 * [ ] CI running (fmt, clippy, tests, cargo-deny, musl)
@@ -226,49 +230,49 @@ old behaviour or to a safe, documented change).
 
 ### Done in 0.1.3
 
-Every item of the previous roadmap except the API and benchmark items below – details in the
+Every item of the previous roadmap except the API and benchmark items below - details in the
 [changelog](CHANGELOG.md):
 
 * **transports**: DNS-over-QUIC (RFC 9250), DoH over HTTP/3, upstream certificate pinning
 * **operations**: persistent cache, built-in block list scheduler, `easydns backup`
 * **DNSSEC**: NSEC3 signing, automated ZSK/KSK rollover, CDS/CDNSKEY, RFC 5011 trust anchors,
   Ed448
-* **zone data**: DNAME, `$GENERATE`; BIND `zone { … }` statements read directly
+* **zone data**: DNAME, `$GENERATE`; BIND `zone { ... }` statements read directly
 * **policy**: RPZ, per-subnet and per-record-type policies, response rate limiting
 * **secondary**: UPDATE forwarding, catalog zones (RFC 9432); per-view recursion/forwarding
-* **performance**: allocation-free fast path for authoritative UDP queries (≈ 45 % less CPU
+* **performance**: allocation-free fast path for authoritative UDP queries (~ 45 % less CPU
   per query on a cache miss), zone loading in chunks (1 M records: 14 s instead of 20 s,
   half the peak memory while parsing), aggressive NSEC/NSEC3 in the resolver (RFC 8198)
-* **measured against BIND 9.18** on the same machine: 1.1–1.6× BIND's queries per second
+* **measured against BIND 9.18** on the same machine: 1.1-1.6x BIND's queries per second
   per core; memory and loading of large or signed zones are worse
   ([performance.md](docs/performance.md#measured-easydns-013-vs-bind-918-on-the-same-machine));
   first interoperability runs with BIND ([testing.md](docs/testing.md))
 
 ### Done in 0.1.4
 
-* **control socket** for the CLI: `easydns status`, `reload`, `zones …` work over
-  `data/control.sock` – no TCP port, no token; access by file permissions (root and the
+* **control socket** for the CLI: `easydns status`, `reload`, `zones ...` work over
+  `data/control.sock` - no TCP port, no token; access by file permissions (root and the
   `easydns` group), every change audited with the caller's UID; `api: { tcp: false }`
   closes the API port completely
-* **compact zone storage** – the gap to BIND measured in 0.1.3, closed for load time and
+* **compact zone storage** - the gap to BIND measured in 0.1.3, closed for load time and
   mostly for memory (same machine, one core):
 
   | | 0.1.3 | 0.1.4 | BIND 9.18 |
   |---|---|---|---|
-  | two 10 000-record zones (one signed) | 141–153 MB | 65–77 MB | 52–53 MB |
-  | 1 M-record zone: load / memory | 10 s / 1.35–1.6 GB | 1.6 s / 350 MB | 1.1–2.6 s / 311 MB |
+  | two 10 000-record zones (one signed) | 141-153 MB | 65-77 MB | 52-53 MB |
+  | 1 M-record zone: load / memory | 10 s / 1.35-1.6 GB | 1.6 s / 350 MB | 1.1-2.6 s / 311 MB |
   | 100 000 names signed (NSEC3): restart / memory | 4.9 s / 545 MB | 2.4 s / 220 MB | 2.0 s / 172 MB (pre-signed) |
 
-  Query throughput unchanged or better (1.0–1.5× BIND 9.18 per core, depending on the workload).
+  Query throughput unchanged or better (1.0-1.5x BIND 9.18 per core, depending on the workload).
 
-### 0.1.5 – verification
+### 0.1.5 - verification
 
 The goal of this release is evidence:
 
 * run `scripts/bench-vs-bind.sh` and `bench-scenarios.sh` on 8+ cores (0.1.3/0.1.4 measured
   one core against BIND 9.18) and against BIND 9.20
 * remaining interoperability: Knot, BIND 9.20, BIND-signed zones served by an EasyDNS
-  secondary, catalog zones with BIND as producer (0.1.3 covered EasyDNS → BIND transfers,
+  secondary, catalog zones with BIND as producer (0.1.3 covered EasyDNS -> BIND transfers,
   catalog consumer, UPDATE forwarding to BIND, validation of BIND-signed zones)
 * validating resolver on the real Internet (DNSSEC test domains, broken chains, NSEC3 zones,
   RFC 8198 synthesis), `scripts/e2e.sh` against `dig`/`host`/`nslookup`
@@ -276,19 +280,19 @@ The goal of this release is evidence:
   `named.conf`, `$GENERATE`, the fast path, the compact zone format)
 * fixes for whatever these find
 
-### 0.1.6 – API and operations
+### 0.1.6 - API and operations
 
 * API token management endpoints (create, rotate, revoke) instead of configuration edits
 * JWT or mTLS authentication, named users with roles, audit per user
 * hot change of listeners, TLS settings and cache size without a restart
 
-### 0.1.x – completing partial features
+### 0.1.x - completing partial features
 
 * the last memory gap for large zones (~10 % above BIND): one allocation per name instead of
   one per RRset; signing large zones in place instead of from a list of records (the first
   signing of 100 000 names peaks at ~260 MB)
 * RPZ `NSDNAME` and `NSIP` triggers (need resolver hooks per delegation)
-* catalog zone properties (`group`, `coo` change of ownership) – members are provisioned
+* catalog zone properties (`group`, `coo` change of ownership) - members are provisioned
   with one template today
 * automated DNSSEC **algorithm** rollover (key rollover within one algorithm is automated)
 * coalescing of the resolver's internal lookups (NS addresses, DNSKEY/DS)
@@ -317,7 +321,7 @@ flowchart TD
     OP -- NOTIFY --> N[secondary refresh]
     OP -- UPDATE --> U[RFC 2136 on primary]
     OP -- QUERY --> X{AXFR/IXFR?}
-    X -- yes --> XA[ACL + TSIG → transfer]
+    X -- yes --> XA[ACL + TSIG -> transfer]
     X -- no --> H{name in hosts files? client may resolve}
     H -- yes --> HA[answer from hosts file AA=1]
     H -- no --> Z{local zone in client view?}
@@ -329,10 +333,10 @@ flowchart TD
     L -- no --> F{forward zone match?}
     F -- yes --> FW[forwarder pool + cache ns]
     F -- no --> DEF[default: recursive / forward / refuse]
-    DEF --> V[DNSSEC validation → AD / SERVFAIL]
+    DEF --> V[DNSSEC validation -> AD / SERVFAIL]
 ```
 
-## NOTIFY → IXFR/AXFR
+## NOTIFY -> IXFR/AXFR
 
 ```mermaid
 sequenceDiagram
@@ -345,7 +349,7 @@ sequenceDiagram
     S->>P: SOA?
     P-->>S: SOA serial N+1
     S->>P: IXFR from N (TCP)
-    P-->>S: diff N→N+1 (or AXFR-style if journal too short)
+    P-->>S: diff N->N+1 (or AXFR-style if journal too short)
     alt IXFR fails
       S->>P: AXFR
     end
@@ -362,16 +366,16 @@ restricted permissions, runs unprivileged with `CAP_NET_BIND_SERVICE`. Details: 
 
 ## Documentation
 
-[architecture](docs/architecture.md) · [configuration](docs/configuration.md) ·
-[primary](docs/primary.md) · [secondary](docs/secondary.md) · [recursive](docs/recursive.md) ·
-[forwarder](docs/forwarder.md) · [hybrid](docs/hybrid.md) · [dnssec](docs/dnssec.md) ·
-[security](docs/security.md) · [api](docs/api.md) · [cli-tools](docs/cli-tools.md) ·
-[monitoring](docs/monitoring.md) · [deployment](docs/deployment.md) ·
-[troubleshooting](docs/troubleshooting.md) · [testing](docs/testing.md) ·
-[**migration from BIND**](docs/migration-from-bind.md) · [feature status](docs/spec-gaps.md) ·
-[**operations: master & resolution**](docs/operations.md) · [**zone transfer variants**](docs/zone-transfer-variants.md) ·
-[**performance vs BIND (estimates)**](docs/performance.md) ·
-[**encrypted DNS: DoT/DoH**](docs/secure-dns.md) ·
+[architecture](docs/architecture.md) - [configuration](docs/configuration.md) -
+[primary](docs/primary.md) - [secondary](docs/secondary.md) - [recursive](docs/recursive.md) -
+[forwarder](docs/forwarder.md) - [hybrid](docs/hybrid.md) - [dnssec](docs/dnssec.md) -
+[security](docs/security.md) - [api](docs/api.md) - [cli-tools](docs/cli-tools.md) -
+[monitoring](docs/monitoring.md) - [deployment](docs/deployment.md) -
+[troubleshooting](docs/troubleshooting.md) - [testing](docs/testing.md) -
+[**migration from BIND**](docs/migration-from-bind.md) - [feature status](docs/spec-gaps.md) -
+[**operations: master & resolution**](docs/operations.md) - [**zone transfer variants**](docs/zone-transfer-variants.md) -
+[**performance vs BIND (estimates)**](docs/performance.md) -
+[**encrypted DNS: DoT/DoH**](docs/secure-dns.md) -
 [**local names from /etc/hosts (dnsmasq style)**](docs/hosts.md)
 
 ## Tests
@@ -386,4 +390,4 @@ cargo build --workspace --release
 
 ## License
 
-MIT – see [LICENSE](LICENSE).
+MIT - see [LICENSE](LICENSE).

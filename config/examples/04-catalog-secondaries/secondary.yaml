@@ -1,0 +1,21 @@
+# Example 04b - secondary provisioned by the catalog zone
+#
+# One entry is enough: the members of catalog.example become secondary zones with the
+# catalog's primaries, TSIG key and ACLs, created and removed at run time (state in
+# <data_dir>/catalog/catalog.example.members.json). `easydns zones` lists them.
+#
+# The same secondary in BIND 9.18 (tested against EasyDNS, docs/testing.md):
+#   options { catalog-zones { zone "catalog.example"
+#               default-primaries { 192.0.2.1 key "xfr-key"; } zone-directory "catz"; }; };
+#   zone "catalog.example" { type secondary; primaries { 192.0.2.1 key "xfr-key"; };
+#                            file "catalog.example.db"; };
+include: ["keys.d/*.conf"]
+server: { mode: secondary, listen: ["0.0.0.0:53", "[::]:53"], data_dir: /etc/easydns/data }
+resolution: { default: refuse }
+zones:
+  - name: catalog.example
+    type: secondary
+    catalog: consumer
+    primaries: ["192.0.2.1:53"]
+    transfer: { tsig_key: xfr-key }
+    allow_notify: ["192.0.2.1"]

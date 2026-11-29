@@ -3,8 +3,8 @@
   <div class="tile"><span>Queries now</span><b>{{qps (last $s.QPSHistory)}}/s</b>
     <svg class="spark" viewBox="0 0 240 48" role="img" aria-label="Queries per second, last 60 minutes"><polyline points="{{spark $s.QPSHistory 240 48}}"/></svg></div>
   <div class="tile"><span>Cache hit rate</span><b>{{pct $s.CacheHitRate}}</b><small>answers served without upstream work</small></div>
-  <div class="tile"><span>Latency p50 / p99</span><b>{{ms $s.LatencyP50}}</b><small>p95 {{ms $s.LatencyP95}} · p99 {{ms $s.LatencyP99}}</small></div>
-  <div class="tile"><span>Total queries</span><b>{{num $s.QueriesTotal}}</b><small>blocked {{num $s.Blocked}} · rate-limited {{num $s.RateLimited}}</small></div>
+  <div class="tile"><span>Latency p50 / p99</span><b>{{ms $s.LatencyP50}}</b><small>p95 {{ms $s.LatencyP95}} &middot; p99 {{ms $s.LatencyP99}}</small></div>
+  <div class="tile"><span>Total queries</span><b>{{num $s.QueriesTotal}}</b><small>blocked {{num $s.Blocked}} &middot; rate-limited {{num $s.RateLimited}}</small></div>
 </section>
 <section class="grid2">
   <div class="card"><h2>Answer source</h2>
@@ -25,7 +25,7 @@
     <li class="warn">ZSK 47511 of example.com. retires in 2 days (successor 51002 published)</li>
     <li>Root trust anchor 38696 in RFC 5011 add-hold-down</li>
   </ul>
-  <h2>Recent changes</h2><ul class="events">{{range .Data.Audit}}<li><span class="muted">{{rel .Time}}</span> {{.Actor}} · {{.Action}} · {{.Target}}</li>{{end}}</ul>
+  <h2>Recent changes</h2><ul class="events">{{range .Data.Audit}}<li><span class="muted">{{rel .Time}}</span> {{.Actor}} &middot; {{.Action}} &middot; {{.Target}}</li>{{end}}</ul>
   </div>
 </section>
 {{end}}

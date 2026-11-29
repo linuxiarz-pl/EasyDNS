@@ -1,0 +1,15 @@
+; Reverse zone for 203.0.113.0/24, with the /26 203.0.113.64-127 delegated to a
+; customer the RFC 2317 way: the customer's PTRs live in the zone
+; 64/26.113.0.203.in-addr.arpa, and every address here is a CNAME into it.
+$ORIGIN 113.0.203.in-addr.arpa.
+$TTL 3600
+@       IN SOA  ns1.example.com. hostmaster.example.com. 2026112901 3600 600 1209600 300
+        IN NS   ns1.example.com.
+        IN NS   ns2.example.com.
+1       IN PTR  gw.example.com.
+2       IN PTR  ns2.example.com.
+; delegation of the /26 to the customer's name servers (here: ours, see the next zone)
+64/26   IN NS   ns1.example.com.
+64/26   IN NS   ns2.example.com.
+; 64 CNAMEs: 64 -> 64.64/26, 65 -> 65.64/26, ..., 127 -> 127.64/26
+$GENERATE 64-127 $ CNAME $.64/26

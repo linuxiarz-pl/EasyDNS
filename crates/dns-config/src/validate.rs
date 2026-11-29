@@ -136,7 +136,7 @@ pub(crate) fn validate(c: &Config) -> Vec<ValidationIssue> {
     match &rec_acl {
         Err(e) => v.err("recursion.allowed_clients", e.clone()),
         Ok(n) if is_open(n) && c.recursion.enabled => {
-            v.warn("recursion.allowed_clients", "recursion is open to ANY client (open resolver) – this enables DNS amplification abuse")
+            v.warn("recursion.allowed_clients", "recursion is open to ANY client (open resolver) - this enables DNS amplification abuse")
         }
         _ => {}
     }
@@ -213,7 +213,7 @@ pub(crate) fn validate(c: &Config) -> Vec<ValidationIssue> {
             } else {
                 v.warn(
                     format!("{p}.update_acl"),
-                    "updates authorised by source IP only (no TSIG); spoofed UDP sources are possible – keep the list narrow",
+                    "updates authorised by source IP only (no TSIG); spoofed UDP sources are possible - keep the list narrow",
                 );
             }
         }

@@ -1,11 +1,11 @@
 //! Policies applied before resolution:
-//! * [`Acl`] – address match lists,
-//! * [`Views`] – split-horizon client classification,
-//! * [`RateLimiter`] – per-client token buckets with a global ceiling,
-//! * [`BlockPolicy`] – allow/block lists with exact, suffix, wildcard and (bounded) regex rules.
+//! * [`Acl`] - address match lists,
+//! * [`Views`] - split-horizon client classification,
+//! * [`RateLimiter`] - per-client token buckets with a global ceiling,
+//! * [`BlockPolicy`] - allow/block lists with exact, suffix, wildcard and (bounded) regex rules.
 //!
-//! Processing order (documented in docs/hybrid.md): rate limit → ACL/view →
-//! hosts files → local zones → allowlist → blocklist → resolution.
+//! Processing order (documented in docs/hybrid.md): rate limit -> ACL/view ->
+//! hosts files -> local zones -> allowlist -> blocklist -> resolution.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 use std::collections::{HashMap, HashSet};

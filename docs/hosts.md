@@ -1,7 +1,7 @@
 # Hosts files (local names, dnsmasq style)
 
 EasyDNS can answer names from files in `/etc/hosts` format, the way dnsmasq does by
-default. A name found there is answered **locally and first** – before local zones, the
+default. A name found there is answered **locally and first** - before local zones, the
 block lists, forwarding and recursion. Everything else continues to the usual resolution.
 
 ```yaml
@@ -33,7 +33,7 @@ fd00::10        nas
 * All names on a line get the address (A or AAAA). The same name may appear on several
   lines; all its addresses are returned (duplicates are removed).
 * Names are case-insensitive. Lines that do not parse are skipped and counted in the
-  `hosts files loaded … skipped_lines=N` log message.
+  `hosts files loaded ... skipped_lines=N` log message.
 * Files are read as UTF-8 (invalid bytes are replaced); files over 64 MiB are refused.
 
 ## Answers
@@ -41,7 +41,7 @@ fd00::10        nas
 | Query | Answer |
 | --- | --- |
 | `A` / `AAAA` for a name in the files | its addresses of that family, AA flag set, TTL = `hosts.ttl` |
-| `A` for a name that has only IPv6 addresses (or the reverse), or any other type (`MX`, `TXT`, …) | **NODATA** (NOERROR, empty answer) – the question is not forwarded |
+| `A` for a name that has only IPv6 addresses (or the reverse), or any other type (`MX`, `TXT`, ...) | **NODATA** (NOERROR, empty answer) - the question is not forwarded |
 | `ANY` | all A and AAAA addresses of the name |
 | `PTR` for an address from the files | the **first name** of the **first line** with that address (as glibc and dnsmasq do); with `domain:` set, a bare name is returned qualified (`nas.lan.`) |
 | a name not in the files | normal processing: local zones, policy, forwarding, recursion |
@@ -55,13 +55,13 @@ lookup. This is what dnsmasq does as well.
 
 ## Bare names and `domain`
 
-A name without a dot (`nas`) is answered as `nas.` – clients that try the plain name, and
+A name without a dot (`nas`) is answered as `nas.` - clients that try the plain name, and
 dnsmasq-style setups that rely on it, work unchanged.
 
 With `domain: lan`, every bare name is also answered as `<name>.lan` (dnsmasq
 `expand-hosts` + `domain=lan`). Names that already contain a dot are not changed. To make
-the whole domain local – unknown `*.lan` names get NXDOMAIN and are never sent to the
-Internet, like dnsmasq `local=/lan/` – also list it in `recursion.local_only_suffixes`:
+the whole domain local - unknown `*.lan` names get NXDOMAIN and are never sent to the
+Internet, like dnsmasq `local=/lan/` - also list it in `recursion.local_only_suffixes`:
 
 ```yaml
 hosts: { files: ["/etc/hosts"], domain: lan }
@@ -92,14 +92,14 @@ hosts:
 
 Hosts answers are given to clients that may resolve, i.e. clients in
 `recursion.allowed_clients` (the same list that controls forwarding and recursion).
-Other clients – for example the Internet asking an authoritative server – never see the
+Other clients - for example the Internet asking an authoritative server - never see the
 contents of the hosts files; they get the usual answer (local zone or REFUSED).
 
 Precedence for allowed clients:
 
 1. **hosts files**
 2. local authoritative zones (most specific zone in the client's view)
-3. local-only names (RFC 6761/6303 and `recursion.local_only_suffixes`) → NXDOMAIN
+3. local-only names (RFC 6761/6303 and `recursion.local_only_suffixes`) -> NXDOMAIN
 4. allow/block policy
 5. conditional forwarding, then the default resolution
 
@@ -153,9 +153,9 @@ note="hosts file"`.
 | `bogus-priv` | built in: private reverse zones are local-only (RFC 6303) |
 | `dnssec` | `recursion.dnssec_validation: true` (validation applies to recursion) |
 | `clear-on-reload` | a configuration reload drops the answer cache; `easydns cache clear` empties the resolver cache |
-| `enable-ra`, DHCP | not provided – EasyDNS is a DNS server only |
+| `enable-ra`, DHCP | not provided - EasyDNS is a DNS server only |
 
-Example – a dnsmasq forwarder on port 54 in front of a resolver on 127.0.0.1:55,
+Example - a dnsmasq forwarder on port 54 in front of a resolver on 127.0.0.1:55,
 answering `/etc/hosts` first:
 
 ```yaml
