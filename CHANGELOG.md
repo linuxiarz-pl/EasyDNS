@@ -2,7 +2,7 @@
 
 All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and SemVer.
 
-## [0.1.4] - 2026-11-29
+## [0.1.4]
 
 Beta. Local administration without a port or token, and the memory/load-time gap to BIND
 measured in 0.1.3. Configuration files of 0.1.3 load unchanged.
@@ -67,7 +67,7 @@ measured in 0.1.3. Configuration files of 0.1.3 load unchanged.
   serial no longer rebuilds the zone; the hourly re-signing check scans the zone without
   copying it.
 
-## [0.1.3] - 2026-11-29
+## [0.1.3]
 
 Beta. Every item of the 0.1.2 roadmap except the API work and the multi-core benchmark.
 Configuration files of 0.1.2 load unchanged; see *Upgrading from 0.1.2* for the defaults

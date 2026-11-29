@@ -205,23 +205,6 @@ Example configurations: [primary](config/primary.yaml), [secondary](config/secon
 [hybrid example](config/hybrid.yaml) with [zones.d](config/zones.d/). None of them needs a
 TSIG key; keys are optional extras.
 
-## Production readiness
-
-EasyDNS will be declared production-ready (1.0) when all of the following are done and
-documented in [docs/testing.md](docs/testing.md):
-
-* [ ] `scripts/e2e.sh` passes against real BIND tools (`dig`, `host`, `nslookup`)
-* [ ] interoperability: BIND/Knot/PowerDNS primary -> EasyDNS secondary and
-      EasyDNS primary -> BIND secondary (AXFR, IXFR, NOTIFY, TSIG, signed zones)
-* [ ] validating resolver tested on the real Internet (DNSSEC test domains, broken chains)
-* [ ] 72-hour soak test at sustained load: no growth of memory, tasks or file descriptors
-* [ ] `cargo fuzz` campaign (>= 24 h per target) without findings
-* [ ] packages installed on Debian 12 / Ubuntu 22.04 & 24.04 / Rocky 9 / openSUSE (amd64);
-      systemd hardening verified; upgrade and rollback tested
-* [ ] CI running (fmt, clippy, tests, cargo-deny, musl)
-* [ ] external security review of the parser, TSIG and the API
-* [ ] at least one month as an additional secondary / partial resolver in a real network
-
 ## Roadmap
 
 Versions stay in 0.1.x while the [production readiness](#production-readiness) checklist is
@@ -265,9 +248,7 @@ Every item of the previous roadmap except the API and benchmark items below - de
 
   Query throughput unchanged or better (1.0-1.5x BIND 9.18 per core, depending on the workload).
 
-### 0.1.5 - verification
-
-The goal of this release is evidence:
+### 0.1.X - verification
 
 * run `scripts/bench-vs-bind.sh` and `bench-scenarios.sh` on 8+ cores (0.1.3/0.1.4 measured
   one core against BIND 9.18) and against BIND 9.20
@@ -280,13 +261,13 @@ The goal of this release is evidence:
   `named.conf`, `$GENERATE`, the fast path, the compact zone format)
 * fixes for whatever these find
 
-### 0.1.6 - API and operations
+### 0.1.X - API and operations
 
 * API token management endpoints (create, rotate, revoke) instead of configuration edits
 * JWT or mTLS authentication, named users with roles, audit per user
 * hot change of listeners, TLS settings and cache size without a restart
 
-### 0.1.x - completing partial features
+### 0.1.X - completing partial features
 
 * the last memory gap for large zones (~10 % above BIND): one allocation per name instead of
   one per RRset; signing large zones in place instead of from a list of records (the first
