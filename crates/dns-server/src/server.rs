@@ -199,6 +199,45 @@ impl Server {
                 }
             }));
         }
+        // Catalog zones (consumer): turn membership changes into secondary zones.
+        {
+            let shared = Arc::clone(&shared);
+            let mut rx = rx.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut seen: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                        _ = rx.changed() => return,
+                    }
+                    let rt = shared.rt();
+                    let mut changed = false;
+                    for z in rt.zones.all().iter().filter(|z| z.config.catalog == Some(dns_config::CatalogRole::Consumer)) {
+                        let Some(cur) = z.current() else { continue };
+                        if seen.get(&z.name.to_ascii()) == Some(&cur.serial()) {
+                            continue;
+                        }
+                        match crate::catalog::update_members(&rt.cfg, &z.name, &cur) {
+                            Ok(c) => changed |= c,
+                            Err(e) => tracing::error!(catalog = %z.name, error = %e, "catalog zone not used"),
+                        }
+                        seen.insert(z.name.to_ascii(), cur.serial());
+                    }
+                    if changed {
+                        match Runtime::build((*rt.cfg).clone(), Arc::clone(&shared.cache), Some(&rt)) {
+                            Ok((new, fresh)) => {
+                                if shared.swap_if_current(&rt, new) {
+                                    for e in fresh {
+                                        spawn_secondary(e);
+                                    }
+                                }
+                            }
+                            Err(e) => tracing::error!(error = %e, "applying catalog changes failed"),
+                        }
+                    }
+                }
+            }));
+        }
         // Response policy zones: rebuild indexes when a zone's serial changes.
         {
             let shared = Arc::clone(&shared);
@@ -323,6 +362,14 @@ impl Server {
                     }
                     for r in &rt.router.rules {
                         r.pool.health_check().await;
+                    }
+                    for v in rt.router.views.values() {
+                        if let Some((p, _)) = &v.pool {
+                            p.health_check().await;
+                        }
+                        for r in &v.rules {
+                            r.pool.health_check().await;
+                        }
                     }
                 }
             }));

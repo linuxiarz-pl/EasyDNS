@@ -256,6 +256,8 @@ pub async fn zone_create(State(st): St, Extension(c): Extension<Caller>, Json(b)
         views: Vec::new(),
         journal_size: 100,
         dnssec: None,
+        catalog: None,
+        catalog_member: None,
     });
     if let Err(r) = persist_overlay(&rt.cfg, &o) {
         return r;

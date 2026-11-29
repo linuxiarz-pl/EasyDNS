@@ -340,6 +340,20 @@ pub struct ZoneConfig {
     /// Online DNSSEC signing (primary zones only).
     #[serde(default)]
     pub dnssec: Option<DnssecZoneConfig>,
+    /// Catalog zone (RFC 9432): `producer` (primary; contents generated from the zones with
+    /// `catalog_member` naming it) or `consumer` (secondary; its members become secondaries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<CatalogRole>,
+    /// Primary zone listed in this producer catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_member: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CatalogRole {
+    Producer,
+    Consumer,
 }
 
 /// DNSSEC signing settings for a primary zone.
@@ -491,6 +505,19 @@ pub struct ResolutionConfig {
 pub struct ViewConfig {
     pub name: String,
     pub clients: Vec<String>,
+    /// Resolution for this view's clients: `true` allows it (whatever
+    /// `recursion.allowed_clients` says), `false` refuses it; unset = global rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recursion: Option<bool>,
+    /// Default resolution of this view (else `resolution.default`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<DefaultResolution>,
+    /// Forwarders of this view (else `upstreams.servers`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstreams: Vec<String>,
+    /// Conditional forwarding of this view, checked before the global `forward_zones`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forward_zones: Vec<ForwardZoneConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

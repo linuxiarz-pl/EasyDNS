@@ -453,3 +453,53 @@ async fn bind_named_conf_include() {
     assert!(ex.is_ok(), "{ex:?}");
     h.shutdown().await;
 }
+
+/// Catalog zones (RFC 9432): a producer lists its primaries, a consumer serves them.
+#[tokio::test(flavor = "multi_thread")]
+async fn catalog_zones_provision_secondaries() {
+    let pdir = tmpdir("cat-prod");
+    for z in ["a", "b"] {
+        write(
+            &pdir,
+            &format!("{z}.zone"),
+            &format!(
+                "$TTL 60\n@ IN SOA ns hm 1 3600 600 86400 60\n@ IN NS ns\nns IN A 127.0.0.1\nwww IN A 192.0.2.{}\n",
+                if z == "a" { 1 } else { 2 }
+            ),
+        );
+    }
+    let prod = |b_member: bool| {
+        format!(
+            "server: {{ listen: [\"127.0.0.1:0\"], data_dir: data }}\napi: {{ enabled: false }}\nrate_limit: {{ enabled: false }}\nzones:\n\
+             - {{ name: catalog.example, type: primary, catalog: producer, transfer_acl: [\"127.0.0.0/8\"] }}\n\
+             - {{ name: a.example, type: primary, file: a.zone, catalog_member: catalog.example, transfer_acl: [\"127.0.0.0/8\"] }}\n\
+             - {{ name: b.example, type: primary, file: b.zone, {} transfer_acl: [\"127.0.0.0/8\"] }}\n",
+            if b_member { "catalog_member: catalog.example," } else { "" }
+        )
+    };
+    let p = start(&pdir, &prod(true)).await;
+    let pa = p.bound.dns[0];
+    let cdir = tmpdir("cat-cons");
+    let c = start(
+        &cdir,
+        &format!("server: {{ listen: [\"127.0.0.1:0\"], data_dir: data }}\napi: {{ enabled: false }}\nrate_limit: {{ enabled: false }}\nzones:\n  - {{ name: catalog.example, type: secondary, catalog: consumer, primaries: [\"{pa}\"] }}\n"),
+    )
+    .await;
+    let ca = c.bound.dns[0];
+    for (name, want) in [("www.a.example.", "A 192.0.2.1"), ("www.b.example.", "A 192.0.2.2")] {
+        eventually(&format!("consumer serves {name}"), || async { answers(&q(ca, name, RecordType::A).await) == vec![want.to_string()] })
+            .await;
+    }
+    // b leaves the catalog at the producer; the consumer drops the zone
+    write(&pdir, "config.yaml", &prod(false));
+    p.reload().unwrap();
+    let cat = c.shared.rt().zones.get(&n("catalog.example.")).unwrap();
+    cat.refresh_trigger.notify_one();
+    eventually("b.example removed", || async {
+        q(ca, "www.b.example.", RecordType::A).await.metadata.response_code == ResponseCode::Refused
+    })
+    .await;
+    assert_eq!(answers(&q(ca, "www.a.example.", RecordType::A).await), vec!["A 192.0.2.1"]);
+    c.shutdown().await;
+    p.shutdown().await;
+}

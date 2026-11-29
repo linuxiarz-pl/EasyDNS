@@ -15,6 +15,7 @@
 
 pub mod audit;
 pub mod blocklists;
+pub mod catalog;
 pub mod check;
 pub mod coalesce;
 pub mod handler;

@@ -24,6 +24,8 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
 - **Response rate limiting** (`rate_limit.responses`, BIND-style RRL with slip, per response class and client prefix; also on cached answers).
 - **UPDATE forwarding** on secondaries (`allow_update_forwarding` per zone): UPDATE messages are relayed unchanged (TSIG included) to the primaries over TCP; the secondary needs no update key and refreshes the zone right after a successful update.
 - **BIND `named.conf` includes**: `zone`, `acl`, `key`, `masters`/`primaries`, `include` and `options { directory }` statements are read directly (`include: [named.conf.local]`); untranslated options are reported by `check-config`, unsafe constructs (negated ACL elements, views) are errors.
+- **Per-view resolution policy**: `resolution.views[]` can set `recursion` (allow/refuse for the view, overriding `recursion.allowed_clients`), `resolution` (default route), `upstreams` (own forwarders) and `forward_zones` (own conditional forwarding).
+- **Catalog zones** (RFC 9432, schema version 2): `catalog: producer` generates a catalog from the primaries with `catalog_member`; `catalog: consumer` turns the members into secondary zones, added and removed without a restart.
 - **`easydns backup create | verify | restore | list`**: tar.gz archive with a SHA-256 manifest of the configuration and data directories (keys optional); restore validates paths, checksums and the configuration, saves the current state first and reloads the server.
 
 ## [0.1.2]

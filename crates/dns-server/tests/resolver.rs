@@ -320,3 +320,60 @@ resolution: {{ default: forward }}
         x.shutdown().await;
     }
 }
+
+/// Per-view resolution: own forwarders, own conditional forwarding, recursion refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn per_view_resolution() {
+    let dir = tmpdir("views");
+    let zone = |ip: &str| format!("$TTL 60\n@ IN SOA ns hm 1 3600 600 86400 60\n@ IN NS ns\nns IN A 127.0.0.1\nwww IN A {ip}\n");
+    write(&dir, "a.zone", &zone("192.0.2.1"));
+    write(&dir, "b.zone", &zone("192.0.2.2"));
+    write(&dir, "c.zone", &zone("10.9.9.9"));
+    let up = |name: &str, file: &str, zname: &str| {
+        format!(
+            "server: {{ listen: [\"127.0.0.1:0\"], data_dir: data-{name} }}\napi: {{ enabled: false }}\nmetrics: {{ enabled: false }}\nrate_limit: {{ enabled: false }}\nzones: [ {{ name: {zname}, type: primary, file: {file} }} ]\n"
+        )
+    };
+    let a = start(&dir, &up("a", "a.zone", "example.net")).await;
+    let b = start(&dir, &up("b", "b.zone", "example.net")).await;
+    let c = start(&dir, &up("c", "c.zone", "corp.example")).await;
+    let yaml = format!(
+        r#"
+server: {{ mode: forwarder, listen: ["127.0.0.1:0"], data_dir: data }}
+api: {{ enabled: false }}
+metrics: {{ enabled: false }}
+rate_limit: {{ enabled: false }}
+recursion: {{ allowed_clients: ["127.0.0.0/8"] }}
+upstreams: {{ servers: ["{a}"] }}
+resolution:
+  default: forward
+  views:
+    - {{ name: office, clients: ["127.0.0.2/32"], upstreams: ["{b}"], forward_zones: [ {{ domain: corp.example, upstreams: ["{c}"] }} ] }}
+    - {{ name: guests, clients: ["127.0.0.3/32"], recursion: false }}
+    - {{ name: lan, clients: [any] }}
+"#,
+        a = a.bound.dns[0],
+        b = b.bound.dns[0],
+        c = c.bound.dns[0]
+    );
+    let h = start(&dir, &yaml).await;
+    let s = h.bound.dns[0];
+    let from = |src: &'static str, name: &'static str| async move {
+        let sock = tokio::net::UdpSocket::bind(format!("{src}:0")).await.unwrap();
+        let q = dns_core::client::build_query(&n(name), RecordType::A, &Default::default());
+        sock.send_to(&q.to_vec().unwrap(), s).await.unwrap();
+        let mut buf = [0u8; 2048];
+        let (len, _) = tokio::time::timeout(std::time::Duration::from_secs(3), sock.recv_from(&mut buf)).await.unwrap().unwrap();
+        dns_core::proto::op::Message::from_vec(&buf[..len]).unwrap()
+    };
+    assert_eq!(answers(&from("127.0.0.1", "www.example.net.").await), vec!["A 192.0.2.1"], "global forwarders");
+    assert_eq!(answers(&from("127.0.0.2", "www.example.net.").await), vec!["A 192.0.2.2"], "view forwarders");
+    assert_eq!(answers(&from("127.0.0.2", "www.corp.example.").await), vec!["A 10.9.9.9"], "view forward zone");
+    assert!(from("127.0.0.1", "www.corp.example.").await.answers.is_empty(), "the office forward zone is not used by other views");
+    let g = from("127.0.0.3", "www.example.net.").await;
+    assert_eq!(g.metadata.response_code, ResponseCode::Refused);
+    assert!(!g.metadata.recursion_available);
+    for x in [h, a, b, c] {
+        x.shutdown().await;
+    }
+}

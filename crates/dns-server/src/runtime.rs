@@ -42,6 +42,8 @@ impl Runtime {
         if !errors.is_empty() {
             return Err(errors.join("\n"));
         }
+        let mut cfg = cfg;
+        crate::catalog::prepare(&mut cfg)?;
         let ring = cfg.key_ring()?;
         let resolver = if cfg.recursion.enabled {
             let hints = dns_recursive::hints::load(cfg.recursion.root_hints.as_ref().map(|p| cfg.resolve_path(p)).as_deref())?;

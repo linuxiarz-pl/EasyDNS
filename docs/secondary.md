@@ -41,3 +41,38 @@ Status (serial, source, last/next refresh, expiry, last error):
 
 A secondary answers authoritatively (AA) from its own copy; it never proxies queries to
 the primary. A secondary can itself NOTIFY further secondaries (`notify:`).
+
+## Catalog zones (RFC 9432)
+
+Provision secondaries through a zone instead of editing every secondary's configuration.
+
+On the **primary** (producer) – the catalog is generated from the zones that name it:
+
+```yaml
+zones:
+  - { name: catalog.example, type: primary, catalog: producer, transfer_acl: ["acl:secondaries"], notify: ["192.0.2.2:53"] }
+  - { name: example.com, type: primary, file: zones/primary/example.com.zone, catalog_member: catalog.example, transfer_acl: ["acl:secondaries"] }
+  - { name: example.net, type: primary, file: zones/primary/example.net.zone, catalog_member: catalog.example, transfer_acl: ["acl:secondaries"] }
+```
+
+The catalog (`<data_dir>/zones/catalog/catalog.example.zone`, schema version 2) lists one
+`<id>.zones PTR <member>.` per member; ids are stable and the serial changes only when the
+member list changes. Adding a zone with `catalog_member` and reloading is all it takes.
+
+On each **secondary** (consumer) – one entry for the catalog:
+
+```yaml
+zones:
+  - name: catalog.example
+    type: secondary
+    catalog: consumer
+    primaries: ["192.0.2.1:53"]
+    transfer: { tsig_key: xfr-key }
+```
+
+Every member becomes a secondary zone with the catalog's `primaries`, `transfer` settings,
+`allow_notify`, `views` and ACLs, created and removed without a restart (the list is kept
+in `<data_dir>/catalog/catalog.example.members.json`). A zone configured explicitly on the
+secondary always takes precedence over a catalog member. Catalogs with another schema
+version, members inside the catalog itself and more than 50 000 members are rejected.
+Not supported yet: member properties (`group`, `coo`).

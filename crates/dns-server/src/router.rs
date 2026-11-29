@@ -24,8 +24,17 @@ pub struct ForwardRule {
     pub fallback_recursion: bool,
 }
 
+/// Resolution settings of one view (`resolution.views[]`).
+pub struct ViewRoutes {
+    pub recursion: Option<bool>,
+    pub rules: Vec<ForwardRule>,
+    pub default: Option<DefaultResolution>,
+    pub pool: Option<(Arc<Pool>, u16)>,
+}
+
 pub struct Router {
     pub rules: Vec<ForwardRule>,
+    pub views: std::collections::HashMap<String, ViewRoutes>,
     pub default: DefaultResolution,
     pub default_pool: Option<Arc<Pool>>,
     pub default_ns: u16,
@@ -55,22 +64,41 @@ impl Router {
             }
             None => None,
         };
-        let mut rules = Vec::new();
-        for f in &cfg.forward_zones {
-            let suffix = dns_core::names::parse_lower(&f.domain).map_err(|e| e.to_string())?;
-            let pool = Arc::new(Pool::with_tls_roots(&f.domain, &f.upstreams, f.strategy, timeout, ca.as_deref())?);
-            let mut parts: Vec<&str> = vec![f.domain.as_str()];
-            parts.extend(f.upstreams.iter().map(String::as_str));
-            rules.push(ForwardRule {
-                suffix,
-                clients: Acl(cfg.expand_acl(&f.clients)?),
-                pool,
-                cache_ns: ns_for(&parts),
-                fallback_recursion: f.fallback_recursion,
-            });
+        let build_rules = |zones: &[dns_config::ForwardZoneConfig], view: &str| -> Result<Vec<ForwardRule>, String> {
+            let mut rules = Vec::new();
+            for f in zones {
+                let suffix = dns_core::names::parse_lower(&f.domain).map_err(|e| e.to_string())?;
+                let pool = Arc::new(Pool::with_tls_roots(&f.domain, &f.upstreams, f.strategy, timeout, ca.as_deref())?);
+                let mut parts: Vec<&str> = vec![view, f.domain.as_str()];
+                parts.extend(f.upstreams.iter().map(String::as_str));
+                rules.push(ForwardRule {
+                    suffix,
+                    clients: Acl(cfg.expand_acl(&f.clients)?),
+                    pool,
+                    cache_ns: ns_for(&parts),
+                    fallback_recursion: f.fallback_recursion,
+                });
+            }
+            // Most specific suffix first.
+            rules.sort_by_key(|r| std::cmp::Reverse(r.suffix.num_labels()));
+            Ok(rules)
+        };
+        let rules = build_rules(&cfg.forward_zones, "")?;
+        let mut views = std::collections::HashMap::new();
+        for v in &cfg.resolution.views {
+            let pool = if v.upstreams.is_empty() {
+                None
+            } else {
+                let mut parts: Vec<&str> = vec!["view", v.name.as_str()];
+                parts.extend(v.upstreams.iter().map(String::as_str));
+                let p = Pool::with_tls_roots(&format!("view {}", v.name), &v.upstreams, cfg.upstreams.strategy, timeout, ca.as_deref())?;
+                Some((Arc::new(p), ns_for(&parts)))
+            };
+            views.insert(
+                v.name.clone(),
+                ViewRoutes { recursion: v.recursion, rules: build_rules(&v.forward_zones, &v.name)?, default: v.resolution, pool },
+            );
         }
-        // Most specific suffix first.
-        rules.sort_by_key(|r| std::cmp::Reverse(r.suffix.num_labels()));
         let default_pool = if cfg.upstreams.servers.is_empty() {
             None
         } else {
@@ -79,6 +107,7 @@ impl Router {
         let parts: Vec<&str> = cfg.upstreams.servers.iter().map(String::as_str).collect();
         Ok(Self {
             rules,
+            views,
             default: cfg.resolution.default,
             default_pool,
             default_ns: ns_for(&parts),
@@ -170,24 +199,34 @@ async fn forward_fetch(
 }
 
 impl Router {
-    /// Resolve a name for a client that is allowed to use resolution.
-    pub async fn resolve(&self, name: &Name, qtype: RecordType, client: IpAddr, dnssec_ok: bool, cd: bool) -> Answer {
-        if let Some(rule) = self.rule_for(name, client) {
+    /// Resolve a name for a client that is allowed to use resolution; `view` selects the
+    /// view's own forwarding rules, forwarders and default.
+    pub async fn resolve(&self, name: &Name, qtype: RecordType, client: IpAddr, view: Option<&str>, dnssec_ok: bool, cd: bool) -> Answer {
+        let vr = view.and_then(|v| self.views.get(v));
+        let l = LowerName::new(name);
+        let view_rule =
+            vr.and_then(|vr| vr.rules.iter().find(|r| r.suffix.zone_of(&l) && (r.clients.is_empty() || r.clients.contains(client))));
+        if let Some(rule) = view_rule.or_else(|| self.rule_for(name, client)) {
             let a = self.forward(&rule.pool, rule.cache_ns, name, qtype, dnssec_ok, cd).await;
             if a.rcode == ResponseCode::ServFail && rule.fallback_recursion && self.resolver.is_some() {
                 return self.recurse(name, qtype).await;
             }
             return a;
         }
-        match self.default {
+        let default = vr.and_then(|v| v.default).unwrap_or(self.default);
+        let pool = match vr.and_then(|v| v.pool.as_ref()) {
+            Some((p, ns)) => Some((p, *ns)),
+            None => self.default_pool.as_ref().map(|p| (p, self.default_ns)),
+        };
+        match default {
             DefaultResolution::Recursive => self.recurse(name, qtype).await,
-            DefaultResolution::Forward => match &self.default_pool {
-                Some(p) => self.forward(p, self.default_ns, name, qtype, dnssec_ok, cd).await,
+            DefaultResolution::Forward => match pool {
+                Some((p, ns)) => self.forward(p, ns, name, qtype, dnssec_ok, cd).await,
                 None => Answer::servfail(Source::Forward, "no upstreams configured"),
             },
             DefaultResolution::ForwardThenRecursive => {
-                let a = match &self.default_pool {
-                    Some(p) => self.forward(p, self.default_ns, name, qtype, dnssec_ok, cd).await,
+                let a = match pool {
+                    Some((p, ns)) => self.forward(p, ns, name, qtype, dnssec_ok, cd).await,
                     None => Answer::servfail(Source::Forward, "no upstreams configured"),
                 };
                 if a.rcode == ResponseCode::ServFail { self.recurse(name, qtype).await } else { a }
@@ -199,5 +238,16 @@ impl Router {
     /// `true` when any resolution path exists.
     pub fn can_resolve(&self) -> bool {
         !self.rules.is_empty() || self.default != DefaultResolution::Refuse
+    }
+
+    /// Whether a client of `view` (whose global permission is `acl_ok`) may resolve.
+    pub fn may_resolve(&self, view: Option<&str>, acl_ok: bool) -> bool {
+        let vr = view.and_then(|v| self.views.get(v));
+        let allowed = vr.and_then(|v| v.recursion).unwrap_or(acl_ok);
+        if !allowed {
+            return false;
+        }
+        let default = vr.and_then(|v| v.default).unwrap_or(self.default);
+        !self.rules.is_empty() || vr.is_some_and(|v| !v.rules.is_empty()) || default != DefaultResolution::Refuse
     }
 }

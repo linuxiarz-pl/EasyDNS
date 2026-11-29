@@ -250,7 +250,26 @@ pub(crate) fn validate(c: &Config) -> Vec<ValidationIssue> {
                 v.err(format!("{p}.dnssec.signature_validity"), "must be at least 1h");
             }
         }
+        match (z.catalog, z.zone_type) {
+            (Some(crate::CatalogRole::Producer), ZoneType::Secondary) => {
+                v.err(format!("{p}.catalog"), "a producer catalog must be a primary zone")
+            }
+            (Some(crate::CatalogRole::Consumer), ZoneType::Primary) => {
+                v.err(format!("{p}.catalog"), "a consumer catalog must be a secondary zone")
+            }
+            _ => {}
+        }
+        if let Some(cat) = &z.catalog_member {
+            let ok = c.zones.iter().any(|o| {
+                o.catalog == Some(crate::CatalogRole::Producer)
+                    && o.name.trim_end_matches('.').eq_ignore_ascii_case(cat.trim_end_matches('.'))
+            });
+            if !ok {
+                v.err(format!("{p}.catalog_member"), format!("{cat} is not a producer catalog zone of this server"));
+            }
+        }
         match z.zone_type {
+            ZoneType::Primary if z.catalog == Some(crate::CatalogRole::Producer) && z.file.is_none() => {} // generated
             ZoneType::Primary => {
                 match &z.file {
                     None => v.err(format!("{p}.file"), "primary zone requires a zone file"),

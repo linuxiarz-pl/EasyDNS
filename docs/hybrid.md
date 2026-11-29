@@ -40,3 +40,25 @@ the recursive resolver use their own cache namespace.
 `zones[].views: [lan]` makes a zone visible only to clients of that view; the same zone
 name can be defined twice with different files for different views. Views are matched in
 order; the first match wins.
+
+Each view can also have its own resolution policy:
+
+```yaml
+resolution:
+  default: recursive
+  views:
+    - name: office
+      clients: ["10.20.0.0/16"]
+      upstreams: ["tls://10.20.0.53#dns.office.example"]   # this view forwards …
+      resolution: forward                                  # … instead of recursing
+      forward_zones: [ { domain: corp.example, upstreams: ["10.0.0.53"] } ]  # checked before the global ones
+    - name: guests
+      clients: ["172.16.0.0/22"]
+      recursion: false          # authoritative answers only, no resolution at all
+    - name: lan
+      clients: [any]            # global rules (recursion.allowed_clients, upstreams, forward_zones)
+```
+
+`recursion: true` allows resolution for the view's clients even outside
+`recursion.allowed_clients` – never combine it with `clients: [any]` on a public address
+(open resolver). Each view's forwarders have their own cache namespace.

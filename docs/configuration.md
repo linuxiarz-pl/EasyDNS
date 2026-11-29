@@ -164,7 +164,8 @@ zones:                    # see primary.md / secondary.md
     dnssec: null
 forward_zones: [ { domain, upstreams, strategy, clients, fallback_recursion } ]
 upstreams: { strategy: failover, servers: [], timeout: 2s, health_check_interval: 30s, tls_ca_file: null }
-resolution: { default: refuse|recursive|forward|forwardthenrecursive, views: [ { name, clients } ] }
+resolution: { default: refuse|recursive|forward|forwardthenrecursive,
+              views: [ { name, clients, recursion, resolution, upstreams, forward_zones } ] }   # per-view policy: hybrid.md
 cache: { enabled: true, max_entries: 100000, min_ttl: 0, max_ttl: 86400, max_negative_ttl: 3600, serve_stale: false, stale_ttl: 30,
          answer_entries: 20000,   # encoded-answer (packet) cache; 0 = off
          answer_max_age: 30s,     # max reuse of local-zone answers (zone changes invalidate at once)

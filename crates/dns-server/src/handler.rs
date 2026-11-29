@@ -359,9 +359,9 @@ async fn handle_query(ctx: &Ctx<'_>, req: &Message, mut resp: Message) -> Reply 
     let ip = ctx.ip();
     let rt = &ctx.rt;
     let dnssec_ok = req.edns.as_ref().is_some_and(|e| e.flags().dnssec_ok);
-    let may_resolve = rt.router.can_resolve() && rt.recursion_acl.contains(ip);
-    resp.metadata.recursion_available = may_resolve;
     let view = rt.views.classify(ip);
+    let may_resolve = rt.router.may_resolve(view, rt.recursion_acl.contains(ip));
+    resp.metadata.recursion_available = may_resolve;
     let qname = q.name.clone();
 
     // 0. Hosts files (dnsmasq-style), for clients allowed to resolve.
@@ -405,7 +405,7 @@ async fn handle_query(ctx: &Ctx<'_>, req: &Message, mut resp: Message) -> Reply 
             }
             Lookup::Referral { ns, glue, ds } => {
                 if may_resolve && req.metadata.recursion_desired {
-                    let a = rt.router.resolve(&qname, q.query_type, ip, dnssec_ok, req.metadata.checking_disabled).await;
+                    let a = rt.router.resolve(&qname, q.query_type, ip, view, dnssec_ok, req.metadata.checking_disabled).await;
                     return finish_answer(ctx, req, resp, a);
                 }
                 resp.authorities = ns;
@@ -460,7 +460,7 @@ async fn handle_query(ctx: &Ctx<'_>, req: &Message, mut resp: Message) -> Reply 
         return ctx.finish(req, resp, Source::Blocked, Some(&note));
     }
     // 5. Forwarding / recursion.
-    let a = rt.router.resolve(&qname, q.query_type, ip, dnssec_ok, req.metadata.checking_disabled).await;
+    let a = rt.router.resolve(&qname, q.query_type, ip, view, dnssec_ok, req.metadata.checking_disabled).await;
     if !passthru
         && !rt.rpz.is_empty()
         && let Some(hit) = rt.rpz.check_answer(&a.answers)
@@ -537,7 +537,7 @@ async fn resolve_target(
         out.rcode = ResponseCode::NXDomain;
         return out;
     }
-    let mut a = ctx.rt.router.resolve(&cur, qtype, ip, dnssec_ok, cd).await;
+    let mut a = ctx.rt.router.resolve(&cur, qtype, ip, view, dnssec_ok, cd).await;
     out.answers.append(&mut a.answers);
     out.authority = a.authority;
     out.rcode = a.rcode;
