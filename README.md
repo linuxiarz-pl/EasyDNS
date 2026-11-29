@@ -8,15 +8,14 @@ resolver**, a **Forwarder** and any **Hybrid** combination of them - and comes w
 
 > Migration from BIND: [docs/migration-from-bind.md](docs/migration-from-bind.md) - Feature status and gaps: [docs/spec-gaps.md](docs/spec-gaps.md)
 
-## Project status: 0.1.4 - beta
+## Project status: 0.1.4
 
 All DNS roles listed below are implemented and covered by automated
 tests (unit, integration with real servers on loopback, DNSSEC chains, DoT/DoH/DoQ/DoH3,
 API, CLI, robustness - 161 test cases, `cargo clippy -D warnings` clean). Version 0.1.2
 runs in production in the author's network (hybrid node: own zones with DDNS, LAN
 resolver); the features added in 0.1.3 and 0.1.4 ([changelog](CHANGELOG.md)) are **beta**:
-covered by tests, not yet run in production. Before EasyDNS can be called production-ready (1.0), the
-items in [Production readiness](#production-readiness) must be completed. Until then use it:
+covered by tests, not yet run in production. Before EasyDNS can be called production-ready (1.0).
 
 * in labs, staging and internal networks;
 * in production **next to** an existing DNS server (extra secondary, a resolver for part of
@@ -206,10 +205,6 @@ Example configurations: [primary](config/primary.yaml), [secondary](config/secon
 TSIG key; keys are optional extras.
 
 ## Roadmap
-
-Versions stay in 0.1.x while the [production readiness](#production-readiness) checklist is
-worked through; each release keeps configuration compatibility (new options default to the
-old behaviour or to a safe, documented change).
 
 ### Done in 0.1.3
 
