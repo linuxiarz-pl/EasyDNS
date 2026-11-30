@@ -1,6 +1,6 @@
-# Feature status and known gaps (0.1.5)
+# Feature status and known gaps
 
-What EasyDNS 0.1.5 does not do yet, does only partly, or has not been verified outside the
+What EasyDNS does not do yet, does only partly, or has not been verified outside the
 automated tests. Everything not listed here is implemented and covered by tests
 (see [testing.md](testing.md)). Planned work is in the README roadmap.
 
