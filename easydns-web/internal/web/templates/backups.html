@@ -1,7 +1,0 @@
-{{define "content"}}
-<div class="card form-row"><p>A backup holds the configuration, zone files, journals, DNSSEC keys (optional) and the API overlay. Restore validates the archive and runs a configuration check before switching.</p>
-{{template "act" (act .CSRF "backup-create" "/backups" "Create backup now")}}</div>
-<div class="card"><table><thead><tr><th>Archive</th><th>Created</th><th class="n">Size</th><th class="n">Zones</th><th>Keys</th><th></th></tr></thead><tbody>
-{{range .Data.Backups}}<tr><td class="mono">{{.Name}}</td><td>{{date .Created}}</td><td class="n">{{bytes .Size}}</td><td class="n">{{.Zones}}</td><td>{{if .Keys}}yes{{else}}no{{end}}</td><td>{{template "act" (actd $.CSRF "backup-restore" "/backups" "Restore&hellip;")}}</td></tr>{{end}}
-</tbody></table></div>
-{{end}}

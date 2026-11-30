@@ -32,7 +32,10 @@ fn fail(rcode: ResponseCode, reason: impl Into<String>) -> UpdateOutcome {
 }
 
 fn same_rdata(a: &RData, b: &RData) -> bool {
-    a.to_string().eq_ignore_ascii_case(&b.to_string())
+    // Domain names have case-insensitive equality in the parsed RDATA types.
+    // Textual rendering is not a valid equality test for binary or TXT data:
+    // TXT "Admin" and "admin" MUST remain distinct (RFC 2136).
+    a == b
 }
 
 /// Check RFC 2136 section 3.2 prerequisites against `zone`.
@@ -76,7 +79,10 @@ fn check_prereqs(zone: &Zone, prereqs: &[Record]) -> Result<(), UpdateOutcome> {
     }
     for (name, rtype, want) in value_sets {
         let have: Vec<RData> = zone.rrset(&name, rtype).map(|s| s.records.iter().map(|r| r.data.clone()).collect()).unwrap_or_default();
-        let ok = have.len() == want.len() && want.iter().all(|w| have.iter().any(|h| same_rdata(h, w)));
+        // Prerequisites describe an RRset, not a list/multiset. Match both
+        // directions; duplicate prerequisite RRs neither add nor erase values.
+        let ok = want.iter().all(|w| have.iter().any(|h| same_rdata(h, w)))
+            && have.iter().all(|h| want.iter().any(|w| same_rdata(h, w)));
         if !ok {
             return Err(fail(ResponseCode::NXRRSet, format!("{name} {rtype} does not match")));
         }
@@ -118,22 +124,8 @@ fn plan(zone: &Zone, updates: &[Record]) -> Result<(Vec<Record>, Vec<Record>), U
                     return Err(fail(ResponseCode::FormErr, "delete with ANY class must have TTL 0 and no RDATA"));
                 }
                 if rtype == RecordType::ANY {
-                    for t in [
-                        RecordType::A,
-                        RecordType::AAAA,
-                        RecordType::CNAME,
-                        RecordType::MX,
-                        RecordType::TXT,
-                        RecordType::SRV,
-                        RecordType::PTR,
-                        RecordType::CAA,
-                        RecordType::NAPTR,
-                        RecordType::SVCB,
-                        RecordType::HTTPS,
-                        RecordType::NS,
-                        RecordType::DS,
-                    ] {
-                        if lname == apex && t == RecordType::NS {
+                    for t in zone.rr_types_at(&lname) {
+                        if t == RecordType::SOA || dns_core::dnssec::is_dnssec_type(t) || (lname == apex && t == RecordType::NS) {
                             continue;
                         }
                         if let Some(s) = zone.rrset(&lname, t) {
@@ -354,4 +346,55 @@ pub fn build_update(zone: &Name, prereqs: Vec<Record>, updates: Vec<Record>) -> 
     m.answers = prereqs;
     m.authorities = updates;
     m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dns_core::proto::rr::rdata::{A, TXT};
+    use dns_core::zonefile::parse_str;
+
+    fn sample() -> Zone {
+        let origin = Name::from_ascii("example.test.").unwrap();
+        let text = "$TTL 300\n@ IN SOA ns admin 1 3600 600 86400 300\n@ IN NS ns\nns IN A 192.0.2.1\naddr IN A 192.0.2.10\naddr IN A 192.0.2.20\ntxt IN TXT \"Case\"\n_443._tcp IN TLSA 3 1 1 0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\n";
+        Zone::from_records(&origin, parse_str(text, &origin, None).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn txt_case_matters_for_prerequisites_and_deletes() {
+        let zone = sample();
+        let name = Name::from_ascii("txt.example.test.").unwrap();
+        let want = Record::from_rdata(name.clone(), 0, RData::TXT(TXT::new(vec!["case".into()])));
+        assert_eq!(check_prereqs(&zone, &[want.clone()]).unwrap_err().rcode, ResponseCode::NXRRSet);
+        let mut del = want;
+        del.dns_class = DNSClass::NONE;
+        assert!(plan(&zone, &[del]).unwrap().0.is_empty());
+        let exact = Record::from_rdata(name, 0, RData::TXT(TXT::new(vec!["Case".into()])));
+        assert!(check_prereqs(&zone, std::slice::from_ref(&exact)).is_ok());
+        let mut del = exact;
+        del.dns_class = DNSClass::NONE;
+        assert_eq!(plan(&zone, &[del]).unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn rrset_prerequisites_ignore_duplicate_question_records() {
+        let zone = sample();
+        let owner = Name::from_ascii("addr.example.test.").unwrap();
+        let a = Record::from_rdata(owner.clone(), 0, RData::A(A::new(192, 0, 2, 10)));
+        let b = Record::from_rdata(owner, 0, RData::A(A::new(192, 0, 2, 20)));
+        assert!(check_prereqs(&zone, &[a.clone(), b.clone()]).is_ok());
+        assert!(check_prereqs(&zone, &[a.clone(), a.clone(), b]).is_ok());
+        assert_eq!(check_prereqs(&zone, &[a.clone(), a]).unwrap_err().rcode, ResponseCode::NXRRSet);
+    }
+
+    #[test]
+    fn any_any_deletes_uncommon_types() {
+        let zone = sample();
+        let name = Name::from_ascii("_443._tcp.example.test.").unwrap();
+        let mut del = Record::update0(name, 0, RecordType::ANY);
+        del.dns_class = DNSClass::ANY;
+        let (removed, added) = plan(&zone, &[del]).unwrap();
+        assert!(added.is_empty());
+        assert!(removed.iter().any(|r| r.record_type() == RecordType::TLSA));
+    }
 }

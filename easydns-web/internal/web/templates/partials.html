@@ -1,6 +1,0 @@
-{{define "act"}}<form method="post" action="/action/{{.Name}}" class="inline"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="back" value="{{.Back}}"><button class="{{.Class}}">{{.Label}}</button></form>{{end}}
-{{define "anchors"}}
-<div class="card"><h2>Resolver trust anchors (RFC 5011)</h2><table><thead><tr><th>Zone</th><th>Tag</th><th>State</th><th>Since</th><th>Hold-down ends</th></tr></thead><tbody>
-{{range .}}<tr><td>{{.Zone}}</td><td class="n">{{.Tag}}</td><td><span class="pill{{if eq .State "Valid"}} ok{{else}} warn{{end}}">{{.State}}</span></td><td>{{date .Since}}</td><td>{{if not .HoldDown.IsZero}}{{rel .HoldDown}}{{end}}</td></tr>{{end}}
-</tbody></table></div>
-{{end}}

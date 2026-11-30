@@ -15,6 +15,11 @@ use serde::Serialize;
 use crate::journal::{Diff, Journal};
 use crate::zone::{Zone, ZoneRef};
 
+// Persisted signatures depend on signing implementation details, not only on
+// keys and expiration times. Bump this marker on any incompatible signer fix
+// to prevent reusing previously generated, cryptographically invalid RRSIGs.
+const SIGNED_CACHE_FORMAT: &str = "; EasyDNS signed cache format 2 (DNSSEC 0.1.5)";
+
 /// Role of a zone on this node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -376,10 +381,17 @@ impl ZoneEntry {
     }
 
     fn persist_signed(&self, z: &Zone) {
-        let text = dns_core::zonefile::emit(&self.name, &z.all_records());
+        let text = format!("{SIGNED_CACHE_FORMAT}\n{}", dns_core::zonefile::emit(&self.name, &z.all_records()));
         if let Err(e) = dns_core::zonefile::atomic_write(&self.signed_file, text.as_bytes()) {
             tracing::error!(zone = %self.name, error = %e, "cannot persist signed zone");
         }
+    }
+
+    fn signed_cache_current(&self) -> bool {
+        use std::io::BufRead as _;
+        let Ok(file) = std::fs::File::open(&self.signed_file) else { return false };
+        let mut line = String::new();
+        std::io::BufReader::new(file).read_line(&mut line).is_ok() && line.trim_end() == SIGNED_CACHE_FORMAT
     }
 
     /// Sign `src` with `serial` and publish it (signed zones only).
@@ -461,7 +473,8 @@ impl ZoneEntry {
             && let Ok(signed) = Zone::from_file(&self.signed_file, &self.name, usize::MAX, &|_| true)
         {
             let unsigned = signed.without_dnssec().ok();
-            let reusable = unsigned.as_ref().is_some_and(&same_source)
+            let reusable = self.signed_cache_current()
+                && unsigned.as_ref().is_some_and(&same_source)
                 && signer.keys_match(&signed, t)
                 && !signer.needs_resign(&signed, t)
                 && !dns_core::serial::is_newer(src.serial(), signed.serial());

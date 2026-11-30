@@ -8,13 +8,14 @@ resolver**, a **Forwarder** and any **Hybrid** combination of them - and comes w
 
 > Migration from BIND: [docs/migration-from-bind.md](docs/migration-from-bind.md) - Feature status and gaps: [docs/spec-gaps.md](docs/spec-gaps.md)
 
-## Project status: 0.1.4
+## Project status: 0.1.5 (source hotfix; external validation required)
 
 All DNS roles listed below are implemented and covered by automated
 tests (unit, integration with real servers on loopback, DNSSEC chains, DoT/DoH/DoQ/DoH3,
-API, CLI, robustness - 161 test cases, `cargo clippy -D warnings` clean). Version 0.1.2
+API, CLI and robustness). The 0.1.5 source hotfix adds regressions and an
+independent BIND9 validation script that must be run before deployment. Version 0.1.2
 runs in production in the author's network (hybrid node: own zones with DDNS, LAN
-resolver); the features added in 0.1.3 and 0.1.4 ([changelog](CHANGELOG.md)) are **beta**:
+resolver); the features added in 0.1.3-0.1.5 ([changelog](CHANGELOG.md)) are **beta**:
 covered by tests, not yet run in production. Before EasyDNS can be called production-ready (1.0).
 
 * in labs, staging and internal networks;

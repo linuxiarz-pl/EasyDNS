@@ -99,7 +99,7 @@ impl BuildSet {
     fn push(&mut self, sig: bool, ttl: u32, rd: &[u8], rtype: RecordType, seen: Option<&mut HashSet<Vec<u8>>>) -> bool {
         let buf = if sig { &self.sigs } else { &self.data };
         let dup = match seen {
-            Some(seen) => !seen.insert(rd.to_ascii_lowercase()),
+            Some(seen) => !seen.insert(rd.to_vec()),
             None => entries(buf).any(|(_, x)| x == rd || (x.len() == rd.len() && x.eq_ignore_ascii_case(rd) && same_rdata(rtype, x, rd))),
         };
         if dup {
@@ -554,20 +554,31 @@ impl Zone {
         self.nodes.contains_key(name) || self.ents.contains(name)
     }
 
+    /// Actual RR types at a name; used by RFC 2136 ANY/ANY deletes so that
+    /// uncommon types (TLSA, SSHFP, URI, ...) are not silently left behind.
+    pub(crate) fn rr_types_at(&self, name: &LowerName) -> Vec<RecordType> {
+        self.nodes
+            .get(name)
+            .map(|n| n.rrsets.iter().filter(|(_, s)| s.has_records()).map(|(t, _)| *t).collect())
+            .unwrap_or_default()
+    }
+
     fn find_cut(&self, qname: &LowerName) -> Option<(LowerName, RRset)> {
-        // Walk from just below the apex down to qname.
-        let q: Name = qname.into();
-        let total = q.num_labels();
-        let apex = self.origin.num_labels();
-        for n in (apex + 1)..=total {
-            let owner = q.trim_to(n as usize);
-            let cand = LowerName::new(&owner);
+        // Walk actual parent names, not Hickory's num_labels()/trim_to(): a
+        // leading '*' is excluded by num_labels() and otherwise hides a cut
+        // from explicit queries such as *.child.example.test.
+        let mut current: Name = qname.into();
+        let mut closest_to_apex = None;
+        while current != self.origin && self.origin_lower.zone_of(&LowerName::new(&current)) {
+            let cand = LowerName::new(&current);
             if self.has(&cand, RecordType::NS) {
-                let set = self.rrset_as(&cand, &owner, RecordType::NS)?;
-                return Some((cand, set));
+                if let Some(set) = self.rrset_as(&cand, &current, RecordType::NS) {
+                    closest_to_apex = Some((cand, set));
+                }
             }
+            current = current.base_name();
         }
-        None
+        closest_to_apex
     }
 
     fn glue_for(&self, targets: impl Iterator<Item = Name>) -> Vec<Record> {
@@ -823,10 +834,24 @@ impl Zone {
 
     /// Apply a diff (removing then adding) and install `new_soa`.
     pub fn apply(&self, removed: &[Record], added: &[Record], new_soa: Record, limit: usize) -> Result<Zone, ZoneError> {
-        let key = |r: &Record| (LowerName::new(&r.name), r.record_type(), r.data.to_string());
-        let rm: HashSet<_> = removed.iter().map(key).collect();
-        let mut recs: Vec<Record> =
-            self.all_records().into_iter().filter(|r| r.record_type() != RecordType::SOA && !rm.contains(&key(r))).collect();
+        // RFC 2136 equality ignores case in DNS *names*, but not in TXT or
+        // arbitrary binary RDATA. A presentation-string key fails for e.g.
+        // a CNAME deletion whose target differs only in the letter case.
+        // Bucket by (owner, type) and use semantic RData equality inside.
+        let mut rm: HashMap<(LowerName, RecordType), Vec<RData>> = HashMap::new();
+        for r in removed {
+            rm.entry((LowerName::new(&r.name), r.record_type())).or_default().push(r.data.clone());
+        }
+        let mut recs: Vec<Record> = self
+            .all_records()
+            .into_iter()
+            .filter(|r| {
+                r.record_type() != RecordType::SOA
+                    && !rm
+                        .get(&(LowerName::new(&r.name), r.record_type()))
+                        .is_some_and(|values| values.contains(&r.data))
+            })
+            .collect();
         recs.extend(added.iter().filter(|r| r.record_type() != RecordType::SOA).cloned());
         recs.push(new_soa);
         Zone::from_records_limited(&self.origin, recs, limit)
@@ -911,11 +936,15 @@ impl ZoneBuilder {
             }
         };
         let n = if is_sig { set.nsigs } else { set.count };
-        let seen = if n >= 64 {
+        // Raw byte comparison is correct for address and TXT data, but *not*
+        // for wire-format domain names. Never lowercase arbitrary binary RDATA:
+        // TXT "Case" and "case", or A octets 65 and 97, are distinct records.
+        // For other types retain the semantic RDATA comparison above.
+        let seen = if n >= 64 && !is_sig && matches!(rtype, RecordType::A | RecordType::AAAA | RecordType::TXT) {
             let k = (lname, set_type, is_sig);
             if !self.big.contains_key(&k) {
                 let buf = if is_sig { &set.sigs } else { &set.data };
-                self.big.insert(k.clone(), entries(buf).map(|(_, x)| x.to_ascii_lowercase()).collect());
+                self.big.insert(k.clone(), entries(buf).map(|(_, x)| x.to_vec()).collect());
             }
             self.big.get_mut(&k)
         } else {
@@ -1092,6 +1121,51 @@ sub     IN DS 12345 8 2 49FD46E6C4B45C55D4AC69CBD3CD34AC1AFE51DE1A6D5C4C9F2A4DFA
         // empty non-terminal b.c -> NODATA, not NXDOMAIN
         assert!(matches!(z.lookup(&n("b.c.example.com."), RecordType::A, false), Lookup::NoData { .. }));
         assert!(matches!(z.lookup(&n("c.example.com."), RecordType::A, false), Lookup::NoData { .. }));
+    }
+
+    #[test]
+    fn wildcard_label_under_delegation_is_not_served_as_parent_data() {
+        // An explicitly queried '*' is a real label in QNAME. A numeric
+        // trim_to(num_labels()) walk used to miss its enclosing zone cut.
+        let origin = n("example.test.");
+        let text = "$TTL 300\n@ IN SOA ns admin 1 3600 600 86400 300\n@ IN NS ns\nns IN A 192.0.2.1\ncut IN NS ns.cut.example.test.\nns.cut IN A 192.0.2.53\n*.cut IN A 192.0.2.88\n";
+        let zone = Zone::from_records(&origin, parse_str(text, &origin, None).unwrap()).unwrap();
+        match zone.lookup(&n("*.cut.example.test."), RecordType::A, false) {
+            Lookup::Referral { ns, .. } => assert!(ns.iter().any(|r| r.name == n("cut.example.test."))),
+            other => panic!("expected referral, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn apply_deletes_case_insensitive_dns_names_but_not_txt() {
+        use dns_core::proto::rr::rdata::{CNAME, TXT};
+        let origin = n("example.test.");
+        let zone_text = "$TTL 300\n@ IN SOA ns admin 1 3600 600 86400 300\n@ IN NS ns\nns IN A 192.0.2.1\nalias IN CNAME Mixed.Example.Test.\ntxt IN TXT \"Case\"\n";
+        let zone = Zone::from_records(&origin, parse_str(zone_text, &origin, None).unwrap()).unwrap();
+        let cname = Record::from_rdata(n("alias.example.test."), 0, RData::CNAME(CNAME(n("MIXED.example.test."))));
+        let txt = Record::from_rdata(n("txt.example.test."), 0, RData::TXT(TXT::new(vec!["case".into()])));
+        let updated = zone.apply(&[cname, txt], &[], zone.soa().clone(), usize::MAX).unwrap();
+        assert!(updated.rrset(&LowerName::new(&n("alias.example.test.")), RecordType::CNAME).is_none());
+        let txt = updated.rrset(&LowerName::new(&n("txt.example.test.")), RecordType::TXT).unwrap();
+        assert_eq!(txt.records.len(), 1);
+        assert_eq!(txt.records[0].data, RData::TXT(TXT::new(vec!["Case".into()])));
+    }
+
+    #[test]
+    fn large_txt_and_a_rrsets_preserve_case_and_address_octets() {
+        // The large-RRset fast path previously lowercased binary wire RDATA.
+        // That merged different TXT data and even A addresses (.65 vs .97).
+        let origin = n("example.test.");
+        let mut text = String::from("$TTL 300\n@ IN SOA ns admin 1 3600 600 86400 300\n@ IN NS ns\nns IN A 192.0.2.1\n");
+        for i in 0..64 {
+            text.push_str(&format!("txt IN TXT \"text-{i}\"\n"));
+            text.push_str(&format!("ip IN A 192.0.2.{i}\n"));
+        }
+        text.push_str("txt IN TXT \"Case\"\ntxt IN TXT \"case\"\ntxt IN TXT \"Case\"\n");
+        text.push_str("ip IN A 192.0.2.65\nip IN A 192.0.2.97\nip IN A 192.0.2.65\n");
+        let zone = Zone::from_records(&origin, parse_str(&text, &origin, None).unwrap()).unwrap();
+        assert_eq!(zone.rrset(&LowerName::new(&n("txt.example.test.")), RecordType::TXT).unwrap().records.len(), 66);
+        assert_eq!(zone.rrset(&LowerName::new(&n("ip.example.test.")), RecordType::A).unwrap().records.len(), 66);
     }
 
     #[test]

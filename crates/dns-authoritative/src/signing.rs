@@ -351,8 +351,19 @@ impl ZoneSigner {
             .filter(|(n, t)| *t == u16::from(RecordType::NS) && n.num_labels() > olabels)
             .map(|(n, _)| LowerName::new(n))
             .collect();
-        let below_cut =
-            |n: &Name| -> bool { (olabels + 1..n.num_labels()).any(|l| cuts.contains(&LowerName::new(&n.trim_to(l as usize)))) };
+        // Do not use label counts here: Hickory's num_labels() excludes '*',
+        // so an owner such as *.sub.example. would otherwise escape a cut at
+        // sub.example. Walk real parent names instead.
+        let below_cut = |n: &Name| -> bool {
+            let mut parent = n.base_name();
+            while origin.zone_of(&parent) && parent != origin {
+                if cuts.contains(&LowerName::new(&parent)) {
+                    return true;
+                }
+                parent = parent.base_name();
+            }
+            false
+        };
         if let Some(p) = &self.nsec3 {
             self.nsec3_chain(&origin, p, &mut sets, &mut records, &cuts, &below_cut, neg_ttl)?;
         } else {
@@ -360,6 +371,13 @@ impl ZoneSigner {
             let mut names: BTreeMap<Name, BTreeSet<u16>> = BTreeMap::new();
             for (n, t) in sets.keys() {
                 if below_cut(n) {
+                    continue;
+                }
+                // At a delegation only parent-side NS and DS may be advertised
+                // by NSEC; child-side A/AAAA/MX/TXT are not authoritative here.
+                if cuts.contains(&LowerName::new(n))
+                    && !matches!(RecordType::from(*t), RecordType::NS | RecordType::DS)
+                {
                     continue;
                 }
                 names.entry(n.clone()).or_default().insert(*t);
@@ -435,6 +453,11 @@ impl ZoneSigner {
         let mut names: BTreeMap<Name, BTreeSet<u16>> = BTreeMap::new();
         for (n, t) in sets.keys() {
             if below_cut(n) {
+                continue;
+            }
+            if cuts.contains(&LowerName::new(n))
+                && !matches!(RecordType::from(*t), RecordType::NS | RecordType::DS)
+            {
                 continue;
             }
             names.entry(n.clone()).or_default().insert(*t);
@@ -581,6 +604,189 @@ pub fn unsigned_view(z: &Zone) -> Vec<Record> {
 mod tests {
     use super::*;
     use dns_core::zonefile::parse_str;
+
+    const DNSSEC_REGRESSION_ZONE: &str = r#"
+$TTL 300
+@ IN SOA ns.example.test. admin.example.test. 1 3600 600 86400 300
+@ IN NS ns.example.test.
+ns IN A 192.0.2.1
+target IN A 192.0.2.10
+*.example.test. IN CNAME target.example.test.
+h IN A 192.0.2.20
+*.h IN CNAME target.example.test.
+*.apps IN A 192.0.2.30
+txt IN TXT "only-txt"
+a.deep.h IN TXT "nested"
+cut IN NS ns.cut.example.test.
+cut IN TXT "child-side-data"
+ns.cut IN A 192.0.2.53
+*.cut IN CNAME target.example.test.
+secure IN NS ns.secure.example.test.
+secure IN DS 12345 13 2 49FD46E6C4B45C55D4AC69CBD3CD34AC1AFE51DE1A6D5C4C9F2A4DFA2D5E7F3A
+ns.secure IN A 192.0.2.54
+"#;
+
+    #[test]
+    fn nsec_wildcard_regression_and_delegation_bitmaps() {
+        use dns_core::proto::dnssec::rdata::DNSSECRData;
+        use crate::zone::Lookup;
+
+        let origin = Name::from_ascii("example.test.").unwrap();
+        let src = Zone::from_records(&origin, parse_str(DNSSEC_REGRESSION_ZONE, &origin, None).unwrap()).unwrap();
+        let dir = std::env::temp_dir().join(format!("edns-nsec-regression-{}", rand::random::<u64>()));
+        let cfg = DnssecZoneConfig { algorithm: dns_core::dnssec::KeyAlgorithm::Ecdsap256, ..Default::default() };
+        let signer = ZoneSigner::load(&cfg, &dir, &origin).unwrap();
+        let now = 1_800_000_000;
+        let signed = signer.sign(&src, now).unwrap();
+        let all = signed.all_records();
+        let keys: Vec<_> = signer.keys.iter().map(|k| k.dnskey.clone()).collect();
+        let signatures: Vec<_> = all.iter().filter(|r| r.record_type() == RecordType::RRSIG).cloned().collect();
+        for r in all.iter().filter(|r| r.record_type() == RecordType::NSEC) {
+            // Verify every NSEC, including the wildcard owner's NSEC, using
+            // algorithm 13 and the published DNSKEY.
+            dns_core::dnssec::verify_rrset(&r.name, std::slice::from_ref(r), &signatures, &keys, &origin, now).unwrap();
+        }
+        for owner in ["*.example.test.", "*.h.example.test."] {
+            let owner = Name::from_ascii(owner).unwrap();
+            for r in signatures.iter().filter(|r| r.name == owner) {
+                let RData::DNSSEC(DNSSECRData::RRSIG(s)) = &r.data else { unreachable!() };
+                assert_eq!(s.input().num_labels, owner.num_labels());
+                assert_eq!(u8::from(s.input().algorithm), 13);
+                assert_eq!(s.input().key_tag, signer.keys[0].tag);
+            }
+        }
+        // NSEC does not create an RR at the empty non-terminal deep.h.
+        assert!(signed.rrset(&LowerName::new(&Name::from_ascii("deep.h.example.test.").unwrap()), RecordType::NSEC).is_none());
+        // Only parent-side NS, DS, NSEC and RRSIG at delegation owners.
+        for (cut, has_ds) in [("cut.example.test.", false), ("secure.example.test.", true)] {
+            let name = Name::from_ascii(cut).unwrap();
+            let nsec = signed.rrset(&LowerName::new(&name), RecordType::NSEC).unwrap();
+            let RData::DNSSEC(DNSSECRData::NSEC(n)) = &nsec.records[0].data else { unreachable!() };
+            let types: BTreeSet<_> = n.type_bit_maps().collect();
+            assert!(types.contains(&RecordType::NS));
+            assert_eq!(types.contains(&RecordType::DS), has_ds);
+            assert!(!types.contains(&RecordType::TXT));
+            assert!(!types.contains(&RecordType::A));
+        }
+        // A wildcard located *below* a delegation is not signed and has no NSEC.
+        let hidden = Name::from_ascii("*.cut.example.test.").unwrap();
+        assert!(signed.rrset(&LowerName::new(&hidden), RecordType::NSEC).is_none());
+        assert!(!signatures.iter().any(|r| r.name == hidden));
+
+        for (q, typ, should_wildcard) in [
+            ("rp.h.example.test.", RecordType::A, true),
+            ("rp.h.example.test.", RecordType::CNAME, true),
+            ("test.h.example.test.", RecordType::A, true),
+            ("unknown.example.test.", RecordType::A, true),
+            ("www.apps.example.test.", RecordType::A, true),
+            ("h.example.test.", RecordType::A, false),
+        ] {
+            let qname = Name::from_ascii(q).unwrap();
+            let result = signed.lookup(&qname, typ, true);
+            let Lookup::Answer { answers, wildcard, authority, .. } = result else { panic!("{q} {typ}: {result:?}") };
+            assert_eq!(wildcard, should_wildcard, "{q}");
+            assert!(!answers.is_empty(), "{q}");
+            let ans_sigs: Vec<_> = answers.iter().filter(|r| r.record_type() == RecordType::RRSIG).cloned().collect();
+            for rr in answers.iter().filter(|r| r.record_type() != RecordType::RRSIG) {
+                dns_core::dnssec::verify_rrset(&rr.name, std::slice::from_ref(rr), &ans_sigs, &keys, &origin, now).unwrap();
+            }
+            let proof_sigs: Vec<_> = authority.iter().filter(|r| r.record_type() == RecordType::RRSIG).cloned().collect();
+            for rr in authority.iter().filter(|r| r.record_type() == RecordType::NSEC) {
+                dns_core::dnssec::verify_rrset(&rr.name, std::slice::from_ref(rr), &proof_sigs, &keys, &origin, now).unwrap();
+            }
+        }
+        for (q, typ) in [
+            ("example.test.", RecordType::A),
+            ("txt.example.test.", RecordType::A),
+            ("deep.h.example.test.", RecordType::A),
+        ] {
+            assert!(matches!(signed.lookup(&Name::from_ascii(q).unwrap(), typ, true), Lookup::NoData { .. }), "{q} {typ}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn nsec_chain_canonical_order_wraps_and_proves_nonexistence() {
+        use dns_core::proto::dnssec::rdata::DNSSECRData;
+        use crate::zone::Lookup;
+
+        let origin = Name::from_ascii("example.test.").unwrap();
+        let src = Zone::from_records(&origin, parse_str(DNSSEC_REGRESSION_ZONE, &origin, None).unwrap()).unwrap();
+        let dir = std::env::temp_dir().join(format!("edns-nsec-chain-{}", rand::random::<u64>()));
+        let signer = ZoneSigner::load(&DnssecZoneConfig {
+            algorithm: dns_core::dnssec::KeyAlgorithm::Ecdsap256,
+            ..Default::default()
+        }, &dir, &origin).unwrap();
+        let now = 1_800_000_000;
+        let signed = signer.sign(&src, now).unwrap();
+        let mut chain: Vec<_> = signed.all_records().into_iter().filter(|r| r.record_type() == RecordType::NSEC).collect();
+        chain.sort_by(|a, b| a.name.cmp(&b.name));
+        assert!(!chain.is_empty());
+        assert_eq!(chain[0].name, origin);
+        for (i, rr) in chain.iter().enumerate() {
+            let RData::DNSSEC(DNSSECRData::NSEC(nsec)) = &rr.data else { unreachable!() };
+            assert_eq!(nsec.next_domain_name(), &chain[(i + 1) % chain.len()].name, "NSEC gap after {}", rr.name);
+            let types: BTreeSet<_> = nsec.type_bit_maps().collect();
+            assert!(types.contains(&RecordType::NSEC));
+            assert!(types.contains(&RecordType::RRSIG));
+        }
+        // deep.h is an ENT. A query beneath it cannot be synthesized from *.h.
+        for (q, expected_nx) in [
+            ("deep.h.example.test.", false),
+            ("missing.deep.h.example.test.", true),
+        ] {
+            let answer = signed.lookup(&Name::from_ascii(q).unwrap(), RecordType::A, true);
+            let proof = match &answer {
+                Lookup::NoData { proof, .. } if !expected_nx => proof,
+                Lookup::NxDomain { proof, .. } if expected_nx => proof,
+                _ => panic!("{q}: {answer:?}"),
+            };
+            assert!(proof.iter().any(|r| r.record_type() == RecordType::NSEC));
+            let sigs: Vec<_> = proof.iter().filter(|r| r.record_type() == RecordType::RRSIG).cloned().collect();
+            let keys: Vec<_> = signer.keys.iter().map(|k| k.dnskey.clone()).collect();
+            for rr in proof.iter().filter(|r| r.record_type() == RecordType::NSEC) {
+                dns_core::dnssec::verify_rrset(&rr.name, std::slice::from_ref(rr), &sigs, &keys, &origin, now).unwrap();
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn nsec3_delegation_bitmaps_and_empty_non_terminals() {
+        use dns_core::proto::dnssec::rdata::DNSSECRData;
+
+        let origin = Name::from_ascii("example.test.").unwrap();
+        let src = Zone::from_records(&origin, parse_str(DNSSEC_REGRESSION_ZONE, &origin, None).unwrap()).unwrap();
+        let dir = std::env::temp_dir().join(format!("edns-nsec3-regression-{}", rand::random::<u64>()));
+        let cfg = DnssecZoneConfig {
+            algorithm: dns_core::dnssec::KeyAlgorithm::Ecdsap256,
+            denial: dns_config::DenialMethod::Nsec3,
+            nsec3_iterations: 0,
+            nsec3_opt_out: false,
+            ..Default::default()
+        };
+        let signer = ZoneSigner::load(&cfg, &dir, &origin).unwrap();
+        let signed = signer.sign(&src, 1_800_000_000).unwrap();
+        assert!(signed.uses_nsec3());
+        for (name, expected_types) in [
+            ("cut.example.test.", vec![RecordType::NS]),
+            ("secure.example.test.", vec![RecordType::NS, RecordType::DS]),
+            ("deep.h.example.test.", vec![]),
+        ] {
+            let name = Name::from_ascii(name).unwrap();
+            let hash = dns_core::dnssec::nsec3_hash(&name, &[], 0).unwrap();
+            let owner = Name::from_ascii(format!("{hash}.example.test.")).unwrap();
+            let rrset = signed.rrset(&LowerName::new(&owner), RecordType::NSEC3).unwrap();
+            let RData::DNSSEC(DNSSECRData::NSEC3(n)) = &rrset.records[0].data else { unreachable!() };
+            let types: BTreeSet<_> = n.type_bit_maps().collect();
+            for expected in expected_types {
+                assert!(types.contains(&expected), "{name} missing {expected}");
+            }
+            assert!(!types.contains(&RecordType::TXT), "{name} unexpected TXT");
+            assert!(!types.contains(&RecordType::A), "{name} unexpected A");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn sign_zone_and_validate_every_rrset() {

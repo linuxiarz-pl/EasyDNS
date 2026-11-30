@@ -2,6 +2,37 @@
 
 All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and SemVer.
 
+## [0.1.5] - DNSSEC correctness hotfix (source release)
+
+### Fixed
+- **Wildcard RRSIG Labels (RFC 4034 section 3.1.3):** avoid subtracting the
+  wildcard label a second time; this affected CNAME, NSEC and any other wildcard
+  RRset, including ECDSA P-256 (algorithm 13). `*.h.zone` now uses Labels =
+  number of labels in `h.zone`.
+- **Denial-of-existence delegation boundaries:** ignore data below a zone cut
+  (including wildcard owners); resolve delegation referrals by walking real
+  ancestor names (including literal wildcard QNAMEs); build parent-side
+  NSEC/NSEC3 bitmaps only from NS and optional DS at delegation owner names. Preserve ordinary NSEC
+  treatment of empty non-terminals (no synthetic NSEC RR at an ENT).
+- **Old signed-zone cache:** cache-format marker forces re-signing old 0.1.4
+  signatures on restart, with a higher SOA serial when an old signed file is
+  available. Keys and the default DNSSEC algorithm remain unchanged.
+- **Large RRsets:** prevent binary RDATA corruption during duplicate removal
+  for >64 A/AAAA/TXT records; domain-name-containing types continue using
+  case-insensitive semantic comparisons.
+- **RFC 2136 updates:** TXT value comparisons are case-sensitive; value-dependent
+  prerequisites use set semantics; ANY/ANY removes uncommon RR types (e.g.
+  TLSA); case-only differences in domain-name RDATA do not block deletions.
+
+### Verification and deployment
+- Added targeted Rust regression tests and `scripts/test-dnssec-015.sh` for
+  end-to-end EasyDNS signing + independent BIND9 `dnssec-verify` and `delv`.
+- Detailed Polish audit and production migration checklist:
+  `docs/audyt-dnssec-0.1.5.md`.
+- **Build/interop status:** source code and scripts prepared, but compiler and
+  independent DNSSEC validators were unavailable in this editing environment;
+  the test suite has not been run here. Verify before production installation.
+
 ## [0.1.4]
 
 Beta. Local administration without a port or token, and the memory/load-time gap to BIND

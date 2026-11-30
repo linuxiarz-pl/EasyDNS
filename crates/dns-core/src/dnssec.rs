@@ -108,7 +108,10 @@ impl ZoneKey {
     /// Sign an RRset (all records must share owner/type/class). `zone` is the signer name.
     pub fn sign(&self, zone: &Name, rrset: &[Record], inception: u32, expiration: u32) -> CoreResult<Record> {
         let first = rrset.first().ok_or_else(|| CoreError::Invalid("empty RRset".into()))?;
-        let labels = if first.name.is_wildcard() { first.name.num_labels() - 1 } else { first.name.num_labels() };
+        // Hickory's num_labels() already excludes a leading wildcard label.
+        // Subtracting another label produces an invalid RRSIG for *.zone.
+        // (RFC 4034, section 3.1.3.)
+        let labels = first.name.num_labels();
         let ttl = rrset.iter().map(|r| r.ttl).min().unwrap_or(first.ttl);
         let input = SigInput {
             type_covered: first.record_type(),
@@ -501,6 +504,43 @@ mod tests {
             let ds = key.ds_record(&zone, 3600).unwrap();
             assert!(ds_matches(ds_of(&ds).unwrap(), &zone, &key.dnskey));
             assert!(!ds_matches(ds_of(&ds).unwrap(), &n("other."), &key.dnskey));
+        }
+    }
+
+    #[test]
+    fn ecdsa_p256_wildcard_rrsig_labels_and_denial() {
+        // Regression: Hickory's num_labels() excludes '*'. A second subtraction
+        // produced Labels=2 for *.h.example.test., rather than RFC 4034's 3.
+        let zone = n("example.test.");
+        let wildcard = n("*.h.example.test.");
+        let expanded = n("rp.h.example.test.");
+        let (_, key) = ZoneKey::generate(KeyAlgorithm::Ecdsap256, true).unwrap();
+        let now = 1_800_000_000u32;
+        let cname = Record::from_rdata(
+            wildcard.clone(),
+            300,
+            RData::CNAME(hickory_proto::rr::rdata::CNAME(n("target.example.test."))),
+        );
+        let nsec = nsec_record(&wildcard, &n("h.example.test."), [RecordType::CNAME, RecordType::RRSIG, RecordType::NSEC], 300);
+        for rr in [&cname, &nsec] {
+            let sig = key.sign(&zone, std::slice::from_ref(rr), now - 60, now + 3600).unwrap();
+            let RData::DNSSEC(DNSSECRData::RRSIG(s)) = &sig.data else { panic!("not an RRSIG") };
+            assert_eq!(u8::from(s.input().algorithm), 13);
+            assert_eq!(s.input().key_tag, key.tag);
+            assert_eq!(s.input().num_labels, 3);
+            assert_eq!(s.input().original_ttl, 300);
+            assert_eq!(s.input().sig_inception.get(), now - 60);
+            assert_eq!(s.input().sig_expiration.get(), now + 3600);
+            let keys = [key.dnskey.clone()];
+            verify_rrset(&wildcard, std::slice::from_ref(rr), std::slice::from_ref(&sig), &keys, &zone, now).unwrap();
+            if rr.record_type() == RecordType::CNAME {
+                // DNS wildcard expansion keeps RRSIG RDATA, but replaces its owner.
+                let mut answer = rr.clone();
+                answer.name = expanded.clone();
+                let mut expanded_sig = sig.clone();
+                expanded_sig.name = expanded.clone();
+                verify_rrset(&expanded, &[answer], &[expanded_sig], &keys, &zone, now).unwrap();
+            }
         }
     }
 
