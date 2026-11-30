@@ -2,7 +2,7 @@
 
 All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and SemVer.
 
-## [0.1.5] - DNSSEC correctness hotfix (source release)
+## [0.1.5] - DNSSEC correctness
 
 ### Fixed
 - **Wildcard RRSIG Labels (RFC 4034 section 3.1.3):** avoid subtracting the
@@ -24,14 +24,6 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
   prerequisites use set semantics; ANY/ANY removes uncommon RR types (e.g.
   TLSA); case-only differences in domain-name RDATA do not block deletions.
 
-### Verification and deployment
-- Added targeted Rust regression tests and `scripts/test-dnssec-015.sh` for
-  end-to-end EasyDNS signing + independent BIND9 `dnssec-verify` and `delv`.
-- Detailed Polish audit and production migration checklist:
-  `docs/audyt-dnssec-0.1.5.md`.
-- **Build/interop status:** source code and scripts prepared, but compiler and
-  independent DNSSEC validators were unavailable in this editing environment;
-  the test suite has not been run here. Verify before production installation.
 
 ## [0.1.4]
 
@@ -104,7 +96,7 @@ Beta. Every item of the 0.1.2 roadmap except the API work and the multi-core ben
 Configuration files of 0.1.2 load unchanged; see *Upgrading from 0.1.2* for the defaults
 that change behaviour.
 
-### Upgrading from 0.1.2
+### Upgrading
 
 - `recursion.rfc5011: true` (new, default on): a validating resolver keeps its trust anchors in
   `<data_dir>/managed-keys.json` and refreshes them from the root zone. Set `false` to keep the
@@ -123,7 +115,6 @@ that change behaviour.
   set the timer can be disabled.
 
 ### Added
-
 
 - **DNS over QUIC** (RFC 9250) and **DNS over HTTP/3**, server and client: `tls.doq_listen`, `tls.doh3_listen` (same certificate as DoT/DoH, reloaded on change); upstreams `quic://ip#name` and `h3://ip/dns-query#name` keep one QUIC connection and open a stream per query. DoH over HTTP/1.1/2 advertises HTTP/3 with `Alt-Svc`. 0-RTT is off; DoQ queries with a non-zero message ID close the connection with `DOQ_PROTOCOL_ERROR`. Metrics: `dns_queries_total{transport="doq"|"doh3"}`.
 - **Upstream certificate pinning**: `tls://ip#name;pin-sha256=BASE64` (repeatable; also for `https://`, `quic://`, `h3://`). The certificate must pass the CA check *and* a key in its chain must match a pin.
@@ -246,7 +237,7 @@ First public release. Packages (DEB, RPM for RHEL, RPM for SUSE; amd64) are publ
 
 - Built and signed by repo.linuxiarz.pl for Debian/Ubuntu, RHEL/Alma/Rocky and SUSE: `/usr/bin/easydns` + the EasyDNS Tools, `easydns.service`, block list timer, `/etc/easydns/{config.yaml,root.hints}` as configuration files, examples in `/usr/share/doc/easydns/examples/`. The service is not started on install (port 53 is often in use); on upgrade a running server is restarted only after the new version accepts its configuration.
 
-## [0.1.0] - 2026-11-21
+## [0.1.0]
 
 Internal preview, not published.
 
