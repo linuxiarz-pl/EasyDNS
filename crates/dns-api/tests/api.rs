@@ -107,6 +107,48 @@ zones: [ {{ name: example.test, type: primary, file: z.zone }} ]
     // list with filter + pagination
     let (_, v, _) = a("GET", "/api/v1/zones/example.test/records?type=A&per_page=1".into(), Some("reader-secret"), None, "").await.unwrap();
     assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    // New GET-by-record endpoint has the same stable record ID and ETag.
+    let (s, v, head) = a("GET", format!("/api/v1/zones/example.test/records/{id}"), Some("reader-secret"), None, "").await.unwrap();
+    // The old record ID has been replaced, so it must no longer exist.
+    assert_eq!(s, 404, "{v} {head}");
+    let (_, records, _) = a("GET", "/api/v1/zones/example.test/records?type=A".into(), Some("reader-secret"), None, "").await.unwrap();
+    let id2 = records["items"].as_array().unwrap().iter()
+        .find(|r| r["name"] == "www.example.test.").unwrap()["id"].as_str().unwrap();
+    let (s, v, _) = a("GET", format!("/api/v1/zones/example.test/records/{id2}"), Some("reader-secret"), None, "").await.unwrap();
+    assert_eq!((s, v["type"].as_str()), (200, Some("A")));
+    // A snapshot can be exported but cannot be used to overwrite file-owned settings.
+    let (s, v, _) = a("GET", "/api/v1/zones/example.test/file".into(), Some("reader-secret"), None, "").await.unwrap();
+    assert_eq!(s, 200);
+    assert!(v["zone_file"].as_str().unwrap().contains("$ORIGIN example.test."));
+    assert_eq!(a("PUT", "/api/v1/zones/example.test/settings".into(), Some("admin-secret"),
+        Some(json!({"transfer_acl": ["0.0.0.0/0"]})), "").await.unwrap().0, 409);
+
+    // API-owned policy operations are admin-only and do not rewrite config.yaml.
+    assert_eq!(a("PUT", "/api/v1/policies/acls/trusted".into(), Some("reader-secret"),
+        Some(json!({"clients":["192.0.2.0/24"]})), "").await.unwrap().0, 403);
+    assert_eq!(a("PUT", "/api/v1/policies/acls/trusted".into(), Some("admin-secret"),
+        Some(json!({"clients":["192.0.2.0/24"]})), "").await.unwrap().0, 201);
+    let (_, pol, _) = a("GET", "/api/v1/policies".into(), Some("reader-secret"), None, "").await.unwrap();
+    assert!(pol["api_managed_acls"].to_string().contains("trusted"));
+    assert_eq!(a("DELETE", "/api/v1/policies/acls/trusted".into(), Some("admin-secret"), None, "").await.unwrap().0, 204);
+    assert_eq!(a("PUT", "/api/v1/policies/views/office".into(), Some("admin-secret"),
+        Some(json!({"name":"office","clients":["192.0.2.0/24"],"forward_zones":[],"upstreams":[]})), "").await.unwrap().0, 201);
+    assert_eq!(a("DELETE", "/api/v1/policies/views/office".into(), Some("admin-secret"), None, "").await.unwrap().0, 204);
+
+    // API-owned blocklist rules have opaque IDs and full CRUD, unlike remote feeds.
+    let (s, v, _) = a("POST", "/api/v1/blocklists".into(), Some("admin-secret"),
+        Some(json!({"rule":"blocked.invalid"})), "").await.unwrap();
+    assert_eq!(s, 201, "{v}");
+    let rid = v["id"].as_str().unwrap().to_string();
+    let (_, v, _) = a("GET", "/api/v1/blocklists/rules".into(), Some("reader-secret"), None, "").await.unwrap();
+    assert!(v["items"].to_string().contains("blocked.invalid"));
+    assert_eq!(a("PUT", format!("/api/v1/blocklists/rules/{rid}"), Some("admin-secret"),
+        Some(json!({"rule":"replaced.invalid"})), "").await.unwrap().0, 200);
+    let (s, v, _) = a("GET", "/api/v1/blocklists/rules".into(), Some("reader-secret"), None, "").await.unwrap();
+    assert_eq!(s, 200);
+    let next = v["items"][0]["id"].as_str().unwrap();
+    assert_eq!(a("DELETE", format!("/api/v1/blocklists/rules/{next}"), Some("admin-secret"), None, "").await.unwrap().0, 204);
+
     // create + delete an API zone
     let (s, _, _) =
         a("POST", "/api/v1/zones".into(), Some("admin-secret"), Some(json!({"name": "new.test", "ns": ["ns1.example.test."]})), "")
@@ -114,6 +156,29 @@ zones: [ {{ name: example.test, type: primary, file: z.zone }} ]
             .unwrap();
     assert_eq!(s, 201);
     assert_eq!(a("GET", "/api/v1/zones/new.test".into(), Some("reader-secret"), None, "").await.unwrap().0, 200);
+    assert_eq!(a("PUT", "/api/v1/zones/new.test/settings".into(), Some("admin-secret"),
+        Some(json!({"transfer_acl":["192.0.2.1/32"],"notify":[]})), "").await.unwrap().0, 200);
+    assert_eq!(a("PUT", "/api/v1/zones/new.test/settings".into(), Some("reader-secret"),
+        Some(json!({"transfer_acl":[]})), "").await.unwrap().0, 403);
+    // Zone settings have their own ETag, independent of the SOA serial.
+    let (s, v, _) = a("GET", "/api/v1/zones/new.test".into(), Some("reader-secret"), None, "").await.unwrap();
+    assert_eq!(s, 200);
+    let settings_tag = v["settings_etag"].as_str().unwrap().to_string();
+    assert!(settings_tag.starts_with("\"cfg-"));
+    assert_eq!(a("PUT", "/api/v1/zones/new.test/settings".into(), Some("admin-secret"),
+        Some(json!({"transfer_acl":["192.0.2.2/32"]})), "If-Match: \"cfg-stale\"\r\n").await.unwrap().0, 412);
+    let (s, _, _) = tokio::task::spawn_blocking(move || {
+        http(api, "PUT", "/api/v1/zones/new.test/settings", Some("admin-secret"),
+            Some(json!({"transfer_acl":["192.0.2.2/32"]})), &format!("If-Match: {settings_tag}\r\n"))
+    }).await.unwrap();
+    assert_eq!(s, 200);
+    // Secondary definitions are API-owned, but records are populated only by AXFR/IXFR.
+    assert_eq!(a("POST", "/api/v1/zones".into(), Some("admin-secret"),
+        Some(json!({"name":"copy.test", "kind":"secondary", "primaries":["192.0.2.53:53"]})), "").await.unwrap().0, 201);
+    let (s, v, _) = a("GET", "/api/v1/zones/copy.test".into(), Some("reader-secret"), None, "").await.unwrap();
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["api_managed"], true);
+    assert_eq!(a("DELETE", "/api/v1/zones/copy.test".into(), Some("admin-secret"), None, "").await.unwrap().0, 204);
     assert_eq!(a("DELETE", "/api/v1/zones/example.test".into(), Some("admin-secret"), None, "").await.unwrap().0, 409);
     assert_eq!(a("DELETE", "/api/v1/zones/new.test".into(), Some("admin-secret"), None, "").await.unwrap().0, 204);
     assert_eq!(a("GET", "/api/v1/zones/new.test".into(), Some("reader-secret"), None, "").await.unwrap().0, 404);
@@ -121,6 +186,10 @@ zones: [ {{ name: example.test, type: primary, file: z.zone }} ]
     assert_eq!(a("POST", "/api/v1/config/reload".into(), Some("admin-secret"), None, "").await.unwrap().0, 200);
     assert_eq!(a("DELETE", "/api/v1/cache".into(), Some("admin-secret"), None, "").await.unwrap().0, 200);
     assert_eq!(a("GET", "/api/v1/stats".into(), Some("reader-secret"), None, "").await.unwrap().0, 200);
+    let (s, preflight, _) = a("GET", "/api/v1/config/check".into(), Some("reader-secret"), None, "").await.unwrap();
+    assert_eq!(s, 200);
+    assert!(preflight["valid"].is_boolean(), "{preflight}");
+    assert!(preflight["issues"].is_array(), "{preflight}");
     let (_, v, _) = a("GET", "/api/v1/audit".into(), Some("reader-secret"), None, "").await.unwrap();
     assert!(v["items"].as_array().unwrap().len() >= 5);
     let (_, v, _) = a("GET", "/api/v1/openapi.json".into(), Some("reader-secret"), None, "").await.unwrap();

@@ -1,10 +1,27 @@
 # Changelog
 
-All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and SemVer.
+## [0.1.6] - API gap closure
+
+### Added
+
+- REST provisioning for Secondary zones, plus API-owned zone settings for transfer ACL, NOTIFY, primaries, allowed NOTIFY clients, view membership and named TSIG refs.
+- Zone snapshot export and GET-by-record ID, with existing ETag protection on record writes.
+- Edit/delete of API-owned upstreams and individual block rules using opaque IDs; lists report API ownership.
+- API-overlay-backed named ACL and split-horizon view CRUD, full DNS rate-limit override/reset; file-defined resources stay protected.
+- Serialized overlay mutations, validation/hot reload, rollback and audit entries; generated files are archived on API-owned Primary zone deletion. Extended API integration tests and documentation.
+- Additional fixes in the same **0.1.6** version: Secondary transfer client settings including separate outbound TSIG, Primary IXFR journal size and authenticated RFC 2136 update ACL/key references.
+- `GET /api/v1/config/check` for read-only configuration preflight; `settings_etag` and optional `If-Match` protection for concurrent zone settings changes.
+- Propagate overlay I/O/encoding errors instead of treating them as empty configuration, avoiding accidental loss of API-owned resources. Added Rust regression tests (require Cargo to run).
+
+### Scope
+
+- No cluster/quorum support, raw config-file editing, secret material management, or DNSSEC key lifecycle in this release.
+- Rust compilation and integration tests must be run in an environment with Rust 1.88+ (the artifact environment did not contain Cargo).
 
 ## [0.1.5] - DNSSEC correctness
 
 ### Fixed
+
 - **Wildcard RRSIG Labels (RFC 4034 section 3.1.3):** avoid subtracting the
   wildcard label a second time; this affected CNAME, NSEC and any other wildcard
   RRset, including ECDSA P-256 (algorithm 13). `*.h.zone` now uses Labels =
@@ -23,7 +40,6 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
 - **RFC 2136 updates:** TXT value comparisons are case-sensitive; value-dependent
   prerequisites use set semantics; ANY/ANY removes uncommon RR types (e.g.
   TLSA); case-only differences in domain-name RDATA do not block deletions.
-
 
 ## [0.1.4]
 

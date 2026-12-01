@@ -1,6 +1,7 @@
 //! Endpoint implementations.
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::Mutex;
 use std::sync::Arc;
 
 use axum::Json;
@@ -43,6 +44,13 @@ fn record_json(r: &Record) -> Value {
 
 fn etag(serial: u32) -> String {
     format!("\"{serial}\"")
+}
+
+/// Settings ETag is independent of the zone serial; changing only ACL/TSIG
+/// must still invalidate another administrator's open editor.
+fn settings_etag(z: &ZoneConfig) -> String {
+    let encoded = serde_json::to_string(z).expect("ZoneConfig must serialize");
+    format!("\"cfg-{}\"", &crate::hash_token(&encoded)[..32])
 }
 
 /// `If-Match` guard against lost updates.
@@ -168,7 +176,11 @@ pub async fn zone_show(State(st): St, Path(zone): Path<String>) -> Response {
     };
     let serial = e.current().map(|z| z.serial()).unwrap_or(0);
     let mut v = zone_summary(&e);
+    v["api_managed"] = json!(e.config.source.is_none() && st.server.shared.rt().cfg.load_overlay().ok().is_some_and(|o| {
+        o.zones.iter().any(|z| dns_core::names::parse_name(&z.name).ok().as_ref() == Some(&e.name))
+    }));
     v["config"] = serde_json::to_value(&e.config).unwrap_or(Value::Null);
+    v["settings_etag"] = json!(settings_etag(&e.config));
     v["journal_entries"] = json!(e.journal.lock().map(|j| j.len()).unwrap_or(0));
     if let Some(d) = e.dnssec_status() {
         v["dnssec"] = d;
@@ -179,6 +191,12 @@ pub async fn zone_show(State(st): St, Path(zone): Path<String>) -> Response {
 #[derive(Deserialize)]
 pub struct NewZone {
     name: String,
+    #[serde(default)]
+    kind: Option<ZoneType>,
+    #[serde(default)]
+    primaries: Vec<SocketAddr>,
+    #[serde(default)]
+    allow_notify: Vec<String>,
     /// Full zone file text; alternatively give `ns` + `hostmaster` to generate a minimal zone.
     zone_file: Option<String>,
     #[serde(default)]
@@ -188,6 +206,31 @@ pub struct NewZone {
     transfer_acl: Vec<String>,
     #[serde(default)]
     notify: Vec<SocketAddr>,
+    #[serde(default)]
+    transfer: Option<dns_config::TransferClientConfig>,
+}
+
+// Mutations are serialized to prevent a lost update when several administrators
+// concurrently change different API-overlay resources.
+static OVERLAY_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+fn overlay_guard() -> std::sync::MutexGuard<'static, ()> {
+    OVERLAY_WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Atomically write the overlay and attempt a hot reload. A rejected config is
+/// reverted on disk as well as in memory (the latter is guaranteed by reload).
+fn commit_overlay(st: &ApiState, cfg: &Config, old: &ApiOverlay, new: &ApiOverlay) -> Result<(), Response> {
+    persist_overlay(cfg, new)?;
+    if let Err(r) = reload(st) {
+        let _ = persist_overlay(cfg, old);
+        return Err(r);
+    }
+    Ok(())
+}
+
+fn api_zone<'a>(overlay: &'a mut ApiOverlay, name: &Name) -> Option<&'a mut ZoneConfig> {
+    overlay.zones.iter_mut().find(|z| dns_core::names::parse_name(&z.name).ok().as_ref() == Some(name))
 }
 
 fn persist_overlay(cfg: &Config, o: &ApiOverlay) -> Result<(), Response> {
@@ -200,7 +243,10 @@ fn reload(st: &ApiState) -> Result<dns_server::server::ReloadReport, Response> {
     st.server.reload().map_err(|e| error(StatusCode::UNPROCESSABLE_ENTITY, &format!("reload failed, previous configuration kept: {e}")))
 }
 
+/// Create a primary or secondary zone. Both are API-overlay resources; a
+/// secondary has no initial zone file and is populated by the transfer worker.
 pub async fn zone_create(State(st): St, Extension(c): Extension<Caller>, Json(b): Json<NewZone>) -> Response {
+    let _guard = overlay_guard();
     let rt = st.server.shared.rt();
     let name = match dns_core::names::parse_name(&b.name) {
         Ok(n) => n,
@@ -209,45 +255,76 @@ pub async fn zone_create(State(st): St, Extension(c): Extension<Caller>, Json(b)
     if rt.zones.get(&name).is_some() {
         return error(StatusCode::CONFLICT, "zone already exists");
     }
-    let text = match (&b.zone_file, b.ns.first()) {
-        (Some(t), _) => t.clone(),
-        (None, Some(_)) => {
-            let hm = b.hostmaster.clone().unwrap_or_else(|| format!("hostmaster.{name}"));
-            let mut t = format!("$TTL 3600\n@ IN SOA {} {} 1 3600 900 1209600 300\n", b.ns[0], hm);
-            for ns in &b.ns {
-                t.push_str(&format!("@ IN NS {ns}\n"));
-            }
-            t
+    let kind = b.kind.unwrap_or(ZoneType::Primary);
+    if let Some(t) = &b.transfer {
+        if kind != ZoneType::Secondary {
+            return error(StatusCode::BAD_REQUEST, "outgoing transfer client settings apply only to secondary zones");
         }
-        _ => return error(StatusCode::BAD_REQUEST, "provide zone_file or ns"),
-    };
-    let records = match dns_core::zonefile::parse_str(&text, &name, None) {
-        Ok(r) => r,
-        Err(e) => return error(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string()),
-    };
-    if let Err(e) = dns_authoritative::Zone::from_records(&name, records) {
-        return error(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string());
+        if t.timeout.is_zero() || t.max_records == 0 || t.max_records > 10_000_000 {
+            return error(StatusCode::BAD_REQUEST, "transfer timeout/max_records out of permitted range");
+        }
     }
-    let file = rt.cfg.data_dir().join("zones").join("primary").join(format!("{}zone", name.to_ascii()));
-    if let Err(e) = dns_core::zonefile::atomic_write(&file, text.as_bytes()) {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
+    let text = if kind == ZoneType::Secondary {
+        if b.primaries.is_empty() || b.zone_file.is_some() || !b.ns.is_empty() {
+            return error(StatusCode::BAD_REQUEST, "secondary requires primaries and cannot supply ns or zone_file");
+        }
+        None
+    } else {
+        if !b.primaries.is_empty() || !b.allow_notify.is_empty() {
+            return error(StatusCode::BAD_REQUEST, "primaries and allow_notify are secondary-only fields");
+        }
+        let text = match (&b.zone_file, b.ns.first()) {
+            (Some(t), _) => t.clone(),
+            (None, Some(_)) => {
+                let hm = b.hostmaster.clone().unwrap_or_else(|| format!("hostmaster.{name}"));
+                let mut t = format!("$TTL 3600\n@ IN SOA {} {} 1 3600 900 1209600 300\n", b.ns[0], hm);
+                for ns in &b.ns {
+                    t.push_str(&format!("@ IN NS {ns}\n"));
+                }
+                t
+            }
+            _ => return error(StatusCode::BAD_REQUEST, "provide zone_file or ns"),
+        };
+        let records = match dns_core::zonefile::parse_str(&text, &name, None) {
+            Ok(r) => r,
+            Err(e) => return error(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string()),
+        };
+        if let Err(e) = dns_authoritative::Zone::from_records(&name, records) {
+            return error(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string());
+        }
+        Some(text)
+    };
+    // Reject malformed overlays before writing a generated Primary zone file;
+    // otherwise a failed request could leave an orphan that blocks retry.
     let mut o = match rt.cfg.load_overlay() {
         Ok(o) => o,
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
+    let old = o.clone();
+    let file = if let Some(text) = &text {
+        let file = rt.cfg.data_dir().join("zones").join("primary").join(format!("{}zone", name.to_ascii()));
+        if file.exists() {
+            return error(StatusCode::CONFLICT, "an unmanaged zone file already exists at the generated path");
+        }
+        if let Err(e) = dns_core::zonefile::atomic_write(&file, text.as_bytes()) {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+        Some(file)
+    } else {
+        None // EasyDNS chooses its standard secondary snapshot path.
+    };
     o.zones.push(ZoneConfig {
         source: None,
         name: name.to_string(),
-        zone_type: ZoneType::Primary,
-        file: Some(file),
+        zone_type: kind,
+        file: file.clone(),
         transfer_acl: b.transfer_acl,
         transfer_tsig_key: None,
         notify: b.notify,
         notify_tsig_key: None,
-        primaries: Vec::new(),
-        transfer: Default::default(),
-        allow_notify: Vec::new(),
+        primaries: b.primaries,
+        transfer: b.transfer.unwrap_or_default(),
+        allow_notify: b.allow_notify,
         update_keys: Vec::new(),
         update_acl: Vec::new(),
         update_policy: Vec::new(),
@@ -259,21 +336,137 @@ pub async fn zone_create(State(st): St, Extension(c): Extension<Caller>, Json(b)
         catalog: None,
         catalog_member: None,
     });
-    if let Err(r) = persist_overlay(&rt.cfg, &o) {
-        return r;
-    }
-    match reload(&st) {
+    match commit_overlay(&st, &rt.cfg, &old, &o) {
         Ok(_) => {
-            audit(&st, &c, "zone-create", &name.to_string(), "ok", "");
-            (StatusCode::CREATED, Json(json!({ "name": name.to_string() }))).into_response()
+            audit(&st, &c, "zone-create", &name.to_string(), "ok", &format!("{kind:?}"));
+            (StatusCode::CREATED, Json(json!({ "name": name.to_string(), "kind": kind }))).into_response()
         }
         Err(r) => {
-            o.zones.retain(|z| z.name != name.to_string());
-            let _ = persist_overlay(&rt.cfg, &o);
-            audit(&st, &c, "zone-create", &name.to_string(), "failed", "");
+            // The overlay is rolled back; remove only the file created by this request.
+            if let Some(path) = &file { let _ = std::fs::remove_file(path); }
+            audit(&st, &c, "zone-create", &name.to_string(), "failed", "reload rejected configuration");
             r
         }
     }
+}
+
+#[derive(Deserialize)]
+pub struct ZoneSettings {
+    transfer_acl: Option<Vec<String>>,
+    notify: Option<Vec<SocketAddr>>,
+    primaries: Option<Vec<SocketAddr>>,
+    allow_notify: Option<Vec<String>>,
+    views: Option<Vec<String>>,
+    transfer_tsig_key: Option<String>,
+    notify_tsig_key: Option<String>,
+    // Secondary fetch settings (including the outgoing transfer TSIG key).
+    transfer: Option<dns_config::TransferClientConfig>,
+    // Primary IXFR history depth and authenticated RFC 2136 updates.
+    journal_size: Option<usize>,
+    update_keys: Option<Vec<String>>,
+    update_acl: Option<Vec<String>>,
+}
+
+/// Update an API-created zone's configuration without exposing arbitrary files
+/// or allowing the panel to silently overwrite config-file-owned zones.
+pub async fn zone_settings(
+    State(st): St,
+    Extension(c): Extension<Caller>,
+    Path(zone): Path<String>,
+    h: HeaderMap,
+    Json(b): Json<ZoneSettings>,
+) -> Response {
+    let _guard = overlay_guard();
+    let e = match zone_entry(&st, &zone) {
+        Ok(e) => e,
+        Err(r) => return r,
+    };
+    if e.config.source.is_some() {
+        return error(StatusCode::CONFLICT, "zone is configuration-file-owned; edit its source file");
+    }
+    let rt = st.server.shared.rt();
+    let mut o = match rt.cfg.load_overlay() {
+        Ok(o) => o,
+        Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    };
+    let old = o.clone();
+    let Some(z) = api_zone(&mut o, &e.name) else {
+        return error(StatusCode::CONFLICT, "zone is configuration-file-owned; edit its source file");
+    };
+    // Older clients may omit If-Match, but the web editor always sends it.
+    if let Some(candidate) = h.get(header::IF_MATCH) {
+        let requested = match candidate.to_str() {
+            Ok(s) => s.trim(),
+            Err(_) => return error(StatusCode::BAD_REQUEST, "invalid If-Match header"),
+        };
+        if requested != settings_etag(z) {
+            return error(StatusCode::PRECONDITION_FAILED, "zone settings changed; reload settings before editing");
+        }
+    }
+    if let Some(v) = b.transfer_acl { z.transfer_acl = v; }
+    if let Some(v) = b.notify {
+        if z.zone_type != ZoneType::Primary { return error(StatusCode::BAD_REQUEST, "NOTIFY targets require a primary zone"); }
+        z.notify = v;
+    }
+    if let Some(v) = b.primaries {
+        if z.zone_type != ZoneType::Secondary || v.is_empty() { return error(StatusCode::BAD_REQUEST, "secondary must have at least one primary"); }
+        z.primaries = v;
+    }
+    if let Some(v) = b.allow_notify { z.allow_notify = v; }
+    if let Some(v) = b.views { z.views = v; }
+    if let Some(v) = b.transfer_tsig_key { z.transfer_tsig_key = if v.is_empty() { None } else { Some(v) }; }
+    if let Some(v) = b.notify_tsig_key { z.notify_tsig_key = if v.is_empty() { None } else { Some(v) }; }
+    if let Some(v) = b.transfer {
+        if z.zone_type != ZoneType::Secondary {
+            return error(StatusCode::BAD_REQUEST, "outgoing transfer client settings require a secondary zone");
+        }
+        if v.timeout.is_zero() || v.max_records == 0 || v.max_records > 10_000_000 {
+            return error(StatusCode::BAD_REQUEST, "transfer timeout and max_records must be positive (max_records <= 10000000)");
+        }
+        z.transfer = v;
+    }
+    if let Some(v) = b.journal_size {
+        if z.zone_type != ZoneType::Primary || v > 100_000 {
+            return error(StatusCode::BAD_REQUEST, "journal_size requires a primary zone and must be <= 100000");
+        }
+        z.journal_size = v;
+    }
+    if let Some(v) = b.update_keys {
+        if z.zone_type != ZoneType::Primary {
+            return error(StatusCode::BAD_REQUEST, "RFC 2136 update keys require a primary zone");
+        }
+        z.update_keys = v;
+    }
+    if let Some(v) = b.update_acl {
+        if z.zone_type != ZoneType::Primary {
+            return error(StatusCode::BAD_REQUEST, "RFC 2136 update ACL requires a primary zone");
+        }
+        z.update_acl = v;
+    }
+    // Do not accidentally enable unsigned RFC 2136 through this REST surface.
+    // Config-file users can still intentionally configure that advanced model.
+    if !z.update_acl.is_empty() && z.update_keys.is_empty() && z.update_policy.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "update_acl requires update_keys or update_policy; unsigned dynamic updates are not enabled by API");
+    }
+    match commit_overlay(&st, &rt.cfg, &old, &o) {
+        Ok(()) => {
+            audit(&st, &c, "zone-settings", &e.name.to_string(), "ok", "");
+            ok(json!({ "name": e.name.to_string(), "updated": true }))
+        }
+        Err(r) => r,
+    }
+}
+
+/// Export the current validated zone snapshot, not an arbitrary filesystem path
+/// or the original source file (which may contain private comments/includes).
+pub async fn zone_file(State(st): St, Path(zone): Path<String>) -> Response {
+    let e = match zone_entry(&st, &zone) {
+        Ok(e) => e,
+        Err(r) => return r,
+    };
+    let Some(cur) = e.current() else { return error(StatusCode::SERVICE_UNAVAILABLE, "zone not loaded or expired") };
+    let zone_file = dns_core::zonefile::emit(&e.name, &cur.all_records());
+    ([(header::ETAG, etag(cur.serial()))], Json(json!({ "zone_file": zone_file, "serial": cur.serial() }))).into_response()
 }
 
 #[derive(Deserialize)]
@@ -317,6 +510,7 @@ pub async fn zone_replace(
 }
 
 pub async fn zone_delete(State(st): St, Extension(c): Extension<Caller>, Path(zone): Path<String>) -> Response {
+    let _guard = overlay_guard();
     let e = match zone_entry(&st, &zone) {
         Ok(e) => e,
         Err(r) => return r,
@@ -326,16 +520,32 @@ pub async fn zone_delete(State(st): St, Extension(c): Extension<Caller>, Path(zo
         Ok(o) => o,
         Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     };
+    let old = o.clone();
+    let primary_file = old.zones.iter()
+        .find(|z| dns_core::names::parse_name(&z.name).ok().as_ref() == Some(&e.name))
+        .and_then(|z| z.file.clone());
     let before = o.zones.len();
     o.zones.retain(|z| dns_core::names::parse_name(&z.name).ok().as_ref() != Some(&e.name));
     if o.zones.len() == before {
         return error(StatusCode::CONFLICT, "zone is defined in the configuration file; remove it there");
     }
-    if let Err(r) = persist_overlay(&rt.cfg, &o) {
-        return r;
-    }
-    match reload(&st) {
-        Ok(_) => {
+    match commit_overlay(&st, &rt.cfg, &old, &o) {
+        Ok(()) => {
+            // Archive generated content only after the overlay has been removed
+            // successfully. A fresh API create with this name can now succeed
+            // without overwriting an unmanaged or previously deleted zone file.
+            let expected = rt.cfg.data_dir().join("zones").join("primary")
+                .join(format!("{}zone", e.name.to_ascii()));
+            if primary_file.as_ref() == Some(&expected) && expected.is_file() {
+                let backup_dir = rt.cfg.data_dir().join("zones").join("deleted");
+                let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default().as_nanos();
+                let backup = backup_dir.join(format!("{}{}.zone", e.name.to_ascii(), nonce));
+                if std::fs::create_dir_all(&backup_dir).is_err() || std::fs::rename(&expected, &backup).is_err() {
+                    audit(&st, &c, "zone-delete", &e.name.to_string(), "warning", "zone removed; generated file could not be archived");
+                    return ok(json!({"deleted": true, "warning": "generated file could not be archived; remove the orphan file before recreating the zone"}));
+                }
+            }
             audit(&st, &c, "zone-delete", &e.name.to_string(), "ok", "");
             StatusCode::NO_CONTENT.into_response()
         }
@@ -403,6 +613,19 @@ fn build_record(zone: &Name, b: &RecordBody) -> Result<Record, Response> {
 
 fn find_record(e: &ZoneEntry, id: &str) -> Option<Record> {
     e.current()?.all_records().into_iter().find(|r| record_id(r) == id && r.record_type() != RecordType::SOA)
+}
+
+/// Read a single non-SOA record and its current serial guard.
+pub async fn record_show(State(st): St, Path((zone, id)): Path<(String, String)>) -> Response {
+    let e = match zone_entry(&st, &zone) {
+        Ok(e) => e,
+        Err(r) => return r,
+    };
+    let Some(cur) = e.current() else { return error(StatusCode::SERVICE_UNAVAILABLE, "zone not loaded or expired") };
+    match cur.all_records().into_iter().find(|r| record_id(r) == id) {
+        Some(rec) => ([(header::ETAG, etag(cur.serial()))], Json(record_json(&rec))).into_response(),
+        None => error(StatusCode::NOT_FOUND, "record not found"),
+    }
 }
 
 async fn change(
@@ -554,16 +777,40 @@ pub async fn cache_clear(State(st): St, Extension(c): Extension<Caller>, Query(q
     ok(json!({ "removed": removed }))
 }
 
+fn upstream_id(address: &str) -> String {
+    crate::hash_token(address)[..16].to_string()
+}
+
 pub async fn upstreams_list(State(st): St) -> Response {
     let rt = st.server.shared.rt();
+    let overlay = rt.cfg.load_overlay().unwrap_or_default();
     let mut groups = Vec::new();
     if let Some(p) = &rt.router.default_pool {
-        groups.push(json!({ "group": "default", "strategy": p.strategy, "servers": p.stats().into_iter().map(|(a, s)| json!({"address": a, "stats": s})).collect::<Vec<_>>() }));
+        groups.push(json!({ "group": "default", "strategy": p.strategy,
+            "servers": p.stats().into_iter().map(|(a, s)| {
+                let editable = overlay.upstreams.contains(&a);
+                json!({"id": upstream_id(&a), "address": a, "stats": s, "editable": editable})
+            }).collect::<Vec<_>>() }));
     }
     for r in &rt.router.rules {
-        groups.push(json!({ "group": r.suffix.to_string(), "strategy": r.pool.strategy, "servers": r.pool.stats().into_iter().map(|(a, s)| json!({"address": a, "stats": s})).collect::<Vec<_>>() }));
+        // Forward-zone and view-specific upstreams are not API-owned.
+        groups.push(json!({ "group": r.suffix.to_string(), "strategy": r.pool.strategy, "servers": r.pool.stats().into_iter().map(|(a,s)|
+            json!({"id": upstream_id(&a), "address": a, "stats": s, "editable": false})).collect::<Vec<_>>() }));
     }
-    ok(json!({ "items": groups }))
+    // If resolution.default is not a forwarding mode there is no active
+    // default pool. Overlay-owned entries must still be discoverable and
+    // editable through the panel rather than disappearing from GET /upstreams.
+    let in_pool: std::collections::BTreeSet<String> = rt.router.default_pool.as_ref()
+        .map(|p| p.stats().into_iter().map(|(a, _)| a).collect())
+        .unwrap_or_default();
+    let dormant: Vec<Value> = overlay.upstreams.iter().filter(|a| !in_pool.contains(*a)).map(|a|
+        json!({"id": upstream_id(a), "address": a, "editable": true,
+            "stats": {"healthy": false, "queries": 0, "failures": 0}})
+    ).collect();
+    if !dormant.is_empty() {
+        groups.push(json!({"group": "API overlay (not in active default pool)", "strategy": "inactive", "servers": dormant}));
+    }
+    ok(json!({ "items": groups, "api_managed": overlay.upstreams }))
 }
 
 #[derive(Deserialize)]
@@ -575,21 +822,73 @@ pub async fn upstreams_add(State(st): St, Extension(c): Extension<Caller>, Json(
     if let Err(e) = dns_config::upstream::UpstreamAddr::parse(&b.address) {
         return error(StatusCode::BAD_REQUEST, &e);
     }
+    let _guard = overlay_guard();
     let rt = st.server.shared.rt();
     let mut o = match rt.cfg.load_overlay() {
         Ok(o) => o,
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
-    if !o.upstreams.contains(&b.address) {
-        o.upstreams.push(b.address.clone());
+    if rt.cfg.upstreams.servers.contains(&b.address) {
+        return error(StatusCode::CONFLICT, "upstream already exists");
     }
-    if let Err(r) = persist_overlay(&rt.cfg, &o) {
-        return r;
-    }
-    match reload(&st) {
-        Ok(_) => {
+    let old = o.clone();
+    o.upstreams.push(b.address.clone());
+    match commit_overlay(&st, &rt.cfg, &old, &o) {
+        Ok(()) => {
             audit(&st, &c, "upstream-add", &b.address, "ok", "");
-            (StatusCode::CREATED, Json(json!({ "address": b.address }))).into_response()
+            (StatusCode::CREATED, Json(json!({ "address": b.address, "id": upstream_id(&b.address) }))).into_response()
+        }
+        Err(r) => r,
+    }
+}
+
+/// The resource ID is a hash, not the transport URI: HTTPS upstream URLs can
+/// contain slashes and are unsafe to use as an HTTP route segment.
+pub async fn upstreams_update(
+    State(st): St, Extension(c): Extension<Caller>, Path(id): Path<String>, Json(b): Json<NewUpstream>,
+) -> Response {
+    if let Err(e) = dns_config::upstream::UpstreamAddr::parse(&b.address) {
+        return error(StatusCode::BAD_REQUEST, &e);
+    }
+    let _guard = overlay_guard();
+    let rt = st.server.shared.rt();
+    let mut o = match rt.cfg.load_overlay() {
+        Ok(o) => o,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let Some(index) = o.upstreams.iter().position(|u| upstream_id(u) == id) else {
+        return error(StatusCode::NOT_FOUND, "API-managed upstream not found");
+    };
+    if rt.cfg.upstreams.servers.contains(&b.address) && o.upstreams[index] != b.address {
+        return error(StatusCode::CONFLICT, "upstream address already exists");
+    }
+    let old = o.clone();
+    let previous = std::mem::replace(&mut o.upstreams[index], b.address.clone());
+    match commit_overlay(&st, &rt.cfg, &old, &o) {
+        Ok(()) => {
+            audit(&st, &c, "upstream-update", &previous, "ok", &b.address);
+            ok(json!({ "address": b.address, "id": upstream_id(&b.address) }))
+        }
+        Err(r) => r,
+    }
+}
+
+pub async fn upstreams_delete(State(st): St, Extension(c): Extension<Caller>, Path(id): Path<String>) -> Response {
+    let _guard = overlay_guard();
+    let rt = st.server.shared.rt();
+    let mut o = match rt.cfg.load_overlay() {
+        Ok(o) => o,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let Some(index) = o.upstreams.iter().position(|u| upstream_id(u) == id) else {
+        return error(StatusCode::NOT_FOUND, "API-managed upstream not found");
+    };
+    let old = o.clone();
+    let address = o.upstreams.remove(index);
+    match commit_overlay(&st, &rt.cfg, &old, &o) {
+        Ok(()) => {
+            audit(&st, &c, "upstream-delete", &address, "ok", "");
+            StatusCode::NO_CONTENT.into_response()
         }
         Err(r) => r,
     }
@@ -597,7 +896,14 @@ pub async fn upstreams_add(State(st): St, Extension(c): Extension<Caller>, Json(
 
 pub async fn policies_get(State(st): St) -> Response {
     let cfg = st.server.shared.rt().cfg.clone();
+    let overlay = match cfg.load_overlay() {
+        Ok(o) => o,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
     ok(json!({
+        "api_managed_acls": overlay.acls.keys().collect::<Vec<_>>(),
+        "api_managed_views": overlay.views.iter().map(|v| &v.name).collect::<Vec<_>>(),
+        "rate_limit_overridden": overlay.rate_limit.is_some(),
         "recursion_allowed_clients": cfg.recursion.allowed_clients,
         "acls": cfg.acls,
         "views": cfg.resolution.views,
@@ -614,24 +920,173 @@ pub struct PolicyPut {
 }
 
 pub async fn policies_put(State(st): St, Extension(c): Extension<Caller>, Json(b): Json<PolicyPut>) -> Response {
+    // Guard is dropped before awaiting the read response.
+    let committed = {
+        let _guard = overlay_guard();
+        let rt = st.server.shared.rt();
+        let mut o = match rt.cfg.load_overlay() {
+            Ok(o) => o,
+            Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        };
+        let old = o.clone();
+        if b.allowlist.is_some() {
+            o.allowlist = b.allowlist;
+        }
+        if b.block_action.is_some() {
+            o.block_action = b.block_action;
+        }
+        commit_overlay(&st, &rt.cfg, &old, &o)
+    };
+    match committed {
+        Ok(()) => {
+            audit(&st, &c, "policy-update", "policy", "ok", "");
+            policies_get(State(st)).await
+        }
+        Err(r) => r,
+    }
+}
+
+fn valid_resource_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 63 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[derive(Deserialize)]
+pub struct ACLBody {
+    clients: Vec<String>,
+}
+
+pub async fn acl_put(State(st): St, Extension(c): Extension<Caller>, Path(name): Path<String>, Json(b): Json<ACLBody>) -> Response {
+    if !valid_resource_name(&name) {
+        return error(StatusCode::BAD_REQUEST, "invalid ACL name");
+    }
+    let _guard = overlay_guard();
     let rt = st.server.shared.rt();
     let mut o = match rt.cfg.load_overlay() {
         Ok(o) => o,
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
-    if b.allowlist.is_some() {
-        o.allowlist = b.allowlist;
+    if rt.cfg.acls.contains_key(&name) && !o.acls.contains_key(&name) {
+        return error(StatusCode::CONFLICT, "ACL is defined in a configuration file");
     }
-    if b.block_action.is_some() {
-        o.block_action = b.block_action;
+    let old = o.clone();
+    let created = !o.acls.contains_key(&name);
+    o.acls.insert(name.clone(), b.clients);
+    match commit_overlay(&st, &rt.cfg, &old, &o) {
+        Ok(()) => {
+            audit(&st, &c, "acl-save", &name, "ok", "");
+            (if created { StatusCode::CREATED } else { StatusCode::OK }, Json(json!({"name": name}))).into_response()
+        }
+        Err(r) => r,
     }
-    if let Err(r) = persist_overlay(&rt.cfg, &o) {
-        return r;
+}
+
+pub async fn acl_delete(State(st): St, Extension(c): Extension<Caller>, Path(name): Path<String>) -> Response {
+    let _guard = overlay_guard();
+    let rt = st.server.shared.rt();
+    let mut o = match rt.cfg.load_overlay() {
+        Ok(o) => o,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let old = o.clone();
+    if o.acls.remove(&name).is_none() {
+        return error(StatusCode::CONFLICT, "only API-managed ACLs can be deleted");
     }
-    match reload(&st) {
-        Ok(_) => {
-            audit(&st, &c, "policy-update", "policy", "ok", "");
-            policies_get(State(st)).await
+    match commit_overlay(&st, &rt.cfg, &old, &o) {
+        Ok(()) => {
+            audit(&st, &c, "acl-delete", &name, "ok", "");
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(r) => r,
+    }
+}
+
+pub async fn view_put(State(st): St, Extension(c): Extension<Caller>, Path(name): Path<String>, Json(b): Json<dns_config::ViewConfig>) -> Response {
+    if !valid_resource_name(&name) || b.name != name {
+        return error(StatusCode::BAD_REQUEST, "view name does not match URL or is invalid");
+    }
+    let _guard = overlay_guard();
+    let rt = st.server.shared.rt();
+    let mut o = match rt.cfg.load_overlay() {
+        Ok(o) => o,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    if rt.cfg.resolution.views.iter().any(|v| v.name == name) && !o.views.iter().any(|v| v.name == name) {
+        return error(StatusCode::CONFLICT, "view is defined in a configuration file");
+    }
+    let old = o.clone();
+    let mut created = true;
+    if let Some(v) = o.views.iter_mut().find(|v| v.name == name) {
+        *v = b;
+        created = false;
+    } else {
+        o.views.push(b);
+    }
+    match commit_overlay(&st, &rt.cfg, &old, &o) {
+        Ok(()) => {
+            audit(&st, &c, "view-save", &name, "ok", "");
+            (if created { StatusCode::CREATED } else { StatusCode::OK }, Json(json!({"name": name}))).into_response()
+        }
+        Err(r) => r,
+    }
+}
+
+pub async fn view_delete(State(st): St, Extension(c): Extension<Caller>, Path(name): Path<String>) -> Response {
+    let _guard = overlay_guard();
+    let rt = st.server.shared.rt();
+    let mut o = match rt.cfg.load_overlay() {
+        Ok(o) => o,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let old = o.clone();
+    let before = o.views.len();
+    o.views.retain(|v| v.name != name);
+    if o.views.len() == before {
+        return error(StatusCode::CONFLICT, "only API-managed views can be deleted");
+    }
+    match commit_overlay(&st, &rt.cfg, &old, &o) {
+        Ok(()) => {
+            audit(&st, &c, "view-delete", &name, "ok", "");
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(r) => r,
+    }
+}
+
+/// Full replacement is deliberate: partial updates to nested RRL options would
+/// silently discard configuration the operator did not intend to change.
+pub async fn rate_limit_put(
+    State(st): St, Extension(c): Extension<Caller>, Json(b): Json<dns_config::RateLimitConfig>,
+) -> Response {
+    let _guard = overlay_guard();
+    let rt = st.server.shared.rt();
+    let mut o = match rt.cfg.load_overlay() {
+        Ok(o) => o,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let old = o.clone();
+    o.rate_limit = Some(b);
+    match commit_overlay(&st, &rt.cfg, &old, &o) {
+        Ok(()) => {
+            audit(&st, &c, "rate-limit-update", "rate_limit", "ok", "");
+            ok(json!({"updated": true}))
+        }
+        Err(r) => r,
+    }
+}
+
+pub async fn rate_limit_delete(State(st): St, Extension(c): Extension<Caller>) -> Response {
+    let _guard = overlay_guard();
+    let rt = st.server.shared.rt();
+    let mut o = match rt.cfg.load_overlay() {
+        Ok(o) => o,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let old = o.clone();
+    o.rate_limit = None;
+    match commit_overlay(&st, &rt.cfg, &old, &o) {
+        Ok(()) => {
+            audit(&st, &c, "rate-limit-reset", "rate_limit", "ok", "");
+            StatusCode::NO_CONTENT.into_response()
         }
         Err(r) => r,
     }
@@ -657,36 +1112,129 @@ pub struct NewRule {
 }
 
 pub async fn blocklists_add(State(st): St, Extension(c): Extension<Caller>, Json(b): Json<NewRule>) -> Response {
-    let rt = st.server.shared.rt();
     let rule = b.rule.trim().to_string();
-    if rule.is_empty() || rule.contains('\n') {
-        return error(StatusCode::BAD_REQUEST, "invalid rule");
-    }
-    let mut test = dns_policy::BlockPolicy::default();
-    if let Err(e) = test.add_rule("api", &rule) {
-        return error(StatusCode::BAD_REQUEST, &e);
-    }
+    if let Err(r) = valid_rule(&rule) { return r; }
+    let _guard = overlay_guard();
+    let rt = st.server.shared.rt();
     let mut o = match rt.cfg.load_overlay() {
         Ok(o) => o,
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
-    if !o.block_rules.contains(&rule) {
-        o.block_rules.push(rule.clone());
+    if o.block_rules.contains(&rule) {
+        return error(StatusCode::CONFLICT, "rule already exists");
     }
-    let file = rt.cfg.data_dir().join("blocklists").join("api.txt");
-    if let Err(e) = dns_core::zonefile::atomic_write(&file, (o.block_rules.join("\n") + "\n").as_bytes()) {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
-    if let Err(r) = persist_overlay(&rt.cfg, &o) {
-        return r;
-    }
-    match reload(&st) {
-        Ok(_) => {
+    let old = o.clone();
+    o.block_rules.push(rule.clone());
+    match save_block_rules(&st, &rt.cfg, &old, &o) {
+        Ok(()) => {
             audit(&st, &c, "blocklist-add", &rule, "ok", "");
-            (StatusCode::CREATED, Json(json!({ "rule": rule }))).into_response()
+            (StatusCode::CREATED, Json(json!({"rule": rule, "id": block_rule_id(&rule)}))).into_response()
         }
         Err(r) => r,
     }
+}
+
+fn block_rule_id(rule: &str) -> String {
+    crate::hash_token(rule)[..16].to_string()
+}
+
+/// Only rules created by this API are browseable/mutable; imported feeds remain
+/// read-only. Expose opaque IDs to keep arbitrary rule syntax out of URL paths.
+pub async fn block_rules_list(State(st): St) -> Response {
+    match st.server.shared.rt().cfg.load_overlay() {
+        Ok(o) => ok(json!({"items": o.block_rules.iter().map(|r|
+            json!({"id": block_rule_id(r), "rule": r})).collect::<Vec<_>>() })),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+fn save_block_rules(st: &ApiState, cfg: &Config, old: &ApiOverlay, new: &ApiOverlay) -> Result<(), Response> {
+    let file = cfg.data_dir().join("blocklists").join("api.txt");
+    let content = |rules: &[String]| if rules.is_empty() { String::new() } else { rules.join("\n") + "\n" };
+    dns_core::zonefile::atomic_write(&file, content(&new.block_rules).as_bytes())
+        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    if let Err(r) = commit_overlay(st, cfg, old, new) {
+        let _ = dns_core::zonefile::atomic_write(&file, content(&old.block_rules).as_bytes());
+        return Err(r);
+    }
+    Ok(())
+}
+
+fn valid_rule(rule: &str) -> Result<(), Response> {
+    if rule.trim().is_empty() || rule.contains('\n') || rule.contains('\r') || rule.len() > 4096 {
+        return Err(error(StatusCode::BAD_REQUEST, "invalid block rule"));
+    }
+    let mut policy = dns_policy::BlockPolicy::default();
+    policy.add_rule("api", rule).map_err(|e| error(StatusCode::BAD_REQUEST, &e))
+}
+
+pub async fn block_rule_update(
+    State(st): St, Extension(c): Extension<Caller>, Path(id): Path<String>, Json(b): Json<NewRule>,
+) -> Response {
+    let rule = b.rule.trim().to_string();
+    if let Err(r) = valid_rule(&rule) { return r; }
+    let _guard = overlay_guard();
+    let rt = st.server.shared.rt();
+    let mut o = match rt.cfg.load_overlay() {
+        Ok(o) => o,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let Some(index) = o.block_rules.iter().position(|r| block_rule_id(r) == id) else {
+        return error(StatusCode::NOT_FOUND, "API-managed rule not found");
+    };
+    if o.block_rules.iter().enumerate().any(|(i, r)| i != index && r == &rule) {
+        return error(StatusCode::CONFLICT, "rule already exists");
+    }
+    let old = o.clone();
+    o.block_rules[index] = rule.clone();
+    match save_block_rules(&st, &rt.cfg, &old, &o) {
+        Ok(()) => {
+            audit(&st, &c, "blocklist-rule-update", &id, "ok", &rule);
+            ok(json!({"id": block_rule_id(&rule), "rule": rule}))
+        }
+        Err(r) => r,
+    }
+}
+
+pub async fn block_rule_delete(State(st): St, Extension(c): Extension<Caller>, Path(id): Path<String>) -> Response {
+    let _guard = overlay_guard();
+    let rt = st.server.shared.rt();
+    let mut o = match rt.cfg.load_overlay() {
+        Ok(o) => o,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let Some(index) = o.block_rules.iter().position(|r| block_rule_id(r) == id) else {
+        return error(StatusCode::NOT_FOUND, "API-managed rule not found");
+    };
+    let old = o.clone();
+    let rule = o.block_rules.remove(index);
+    match save_block_rules(&st, &rt.cfg, &old, &o) {
+        Ok(()) => {
+            audit(&st, &c, "blocklist-rule-delete", &id, "ok", &rule);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(r) => r,
+    }
+}
+
+/// Perform an offline preflight of the on-disk configuration and API overlay.
+/// No listeners are rebound, no DNS zone is modified and no reload is applied.
+/// A valid result is a schema/configuration check, not a guarantee of runtime
+/// reload success (e.g. unavailable certificates or failing network operations).
+pub async fn config_check(State(st): St) -> Response {
+    let Some(path) = st.server.shared.config_path.as_ref() else {
+        return ok(json!({"valid": false, "errors": 1, "warnings": 0,
+            "issues": [{"severity": "error", "path": "config", "message": "server started without a configuration file"}]}));
+    };
+    let cfg = match Config::load_with(path, &st.server.shared.overrides) {
+        Ok(cfg) => cfg,
+        Err(e) => return ok(json!({"valid": false, "errors": 1, "warnings": 0,
+            "issues": [{"severity": "error", "path": "config", "message": e.to_string()}]})),
+    };
+    let issues = cfg.validate();
+    let errors = issues.iter().filter(|issue| issue.is_error()).count();
+    let warnings = issues.len() - errors;
+    ok(json!({ "valid": errors == 0, "errors": errors, "warnings": warnings, "issues": issues }))
 }
 
 pub async fn config_reload(State(st): St, Extension(c): Extension<Caller>) -> Response {
@@ -758,17 +1306,26 @@ pub async fn openapi() -> Response {
     let eps: &[(&str, &[&str], &str)] = &[
         ("/status", &["get"], "Service and role status"),
         ("/stats", &["get"], "Counters and statistics"),
-        ("/zones", &["get", "post"], "List / create zones"),
+        ("/zones", &["get", "post"], "List / create primary or secondary zones"),
         ("/zones/{zone}", &["get", "put", "delete"], "Zone details / replace contents / delete API-created zone"),
+        ("/zones/{zone}/file", &["get"], "Export current zone snapshot as text"),
+        ("/zones/{zone}/settings", &["put"], "Update API-created zone transfer, authenticated DDNS, journal and view settings"),
         ("/zones/{zone}/records", &["get", "post"], "List (paginated, filter by name/type) / add records"),
-        ("/zones/{zone}/records/{id}", &["put", "delete"], "Replace / delete a record (If-Match supported)"),
+        ("/zones/{zone}/records/{id}", &["get", "put", "delete"], "Read / replace / delete one record (If-Match supported)"),
         ("/zones/{zone}/notify", &["post"], "Send NOTIFY to secondaries"),
         ("/zones/{zone}/sync", &["post"], "Refresh a secondary zone now"),
         ("/zones/{zone}/transfers", &["get"], "Transfer history"),
         ("/cache", &["get", "delete"], "Cache statistics / flush (optionally ?domain=)"),
         ("/upstreams", &["get", "post"], "Upstream status / add an upstream"),
+        ("/upstreams/{id}", &["put", "delete"], "Edit or delete an API-managed upstream by opaque ID"),
         ("/policies", &["get", "put"], "ACLs, views, rate limits, allowlist / block action"),
+        ("/policies/acls/{name}", &["put", "delete"], "Create, update or remove an API-managed ACL"),
+        ("/policies/views/{name}", &["put", "delete"], "Create, update or remove an API-managed view"),
+        ("/policies/rate-limit", &["put", "delete"], "Override rate limiting / restore file config"),
         ("/blocklists", &["get", "post"], "Block lists / add a rule"),
+        ("/blocklists/rules", &["get"], "List API-managed block rules"),
+        ("/blocklists/rules/{id}", &["put", "delete"], "Edit / delete API-managed block rule"),
+        ("/config/check", &["get"], "Read-only configuration preflight (no reload)"),
         ("/config/reload", &["post"], "Hot reload with rollback"),
         ("/audit", &["get"], "Audit log tail"),
         ("/query", &["get"], "Resolve through this server"),

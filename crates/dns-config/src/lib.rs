@@ -917,6 +917,12 @@ pub struct ApiOverlay {
     pub allowlist: Option<Vec<String>>,
     pub block_action: Option<BlockAction>,
     pub block_rules: Vec<String>,
+    /// API-owned named ACLs. File-owned definitions cannot be overwritten by REST.
+    pub acls: std::collections::BTreeMap<String, Vec<String>>,
+    /// API-owned views, appended after file-defined views (ordering is significant).
+    pub views: Vec<ViewConfig>,
+    /// Optional complete rate-limit override; DELETE restores file configuration.
+    pub rate_limit: Option<RateLimitConfig>,
 }
 
 /// CLI-level overrides (highest precedence).
@@ -1047,7 +1053,14 @@ impl Config {
     /// Load the API overlay (empty when absent).
     pub fn load_overlay(&self) -> Result<ApiOverlay, ConfigError> {
         let p = self.overlay_path();
-        let Ok(text) = std::fs::read_to_string(&p) else { return Ok(ApiOverlay::default()) };
+        // Only a missing overlay means an empty API configuration. Permission,
+        // disk and encoding errors must not be interpreted as an empty overlay:
+        // doing so could erase API-managed resources on the next write.
+        let text = match std::fs::read_to_string(&p) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ApiOverlay::default()),
+            Err(e) => return Err(ConfigError::Io { file: p.display().to_string(), message: e.to_string() }),
+        };
         serde_norway::from_str(&text).map_err(|e| ConfigError::Parse {
             file: p.display().to_string(),
             line: e.location().map(|l| l.line()),
@@ -1067,6 +1080,20 @@ impl Config {
             if !self.upstreams.servers.contains(&u) {
                 self.upstreams.servers.push(u);
             }
+        }
+        // Preserve the separation between file-owned and API-owned resources.
+        for (name, clients) in o.acls {
+            if !self.acls.contains_key(&name) {
+                self.acls.insert(name, clients);
+            }
+        }
+        for view in o.views {
+            if !self.resolution.views.iter().any(|v| v.name == view.name) {
+                self.resolution.views.push(view);
+            }
+        }
+        if let Some(rate) = o.rate_limit {
+            self.rate_limit = rate;
         }
         if let Some(a) = o.allowlist {
             self.policy.allowlist = a;
@@ -1294,6 +1321,22 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn overlay_io_errors_must_not_erase_api_resources() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("easydns-overlay-io-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = dir.clone();
+        // Missing overlay is the only case in which an empty overlay is safe.
+        assert!(cfg.load_overlay().unwrap().zones.is_empty());
+        // Invalid UTF-8 produces ErrorKind::InvalidData and must propagate.
+        std::fs::write(cfg.overlay_path(), [0xffu8, 0xfe]).unwrap();
+        assert!(matches!(cfg.load_overlay(), Err(ConfigError::Io { .. })));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     const SAMPLE: &str = r#"
 server:

@@ -8,11 +8,11 @@ resolver**, a **Forwarder** and any **Hybrid** combination of them - and comes w
 
 > Migration from BIND: [docs/migration-from-bind.md](docs/migration-from-bind.md) - Feature status and gaps: [docs/spec-gaps.md](docs/spec-gaps.md)
 
-## Project status: 0.1.5 
+## Project status: 0.1.6 
 
 All DNS roles listed below are implemented and covered by automated
 tests (unit, integration with real servers on loopback, DNSSEC chains, DoT/DoH/DoQ/DoH3,
-The 0.1.5 source hotfix adds regressions and an independent BIND9 validation script that must be run before deployment.
+0.1.6 adds API-owned Secondary zones and endpoint coverage for zone settings, upstreams, policy ACLs/views/rate limits and block rules. The updated 0.1.6 sources additionally expose read-only configuration preflight, transfer/DDNS/IXFR options and settings ETags, with fail-safe overlay I/O handling. See [REST API](docs/api.md). Run Rust and DNSSEC regressions on your target platform before deployment.
 
 ## Features
 

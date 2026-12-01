@@ -20,21 +20,30 @@ Errors: `{"error": {"status": 403, "message": "..."}}`. Machine-readable descrip
 `GET /api/v1/openapi.json`.
 
 | Method | Endpoint | Notes |
-|---|---|---|
+| --- | --- | --- |
 | GET | `/api/v1/health`, `/healthz`, `/readyz` | public |
 | GET | `/api/v1/status` | version, mode, roles, listeners, zone states |
 | GET | `/api/v1/stats` | counters, latency quantiles, cache hit rate |
-| GET/POST | `/api/v1/zones` | list (`?page&per_page&name&kind`) / create primary zone (`zone_file` or `ns` + `hostmaster`) |
-| GET/PUT/DELETE | `/api/v1/zones/{zone}` | details + ETag / replace contents (`zone_file`) / delete API-created zone (409 for config zones) |
+| GET/POST | `/api/v1/zones` | list (`?page&per_page&name&kind`) / create Primary (`zone_file` or `ns` + `hostmaster`) or Secondary (`kind: secondary`, `primaries: ["IP:port"]`) |
+| GET/PUT/DELETE | `/api/v1/zones/{zone}` | details + ETag / replace contents (`zone_file`) / delete API-created zone (409 for config zones; generated primary file archived under `data/zones/deleted/`) |
+| GET | `/api/v1/zones/{zone}/file` | Current loaded RR snapshot (normalized zone text and serial), not original source with comments/includes |
+| PUT | `/api/v1/zones/{zone}/settings` | Update API-owned ACL/NOTIFY/views; Secondary `transfer` (preferred AXFR/IXFR, fallback, timeout, max records, outgoing TSIG key); Primary `journal_size`, `update_keys` and `update_acl`; optional `If-Match` with `settings_etag` from GET zone -> 412 on conflict; 409 for file-owned zone |
 | GET/POST | `/api/v1/zones/{zone}/records` | list (`?name&type&page&per_page`) / add `{name,type,ttl,data}` |
-| PUT/DELETE | `/api/v1/zones/{zone}/records/{id}` | replace / delete; `If-Match: "<serial>"` -> 412 on conflict |
+| GET/PUT/DELETE | `/api/v1/zones/{zone}/records/{id}` | replace / delete; `If-Match: "<serial>"` -> 412 on conflict |
 | POST | `/api/v1/zones/{zone}/notify` | send NOTIFY |
 | POST | `/api/v1/zones/{zone}/sync` | refresh a secondary now |
 | GET | `/api/v1/zones/{zone}/transfers` | transfer history (in/out) |
 | GET/DELETE | `/api/v1/cache` | stats / flush (`?domain=`) |
-| GET/POST | `/api/v1/upstreams` | status / add upstream (persisted, reload) |
-| GET/PUT | `/api/v1/policies` | ACLs, views, rate limit, policy / update allowlist, block action |
-| GET/POST | `/api/v1/blocklists` | lists / add a rule |
+| GET/POST | `/api/v1/upstreams` | pool status and API-managed addresses, each with opaque `id` / add upstream |
+| PUT/DELETE | `/api/v1/upstreams/{id}` | Update or remove only API-managed upstream; returns new ID after update |
+| GET/PUT | `/api/v1/policies` | Read effective ACLs/views/limits and API ownership metadata / update allowlist, block action |
+| PUT/DELETE | `/api/v1/policies/acls/{name}` | Create/update/delete API-owned named ACL (`clients` array) |
+| PUT/DELETE | `/api/v1/policies/views/{name}` | Create/update/delete API-owned split-horizon view (complete ViewConfig JSON) |
+| PUT/DELETE | `/api/v1/policies/rate-limit` | Set complete effective DNS limiter config / restore file-defined config |
+| GET/POST | `/api/v1/blocklists` | effective feeds/counts / add a validated API-owned rule |
+| GET | `/api/v1/blocklists/rules` | List API-owned rules only, each with opaque ID |
+| PUT/DELETE | `/api/v1/blocklists/rules/{id}` | Edit or remove API-owned rule |
+| GET | `/api/v1/config/check` | Read-only disk/overlay configuration validation, no reload; returns `valid`, counts, and issues |
 | POST | `/api/v1/config/reload` | hot reload with rollback |
 | GET | `/api/v1/audit` | audit log tail (`?n=`) |
 | GET | `/api/v1/query?name=&type=` | resolve through this server |
@@ -52,4 +61,30 @@ curl -H "Authorization: Bearer $T" localhost:9953/api/v1/zones
 curl -X POST -H "Authorization: Bearer $T" -H 'Content-Type: application/json' \
      -d '{"name":"www","type":"A","ttl":300,"data":"192.0.2.10"}' \
      localhost:9953/api/v1/zones/example.com/records
+```
+
+## API-owned resources and operator boundaries
+
+`api-overlay.yaml` belongs to EasyDNS and can be changed through authenticated admin REST operations. An absent overlay is treated as empty; any I/O or encoding error aborts mutations instead of erasing the overlay. Zone settings have their own content-hash `settings_etag` independent of the zone serial; clients can pass it in `If-Match` on `PUT .../settings` to avoid lost updates. This is optional for older clients and enforced by the panel. New Primary zones receive generated zone files; new Secondary zones receive transfer settings and populate their records through AXFR/IXFR. Reload validates the full resulting config; a rejected reload restores the previous overlay. All REST mutations are audited; the Go panel adds its own session/CSRF checks and never exposes API tokens.
+
+The API does **not** overwrite definitions from `config.yaml` or included BIND/YAML files. Those definitions retain their existing update procedure. `GET /zones/{zone}/file` exports the **current normalized RR snapshot**, not the original text, comments or `$INCLUDE` structure. ACL/view creation requires valid references; changing a remote Primary's transfer ACL is a separate operation on that installation. TSIG key *names* may be selected for an API-owned zone, while TSIG secret creation, renewal and distribution remain file/secret-manager operations. On Secondary, `transfer.tsig_key` signs outgoing SOA/AXFR/IXFR; on Primary, top-level `transfer_tsig_key` gates incoming transfers. Primary DDNS update ACL via this API is rejected unless a signing key/update policy is configured, preventing accidental unsigned updates. `GET /config/check` runs schema and static validation, not live bind/transfer checks.
+
+Native clustering/election/quorum, multi-server replication orchestration, OS process lifecycle, listener changes requiring restart, DNSSEC key generation/rotation, per-zone QPS and historical query logs are **not claimed** as REST functions in 0.1.6. `GET /audit` is administrative audit, not a DNS query log. Views from the overlay follow file-owned views in match order. API upstream addresses can exist while default resolution is not using a forwarder; those are listed separately as inactive. Upstream/record IDs are opaque and can change after updates.
+
+### Examples
+
+```bash
+# New Secondary zone; Primary must already permit this server to transfer.
+curl -X POST -H "Authorization: Bearer $T" -H 'Content-Type: application/json' \
+  -d '{"name":"copy.example.org","kind":"secondary","primaries":["192.0.2.53:53"]}' \
+  http://127.0.0.1:9953/api/v1/zones
+
+# Change ACL of an API-managed zone.
+curl -X PUT -H "Authorization: Bearer $T" -H 'Content-Type: application/json' \
+  -d '{"transfer_acl":["192.0.2.0/24"]}' \
+  http://127.0.0.1:9953/api/v1/zones/example.org/settings
+
+# Export the active zone snapshot.
+curl -H "Authorization: Bearer $T" \
+  http://127.0.0.1:9953/api/v1/zones/example.org/file
 ```
