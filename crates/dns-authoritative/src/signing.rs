@@ -375,9 +375,7 @@ impl ZoneSigner {
                 }
                 // At a delegation only parent-side NS and DS may be advertised
                 // by NSEC; child-side A/AAAA/MX/TXT are not authoritative here.
-                if cuts.contains(&LowerName::new(n))
-                    && !matches!(RecordType::from(*t), RecordType::NS | RecordType::DS)
-                {
+                if cuts.contains(&LowerName::new(n)) && !matches!(RecordType::from(*t), RecordType::NS | RecordType::DS) {
                     continue;
                 }
                 names.entry(n.clone()).or_default().insert(*t);
@@ -455,9 +453,7 @@ impl ZoneSigner {
             if below_cut(n) {
                 continue;
             }
-            if cuts.contains(&LowerName::new(n))
-                && !matches!(RecordType::from(*t), RecordType::NS | RecordType::DS)
-            {
+            if cuts.contains(&LowerName::new(n)) && !matches!(RecordType::from(*t), RecordType::NS | RecordType::DS) {
                 continue;
             }
             names.entry(n.clone()).or_default().insert(*t);
@@ -628,8 +624,8 @@ ns.secure IN A 192.0.2.54
 
     #[test]
     fn nsec_wildcard_regression_and_delegation_bitmaps() {
-        use dns_core::proto::dnssec::rdata::DNSSECRData;
         use crate::zone::Lookup;
+        use dns_core::proto::dnssec::rdata::DNSSECRData;
 
         let origin = Name::from_ascii("example.test.").unwrap();
         let src = Zone::from_records(&origin, parse_str(DNSSEC_REGRESSION_ZONE, &origin, None).unwrap()).unwrap();
@@ -695,11 +691,7 @@ ns.secure IN A 192.0.2.54
                 dns_core::dnssec::verify_rrset(&rr.name, std::slice::from_ref(rr), &proof_sigs, &keys, &origin, now).unwrap();
             }
         }
-        for (q, typ) in [
-            ("example.test.", RecordType::A),
-            ("txt.example.test.", RecordType::A),
-            ("deep.h.example.test.", RecordType::A),
-        ] {
+        for (q, typ) in [("example.test.", RecordType::A), ("txt.example.test.", RecordType::A), ("deep.h.example.test.", RecordType::A)] {
             assert!(matches!(signed.lookup(&Name::from_ascii(q).unwrap(), typ, true), Lookup::NoData { .. }), "{q} {typ}");
         }
         let _ = std::fs::remove_dir_all(dir);
@@ -707,16 +699,18 @@ ns.secure IN A 192.0.2.54
 
     #[test]
     fn nsec_chain_canonical_order_wraps_and_proves_nonexistence() {
-        use dns_core::proto::dnssec::rdata::DNSSECRData;
         use crate::zone::Lookup;
+        use dns_core::proto::dnssec::rdata::DNSSECRData;
 
         let origin = Name::from_ascii("example.test.").unwrap();
         let src = Zone::from_records(&origin, parse_str(DNSSEC_REGRESSION_ZONE, &origin, None).unwrap()).unwrap();
         let dir = std::env::temp_dir().join(format!("edns-nsec-chain-{}", rand::random::<u64>()));
-        let signer = ZoneSigner::load(&DnssecZoneConfig {
-            algorithm: dns_core::dnssec::KeyAlgorithm::Ecdsap256,
-            ..Default::default()
-        }, &dir, &origin).unwrap();
+        let signer = ZoneSigner::load(
+            &DnssecZoneConfig { algorithm: dns_core::dnssec::KeyAlgorithm::Ecdsap256, ..Default::default() },
+            &dir,
+            &origin,
+        )
+        .unwrap();
         let now = 1_800_000_000;
         let signed = signer.sign(&src, now).unwrap();
         let mut chain: Vec<_> = signed.all_records().into_iter().filter(|r| r.record_type() == RecordType::NSEC).collect();
@@ -731,10 +725,7 @@ ns.secure IN A 192.0.2.54
             assert!(types.contains(&RecordType::RRSIG));
         }
         // deep.h is an ENT. A query beneath it cannot be synthesized from *.h.
-        for (q, expected_nx) in [
-            ("deep.h.example.test.", false),
-            ("missing.deep.h.example.test.", true),
-        ] {
+        for (q, expected_nx) in [("deep.h.example.test.", false), ("missing.deep.h.example.test.", true)] {
             let answer = signed.lookup(&Name::from_ascii(q).unwrap(), RecordType::A, true);
             let proof = match &answer {
                 Lookup::NoData { proof, .. } if !expected_nx => proof,

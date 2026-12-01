@@ -93,7 +93,21 @@ struct Ctx {
 
 impl Ctx {
     fn take_query(&self) -> bool {
-        self.queries_left.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1)).is_ok()
+        let mut remaining = self.queries_left.load(Ordering::Acquire);
+        loop {
+            let Some(next) = remaining.checked_sub(1) else {
+                return false;
+            };
+            match self.queries_left.compare_exchange_weak(
+                remaining,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => remaining = actual,
+            }
+        }
     }
     fn expired(&self) -> bool {
         Instant::now() >= self.deadline

@@ -64,8 +64,7 @@ pub fn load_snapshot(e: &ZoneEntry) {
 /// never be reported as a successful transfer or acknowledged as a new SOA.
 fn persist_snapshot(e: &ZoneEntry, zone: &crate::zone::Zone, primary: SocketAddr) -> Result<(), String> {
     let text = dns_core::zonefile::emit(&e.name, &zone.all_records());
-    dns_core::zonefile::atomic_write(&e.file, text.as_bytes())
-        .map_err(|err| format!("secondary snapshot {}: {err}", e.file.display()))?;
+    dns_core::zonefile::atomic_write(&e.file, text.as_bytes()).map_err(|err| format!("secondary snapshot {}: {err}", e.file.display()))?;
     persist_metadata(e, zone.serial(), primary)
 }
 
@@ -79,10 +78,7 @@ fn persist_metadata(e: &ZoneEntry, serial: u32, primary: SocketAddr) -> Result<(
 /// Repair a missing or stale snapshot when the remote and in-memory SOA match.
 fn persist_meta_only(e: &ZoneEntry, primary: SocketAddr) -> Result<(), String> {
     let Some(zone) = e.snapshot_any() else { return Err("secondary snapshot not loaded".into()) };
-    let meta_serial = std::fs::read_to_string(meta_path(e))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Meta>(&s).ok())
-        .map(|m| m.serial);
+    let meta_serial = std::fs::read_to_string(meta_path(e)).ok().and_then(|s| serde_json::from_str::<Meta>(&s).ok()).map(|m| m.serial);
     if !e.file.is_file() || meta_serial != Some(zone.serial()) {
         return persist_snapshot(e, &zone, primary);
     }
@@ -144,8 +140,9 @@ async fn do_transfer(e: &ZoneEntry, primary: SocketAddr, ixfr: bool) -> Result<R
         Ok(stream) => {
             ev.records = stream.records.len();
             match apply_transfer(&e.name, current.as_deref(), &stream.records, e.max_records) {
-                Ok(Applied::UpToDate) => persist_meta_only(e, primary)
-                    .map(|()| RefreshOutcome::UpToDate(current.as_ref().map(|z| z.serial()).unwrap_or(0))),
+                Ok(Applied::UpToDate) => {
+                    persist_meta_only(e, primary).map(|()| RefreshOutcome::UpToDate(current.as_ref().map(|z| z.serial()).unwrap_or(0)))
+                }
                 Ok(Applied::Full(z)) => {
                     let serial = z.serial();
                     let diffs = match &current {

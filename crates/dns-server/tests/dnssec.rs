@@ -250,7 +250,8 @@ async fn audit_dnssec_cache_write_failure_keeps_source_and_live_zone() {
     std::fs::remove_file(&signed).unwrap();
     std::fs::create_dir(&signed).unwrap();
     let rec = dns_core::proto::rr::Record::from_rdata(
-        n("blocked.example.com."), 300,
+        n("blocked.example.com."),
+        300,
         dns_core::proto::rr::RData::A(dns_core::proto::rr::rdata::A::new(192, 0, 2, 55)),
     );
     let err = entry.modify_if_serial(old_serial, &[], &[rec]).unwrap_err();

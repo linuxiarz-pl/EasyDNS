@@ -81,8 +81,7 @@ fn check_prereqs(zone: &Zone, prereqs: &[Record]) -> Result<(), UpdateOutcome> {
         let have: Vec<RData> = zone.rrset(&name, rtype).map(|s| s.records.iter().map(|r| r.data.clone()).collect()).unwrap_or_default();
         // Prerequisites describe an RRset, not a list/multiset. Match both
         // directions; duplicate prerequisite RRs neither add nor erase values.
-        let ok = want.iter().all(|w| have.iter().any(|h| same_rdata(h, w)))
-            && have.iter().all(|h| want.iter().any(|w| same_rdata(h, w)));
+        let ok = want.iter().all(|w| have.iter().any(|h| same_rdata(h, w))) && have.iter().all(|h| want.iter().any(|w| same_rdata(h, w)));
         if !ok {
             return Err(fail(ResponseCode::NXRRSet, format!("{name} {rtype} does not match")));
         }

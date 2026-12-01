@@ -112,23 +112,29 @@ zones: [ {{ name: example.test, type: primary, file: z.zone }} ]
     // The old record ID has been replaced, so it must no longer exist.
     assert_eq!(s, 404, "{v} {head}");
     let (_, records, _) = a("GET", "/api/v1/zones/example.test/records?type=A".into(), Some("reader-secret"), None, "").await.unwrap();
-    let id2 = records["items"].as_array().unwrap().iter()
-        .find(|r| r["name"] == "www.example.test.").unwrap()["id"].as_str().unwrap();
+    let id2 = records["items"].as_array().unwrap().iter().find(|r| r["name"] == "www.example.test.").unwrap()["id"].as_str().unwrap();
     let (s, v, _) = a("GET", format!("/api/v1/zones/example.test/records/{id2}"), Some("reader-secret"), None, "").await.unwrap();
     assert_eq!((s, v["type"].as_str()), (200, Some("A")));
     // A snapshot can be exported but cannot be used to overwrite file-owned settings.
     let (s, v, _) = a("GET", "/api/v1/zones/example.test/file".into(), Some("reader-secret"), None, "").await.unwrap();
     assert_eq!(s, 200);
     assert!(v["zone_file"].as_str().unwrap().contains("$ORIGIN example.test."));
-    assert_eq!(a("PUT", "/api/v1/zones/example.test/settings".into(), Some("admin-secret"),
-        Some(json!({"transfer_acl": ["0.0.0.0/0"]})), "").await.unwrap().0, 409);
+    assert_eq!(
+        a("PUT", "/api/v1/zones/example.test/settings".into(), Some("admin-secret"), Some(json!({"transfer_acl": ["0.0.0.0/0"]})), "")
+            .await
+            .unwrap()
+            .0,
+        409
+    );
 
     // Full replacement must preserve edited SOA fields (including TTL and
     // refresh timers), not just the non-SOA record diff. It must persist in
     // the configured source file, survive reload and reject stale edits.
     let updated = "$ORIGIN example.test.\n@ 120 IN SOA ns.example.test. hostmaster.example.test. 3 7200 1800 1209600 600\n@ 60 IN NS ns.example.test.\nns.example.test. 60 IN A 127.0.0.1\nwww.example.test. 120 IN A 192.0.2.77\n";
-    let (s, v, _) = a("PUT", "/api/v1/zones/example.test".into(), Some("admin-secret"),
-        Some(json!({"zone_file": updated})), "If-Match: \"3\"\r\n").await.unwrap();
+    let (s, v, _) =
+        a("PUT", "/api/v1/zones/example.test".into(), Some("admin-secret"), Some(json!({"zone_file": updated})), "If-Match: \"3\"\r\n")
+            .await
+            .unwrap();
     assert_eq!(s, 200, "{v}");
     assert_eq!((v["serial"].as_u64(), v["unchanged"].as_bool()), (Some(4), Some(false)));
     let (s, v, _) = a("GET", "/api/v1/zones/example.test/file".into(), Some("reader-secret"), None, "").await.unwrap();
@@ -136,21 +142,40 @@ zones: [ {{ name: example.test, type: primary, file: z.zone }} ]
     let exported = v["zone_file"].as_str().unwrap().to_string();
     assert!(exported.contains("192.0.2.77") && exported.contains(" 7200 1800 1209600 600"), "{exported}");
     assert!(std::fs::read_to_string(dir.join("z.zone")).unwrap().contains("192.0.2.77"));
-    assert_eq!(a("PUT", "/api/v1/zones/example.test".into(), Some("admin-secret"),
-        Some(json!({"zone_file": updated})), "If-Match: \"3\"\r\n").await.unwrap().0, 412);
-    let (s, v, _) = a("PUT", "/api/v1/zones/example.test".into(), Some("admin-secret"),
-        Some(json!({"zone_file": exported})), "If-Match: \"4\"\r\n").await.unwrap();
+    assert_eq!(
+        a("PUT", "/api/v1/zones/example.test".into(), Some("admin-secret"), Some(json!({"zone_file": updated})), "If-Match: \"3\"\r\n")
+            .await
+            .unwrap()
+            .0,
+        412
+    );
+    let (s, v, _) =
+        a("PUT", "/api/v1/zones/example.test".into(), Some("admin-secret"), Some(json!({"zone_file": exported})), "If-Match: \"4\"\r\n")
+            .await
+            .unwrap();
     assert_eq!(s, 200, "{v}");
     assert_eq!((v["serial"].as_u64(), v["unchanged"].as_bool()), (Some(4), Some(true)));
-    assert_eq!(a("PUT", "/api/v1/zones/example.test".into(), Some("admin-secret"),
-        Some(json!({"zone_file": "$ORIGIN example.test.\n@ 60 IN NS ns.example.test.\n"})),
-        "If-Match: \"4\"\r\n").await.unwrap().0, 422);
+    assert_eq!(
+        a(
+            "PUT",
+            "/api/v1/zones/example.test".into(),
+            Some("admin-secret"),
+            Some(json!({"zone_file": "$ORIGIN example.test.\n@ 60 IN NS ns.example.test.\n"})),
+            "If-Match: \"4\"\r\n"
+        )
+        .await
+        .unwrap()
+        .0,
+        422
+    );
     // Updating SOA alone (without changes to any other record) is a real
     // replacement and cannot be silently ignored.
     let soa_only = exported.replace(" 4 7200 1800", " 4 3600 900");
     assert_ne!(soa_only, exported);
-    let (s, v, _) = a("PUT", "/api/v1/zones/example.test".into(), Some("admin-secret"),
-        Some(json!({"zone_file": soa_only})), "If-Match: \"4\"\r\n").await.unwrap();
+    let (s, v, _) =
+        a("PUT", "/api/v1/zones/example.test".into(), Some("admin-secret"), Some(json!({"zone_file": soa_only})), "If-Match: \"4\"\r\n")
+            .await
+            .unwrap();
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["serial"], 5);
     let persisted = std::fs::read_to_string(dir.join("z.zone")).unwrap();
@@ -161,35 +186,73 @@ zones: [ {{ name: example.test, type: primary, file: z.zone }} ]
     assert!(v["zone_file"].as_str().unwrap().contains(" 3600 900 1209600 600"));
     let manual_serial = v["zone_file"].as_str().unwrap().replace(" 5 3600 900", " 16 3600 900");
     assert!(manual_serial.contains(" 16 3600 900"));
-    let (s, v, _) = a("PUT", "/api/v1/zones/example.test".into(), Some("admin-secret"),
-        Some(json!({"zone_file": manual_serial})), "If-Match: \"5\"\r\n").await.unwrap();
+    let (s, v, _) = a(
+        "PUT",
+        "/api/v1/zones/example.test".into(),
+        Some("admin-secret"),
+        Some(json!({"zone_file": manual_serial})),
+        "If-Match: \"5\"\r\n",
+    )
+    .await
+    .unwrap();
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["serial"], 16, "a manually increased SOA serial must be respected");
-    assert_eq!(a("PUT", "/api/v1/zones/example.test".into(), Some("admin-secret"),
-        Some(json!({"zone_file": soa_only})), "If-Match: \"16\"\r\n").await.unwrap().0, 422,
-        "an older manual SOA serial must not silently overwrite the active zone");
+    assert_eq!(
+        a("PUT", "/api/v1/zones/example.test".into(), Some("admin-secret"), Some(json!({"zone_file": soa_only})), "If-Match: \"16\"\r\n")
+            .await
+            .unwrap()
+            .0,
+        422,
+        "an older manual SOA serial must not silently overwrite the active zone"
+    );
 
     // API-owned policy operations are admin-only and do not rewrite config.yaml.
-    assert_eq!(a("PUT", "/api/v1/policies/acls/trusted".into(), Some("reader-secret"),
-        Some(json!({"clients":["192.0.2.0/24"]})), "").await.unwrap().0, 403);
-    assert_eq!(a("PUT", "/api/v1/policies/acls/trusted".into(), Some("admin-secret"),
-        Some(json!({"clients":["192.0.2.0/24"]})), "").await.unwrap().0, 201);
+    assert_eq!(
+        a("PUT", "/api/v1/policies/acls/trusted".into(), Some("reader-secret"), Some(json!({"clients":["192.0.2.0/24"]})), "")
+            .await
+            .unwrap()
+            .0,
+        403
+    );
+    assert_eq!(
+        a("PUT", "/api/v1/policies/acls/trusted".into(), Some("admin-secret"), Some(json!({"clients":["192.0.2.0/24"]})), "")
+            .await
+            .unwrap()
+            .0,
+        201
+    );
     let (_, pol, _) = a("GET", "/api/v1/policies".into(), Some("reader-secret"), None, "").await.unwrap();
     assert!(pol["api_managed_acls"].to_string().contains("trusted"));
     assert_eq!(a("DELETE", "/api/v1/policies/acls/trusted".into(), Some("admin-secret"), None, "").await.unwrap().0, 204);
-    assert_eq!(a("PUT", "/api/v1/policies/views/office".into(), Some("admin-secret"),
-        Some(json!({"name":"office","clients":["192.0.2.0/24"],"forward_zones":[],"upstreams":[]})), "").await.unwrap().0, 201);
+    assert_eq!(
+        a(
+            "PUT",
+            "/api/v1/policies/views/office".into(),
+            Some("admin-secret"),
+            Some(json!({"name":"office","clients":["192.0.2.0/24"],"forward_zones":[],"upstreams":[]})),
+            ""
+        )
+        .await
+        .unwrap()
+        .0,
+        201
+    );
     assert_eq!(a("DELETE", "/api/v1/policies/views/office".into(), Some("admin-secret"), None, "").await.unwrap().0, 204);
 
     // API-owned blocklist rules have opaque IDs and full CRUD, unlike remote feeds.
-    let (s, v, _) = a("POST", "/api/v1/blocklists".into(), Some("admin-secret"),
-        Some(json!({"rule":"blocked.invalid"})), "").await.unwrap();
+    let (s, v, _) =
+        a("POST", "/api/v1/blocklists".into(), Some("admin-secret"), Some(json!({"rule":"blocked.invalid"})), "").await.unwrap();
     assert_eq!(s, 201, "{v}");
     let rid = v["id"].as_str().unwrap().to_string();
     let (_, v, _) = a("GET", "/api/v1/blocklists/rules".into(), Some("reader-secret"), None, "").await.unwrap();
     assert!(v["items"].to_string().contains("blocked.invalid"));
-    assert_eq!(a("PUT", format!("/api/v1/blocklists/rules/{rid}"), Some("admin-secret"),
-        Some(json!({"rule":"replaced.invalid"})), "").await.unwrap().0, 200);
+    assert_eq!(
+        a("PUT", format!("/api/v1/blocklists/rules/{rid}"), Some("admin-secret"), Some(json!({"rule":"replaced.invalid"})), "")
+            .await
+            .unwrap()
+            .0,
+        200
+    );
     let (s, v, _) = a("GET", "/api/v1/blocklists/rules".into(), Some("reader-secret"), None, "").await.unwrap();
     assert_eq!(s, 200);
     let next = v["items"][0]["id"].as_str().unwrap();
@@ -202,25 +265,68 @@ zones: [ {{ name: example.test, type: primary, file: z.zone }} ]
             .unwrap();
     assert_eq!(s, 201);
     assert_eq!(a("GET", "/api/v1/zones/new.test".into(), Some("reader-secret"), None, "").await.unwrap().0, 200);
-    assert_eq!(a("PUT", "/api/v1/zones/new.test/settings".into(), Some("admin-secret"),
-        Some(json!({"transfer_acl":["192.0.2.1/32"],"notify":[]})), "").await.unwrap().0, 200);
-    assert_eq!(a("PUT", "/api/v1/zones/new.test/settings".into(), Some("reader-secret"),
-        Some(json!({"transfer_acl":[]})), "").await.unwrap().0, 403);
+    assert_eq!(
+        a(
+            "PUT",
+            "/api/v1/zones/new.test/settings".into(),
+            Some("admin-secret"),
+            Some(json!({"transfer_acl":["192.0.2.1/32"],"notify":[]})),
+            ""
+        )
+        .await
+        .unwrap()
+        .0,
+        200
+    );
+    assert_eq!(
+        a("PUT", "/api/v1/zones/new.test/settings".into(), Some("reader-secret"), Some(json!({"transfer_acl":[]})), "").await.unwrap().0,
+        403
+    );
     // Zone settings have their own ETag, independent of the SOA serial.
     let (s, v, _) = a("GET", "/api/v1/zones/new.test".into(), Some("reader-secret"), None, "").await.unwrap();
     assert_eq!(s, 200);
     let settings_tag = v["settings_etag"].as_str().unwrap().to_string();
     assert!(settings_tag.starts_with("\"cfg-"));
-    assert_eq!(a("PUT", "/api/v1/zones/new.test/settings".into(), Some("admin-secret"),
-        Some(json!({"transfer_acl":["192.0.2.2/32"]})), "If-Match: \"cfg-stale\"\r\n").await.unwrap().0, 412);
+    assert_eq!(
+        a(
+            "PUT",
+            "/api/v1/zones/new.test/settings".into(),
+            Some("admin-secret"),
+            Some(json!({"transfer_acl":["192.0.2.2/32"]})),
+            "If-Match: \"cfg-stale\"\r\n"
+        )
+        .await
+        .unwrap()
+        .0,
+        412
+    );
     let (s, _, _) = tokio::task::spawn_blocking(move || {
-        http(api, "PUT", "/api/v1/zones/new.test/settings", Some("admin-secret"),
-            Some(json!({"transfer_acl":["192.0.2.2/32"]})), &format!("If-Match: {settings_tag}\r\n"))
-    }).await.unwrap();
+        http(
+            api,
+            "PUT",
+            "/api/v1/zones/new.test/settings",
+            Some("admin-secret"),
+            Some(json!({"transfer_acl":["192.0.2.2/32"]})),
+            &format!("If-Match: {settings_tag}\r\n"),
+        )
+    })
+    .await
+    .unwrap();
     assert_eq!(s, 200);
     // Secondary definitions are API-owned, but records are populated only by AXFR/IXFR.
-    assert_eq!(a("POST", "/api/v1/zones".into(), Some("admin-secret"),
-        Some(json!({"name":"copy.test", "kind":"secondary", "primaries":["192.0.2.53:53"]})), "").await.unwrap().0, 201);
+    assert_eq!(
+        a(
+            "POST",
+            "/api/v1/zones".into(),
+            Some("admin-secret"),
+            Some(json!({"name":"copy.test", "kind":"secondary", "primaries":["192.0.2.53:53"]})),
+            ""
+        )
+        .await
+        .unwrap()
+        .0,
+        201
+    );
     let (s, v, _) = a("GET", "/api/v1/zones/copy.test".into(), Some("reader-secret"), None, "").await.unwrap();
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["api_managed"], true);
@@ -306,7 +412,6 @@ async fn control_socket_without_token() {
     assert!(!sock.exists(), "socket removed at shutdown");
 }
 
-
 /// A signed zone must expose an editable *unsigned* snapshot. The full replace
 /// operation then re-signs the new data and persists the unsigned source.
 #[tokio::test(flavor = "multi_thread")]
@@ -319,9 +424,15 @@ async fn signed_zone_full_replacement_persists() {
     let (private, key) = ZoneKey::generate(KeyAlgorithm::Ed25519, true).unwrap();
     let key_file = dir.join("keys").join(format!("example.test.{}.csk.key", key.tag));
     std::fs::write(&key_file, key_file_contents(KeyAlgorithm::Ed25519, true, &private)).unwrap();
-    std::fs::write(dir.join("z.zone"), "$TTL 300\n@ IN SOA ns hm 1 3600 900 86400 300\n@ IN NS ns\nns IN A 192.0.2.1\nwww IN A 192.0.2.2\n").unwrap();
+    std::fs::write(
+        dir.join("z.zone"),
+        "$TTL 300\n@ IN SOA ns hm 1 3600 900 86400 300\n@ IN NS ns\nns IN A 192.0.2.1\nwww IN A 192.0.2.2\n",
+    )
+    .unwrap();
     std::fs::write(dir.join("admin.token"), "admin-secret").unwrap();
-    std::fs::write(dir.join("config.yaml"), r#"
+    std::fs::write(
+        dir.join("config.yaml"),
+        r#"
 server: { listen: ["127.0.0.1:0"], data_dir: data }
 api: { listen: "127.0.0.1:0", tokens: [ { name: admin, role: admin, token: "file:admin.token" } ] }
 zones:
@@ -329,7 +440,9 @@ zones:
     type: primary
     file: z.zone
     dnssec: { keys_dir: keys, auto_generate: false }
-"#).unwrap();
+"#,
+    )
+    .unwrap();
 
     let cfg = dns_config::Config::load(&dir.join("config.yaml")).unwrap();
     let auth = dns_api::Auth::from_config(&cfg).unwrap();
@@ -371,13 +484,17 @@ async fn audit_overlay_name_collision_cannot_claim_success() {
     std::fs::create_dir_all(dir.join("data")).unwrap();
     std::fs::write(dir.join("z.zone"), "$TTL 60\n@ IN SOA ns hm 1 3600 600 86400 60\n@ IN NS ns\nns IN A 127.0.0.1\n").unwrap();
     std::fs::write(dir.join("admin.token"), "admin-secret").unwrap();
-    std::fs::write(dir.join("data/api-overlay.yaml"), r#"
+    std::fs::write(
+        dir.join("data/api-overlay.yaml"),
+        r#"
 acls:
   shared: ["192.0.2.0/24"]
 views:
   - name: shared
     clients: ["192.0.2.0/24"]
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let yaml = r#"
 server: { listen: ["127.0.0.1:0"], data_dir: data }
 api: { listen: "127.0.0.1:0", tokens: [ { name: admin, role: admin, token: "file:admin.token" } ] }
@@ -406,9 +523,8 @@ resolution:
         ("DELETE", "/api/v1/policies/views/shared", None),
     ] {
         let endpoint = endpoint.to_string();
-        let (status, body, _) = tokio::task::spawn_blocking(move || {
-            http(addr, method, &endpoint, Some("admin-secret"), payload, "")
-        }).await.unwrap();
+        let (status, body, _) =
+            tokio::task::spawn_blocking(move || http(addr, method, &endpoint, Some("admin-secret"), payload, "")).await.unwrap();
         assert_eq!(status, 409, "file-owned resource {method} must not report success: {body}");
     }
     let saved = std::fs::read_to_string(dir.join("data/api-overlay.yaml")).unwrap();

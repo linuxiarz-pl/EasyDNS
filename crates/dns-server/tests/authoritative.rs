@@ -597,9 +597,7 @@ async fn audit_concurrent_record_edits_only_one_serial_cas_succeeds() {
         let entry = std::sync::Arc::clone(&entry);
         let barrier = std::sync::Arc::clone(&barrier);
         tasks.push(std::thread::spawn(move || {
-            let record = Record::from_rdata(
-                n("cas.example.com."), 300, RData::A(A::new(192, 0, 2, suffix)),
-            );
+            let record = Record::from_rdata(n("cas.example.com."), 300, RData::A(A::new(192, 0, 2, suffix)));
             barrier.wait();
             entry.modify_if_serial(serial, &[], &[record]).unwrap()
         }));
@@ -653,7 +651,8 @@ async fn audit_secondary_transfer_failed_disk_write_is_not_reported_as_success()
     // A directory at the destination forces atomic rename to fail without
     // depending on test-process privileges or filesystem chmod semantics.
     std::fs::create_dir_all(&snap).unwrap();
-    let yaml = format!(r#"
+    let yaml = format!(
+        r#"
 server: {{ mode: secondary, listen: ["127.0.0.1:0"], data_dir: data }}
 keys:
   - {{ name: xfr-key, algorithm: hmac-sha256, secret: "base64:{KEY_B64}" }}
@@ -664,7 +663,8 @@ zones:
     type: secondary
     primaries: ["{paddr}"]
     transfer: {{ prefer: axfr, tsig_key: xfr-key }}
-"#);
+"#
+    );
     let s = start(&sdir, &yaml).await;
     let entry = s.shared.rt().zones.get(&n("example.com.")).unwrap();
     let err = dns_authoritative::secondary::refresh_once(&entry).await.unwrap_err();
@@ -673,7 +673,16 @@ zones:
     assert!(entry.transfers().iter().any(|event| !event.ok && event.error.as_ref().is_some_and(|s| s.contains("snapshot"))));
     std::fs::remove_dir(&snap).unwrap();
     let success = dns_authoritative::secondary::refresh_once(&entry).await.unwrap();
-    assert!(matches!(success, dns_authoritative::secondary::RefreshOutcome::Updated { .. }));
+    // A background refresh can complete after the snapshot blocker is removed.
+    // Both outcomes are correct as long as the durable snapshot checks below pass.
+    assert!(
+        matches!(
+            success,
+            dns_authoritative::secondary::RefreshOutcome::Updated { .. }
+                | dns_authoritative::secondary::RefreshOutcome::UpToDate(_)
+        ),
+        "unexpected refresh outcome: {success:?}"
+    );
     assert!(snap.is_file());
     assert!(snap.with_extension("zone.meta.json").is_file());
     assert!(entry.snapshot_any().is_some());

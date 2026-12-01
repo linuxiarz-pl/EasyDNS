@@ -516,11 +516,7 @@ mod tests {
         let expanded = n("rp.h.example.test.");
         let (_, key) = ZoneKey::generate(KeyAlgorithm::Ecdsap256, true).unwrap();
         let now = 1_800_000_000u32;
-        let cname = Record::from_rdata(
-            wildcard.clone(),
-            300,
-            RData::CNAME(hickory_proto::rr::rdata::CNAME(n("target.example.test."))),
-        );
+        let cname = Record::from_rdata(wildcard.clone(), 300, RData::CNAME(hickory_proto::rr::rdata::CNAME(n("target.example.test."))));
         let nsec = nsec_record(&wildcard, &n("h.example.test."), [RecordType::CNAME, RecordType::RRSIG, RecordType::NSEC], 300);
         for rr in [&cname, &nsec] {
             let sig = key.sign(&zone, std::slice::from_ref(rr), now - 60, now + 3600).unwrap();

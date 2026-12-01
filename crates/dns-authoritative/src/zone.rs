@@ -557,10 +557,7 @@ impl Zone {
     /// Actual RR types at a name; used by RFC 2136 ANY/ANY deletes so that
     /// uncommon types (TLSA, SSHFP, URI, ...) are not silently left behind.
     pub(crate) fn rr_types_at(&self, name: &LowerName) -> Vec<RecordType> {
-        self.nodes
-            .get(name)
-            .map(|n| n.rrsets.iter().filter(|(_, s)| s.has_records()).map(|(t, _)| *t).collect())
-            .unwrap_or_default()
+        self.nodes.get(name).map(|n| n.rrsets.iter().filter(|(_, s)| s.has_records()).map(|(t, _)| *t).collect()).unwrap_or_default()
     }
 
     fn find_cut(&self, qname: &LowerName) -> Option<(LowerName, RRset)> {
@@ -847,9 +844,7 @@ impl Zone {
             .into_iter()
             .filter(|r| {
                 r.record_type() != RecordType::SOA
-                    && !rm
-                        .get(&(LowerName::new(&r.name), r.record_type()))
-                        .is_some_and(|values| values.contains(&r.data))
+                    && !rm.get(&(LowerName::new(&r.name), r.record_type())).is_some_and(|values| values.contains(&r.data))
             })
             .collect();
         recs.extend(added.iter().filter(|r| r.record_type() != RecordType::SOA).cloned());

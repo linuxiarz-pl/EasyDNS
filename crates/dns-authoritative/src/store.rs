@@ -364,11 +364,7 @@ impl ZoneEntry {
         // Keep the content and its ETag consistent under concurrent updates.
         let _g = lock(&self.write_lock);
         let cur = self.current()?;
-        if self.is_signed() {
-            lock(&self.source).clone().map(|z| (z, cur.serial()))
-        } else {
-            Some(((*cur).clone(), cur.serial()))
-        }
+        if self.is_signed() { lock(&self.source).clone().map(|z| (z, cur.serial())) } else { Some(((*cur).clone(), cur.serial())) }
     }
 
     /// Replace the *entire* primary source. Unlike `modify`, this preserves
@@ -403,16 +399,16 @@ impl ZoneEntry {
         let soa_changed = &proposed_soa != base.soa();
         let serial_changed = requested_serial != cur.serial();
         if serial_changed && !dns_core::serial::is_newer(requested_serial, cur.serial()) {
-            return Err(ReplaceError::Invalid(format!("requested SOA serial {requested_serial} is not newer than current serial {}", cur.serial())));
+            return Err(ReplaceError::Invalid(format!(
+                "requested SOA serial {requested_serial} is not newer than current serial {}",
+                cur.serial()
+            )));
         }
         if rm.is_empty() && add.is_empty() && !soa_changed && !serial_changed {
             return Ok(Some(ReplaceOutcome { serial: cur.serial(), removed: 0, added: 0, unchanged: true }));
         }
-        let new_serial = if serial_changed {
-            requested_serial
-        } else {
-            dns_core::serial::next_serial(cur.serial(), self.config.serial_strategy, now())
-        };
+        let new_serial =
+            if serial_changed { requested_serial } else { dns_core::serial::next_serial(cur.serial(), self.config.serial_strategy, now()) };
         let mut soa = desired.soa().clone();
         if let RData::SOA(s) = &mut soa.data {
             s.serial = new_serial;
