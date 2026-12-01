@@ -43,12 +43,13 @@ fn now_unix() -> u64 {
 }
 
 #[cfg(unix)]
-fn private(p: &Path) {
+fn private(p: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("cannot restrict DNSSEC key permissions on {}: {e}", p.display()))
 }
 #[cfg(not(unix))]
-fn private(_: &Path) {}
+fn private(_: &Path) -> Result<(), String> { Ok(()) }
 
 /// NSEC3 chain parameters.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,8 +95,25 @@ impl ZoneSigner {
         let prefix = zone_prefix(zone);
         let mut keys = Vec::new();
         let mut meta = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(keys_dir) {
-            let mut files: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_file()).collect();
+        let dir_entries = match std::fs::read_dir(keys_dir) {
+            Ok(rd) => Some(rd),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && cfg.auto_generate => None,
+            Err(e) => return Err(format!("cannot read DNSSEC key directory {}: {e}", keys_dir.display())),
+        };
+        if let Some(rd) = dir_entries {
+            let mut files = Vec::new();
+            for entry in rd {
+                let entry = entry.map_err(|e| format!("cannot list DNSSEC key directory {}: {e}", keys_dir.display()))?;
+                let p = entry.path();
+                let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if !fname.starts_with(&prefix) || !fname.ends_with(".key") {
+                    continue;
+                }
+                let metadata = std::fs::metadata(&p).map_err(|e| format!("cannot inspect DNSSEC key entry {}: {e}", p.display()))?;
+                if metadata.is_file() {
+                    files.push(p);
+                }
+            }
             files.sort();
             for f in files {
                 let fname = f.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
@@ -105,7 +123,7 @@ impl ZoneSigner {
                 let text = std::fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display()))?;
                 let key = parse_key_file(&text).map_err(|e| format!("{}: {e}", f.display()))?;
                 let role = Role::from_file_name(&fname).unwrap_or(if key.ksk { Role::Csk } else { Role::Zsk });
-                let (timing, managed) = crate::keymgr::load_timing(&f);
+                let (timing, managed) = crate::keymgr::load_timing(&f)?;
                 keys.push(key);
                 meta.push(KeyMeta { role, timing, path: f, managed });
             }
@@ -118,7 +136,8 @@ impl ZoneSigner {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(keys_dir, std::fs::Permissions::from_mode(0o700));
+                std::fs::set_permissions(keys_dir, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("cannot restrict DNSSEC key directory permissions on {}: {e}", keys_dir.display()))?;
             }
             let roles: &[Role] = if cfg.split_keys { &[Role::Ksk, Role::Zsk] } else { &[Role::Csk] };
             let now = now_unix();
@@ -157,7 +176,7 @@ impl ZoneSigner {
         }
         dns_core::zonefile::atomic_write(&path, key_file_contents(cfg.algorithm, role.is_ksk(), &pk).as_bytes())
             .map_err(|e| e.to_string())?;
-        private(&path);
+        private(&path)?;
         crate::keymgr::save_timing(&path, &t)?;
         Ok((key, KeyMeta { role, timing: t, path, managed: true }))
     }
@@ -199,7 +218,7 @@ impl ZoneSigner {
         }
         // ds_seen may have been written by `easydns dnssec ds-seen` meanwhile
         for m in &mut self.meta {
-            let (t, managed) = crate::keymgr::load_timing(&m.path);
+            let (t, managed) = crate::keymgr::load_timing(&m.path)?;
             if managed {
                 m.timing = t;
                 m.managed = true;
@@ -256,15 +275,21 @@ impl ZoneSigner {
         }
         removals.sort_unstable();
         for i in removals.into_iter().rev() {
-            let m = self.meta.remove(i);
-            let k = self.keys.remove(i);
+            let path = self.meta[i].path.clone();
+            let state_path = crate::keymgr::state_path(&path);
             let dir = self.keys_dir.join("removed");
-            let _ = std::fs::create_dir_all(&dir);
-            for p in [m.path.clone(), crate::keymgr::state_path(&m.path)] {
-                if let Some(name) = p.file_name() {
-                    let _ = std::fs::rename(&p, dir.join(name));
+            std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create DNSSEC key archive {}: {e}", dir.display()))?;
+            // Move optional timing state first; the private key is moved last.
+            for p in [&state_path, &path] {
+                let file_name = p.file_name().ok_or_else(|| format!("invalid DNSSEC key path {}", p.display()))?;
+                if let Err(e) = std::fs::rename(p, dir.join(file_name)) {
+                    if e.kind() != std::io::ErrorKind::NotFound || p != &state_path {
+                        return Err(format!("cannot archive DNSSEC key file {} to {}: {e}", p.display(), dir.display()));
+                    }
                 }
             }
+            let m = self.meta.remove(i);
+            let k = self.keys.remove(i);
             log.push(format!("{} {} removed", m.role.as_str(), k.tag));
         }
         Ok(log)
@@ -600,6 +625,19 @@ pub fn unsigned_view(z: &Zone) -> Vec<Record> {
 mod tests {
     use super::*;
     use dns_core::zonefile::parse_str;
+
+    #[test]
+    fn unreadable_key_directory_is_not_mistaken_for_missing_keys() {
+        let zone = Name::from_ascii("example.test.").unwrap();
+        let path = std::env::temp_dir().join(format!("edns-key-dir-error-{}", rand::random::<u64>()));
+        std::fs::write(&path, b"this is a file, not a directory").unwrap();
+        let cfg = DnssecZoneConfig { auto_generate: false, ..Default::default() };
+        let err = ZoneSigner::load(&cfg, &path, &zone).unwrap_err();
+        assert!(err.contains("cannot read DNSSEC key directory"), "{err}");
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert!(!err.contains("no DNSSEC keys"), "{err}");
+        std::fs::remove_file(path).unwrap();
+    }
 
     const DNSSEC_REGRESSION_ZONE: &str = r#"
 $TTL 300

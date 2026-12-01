@@ -307,7 +307,8 @@ fn write_file(dest: &Path, data: &[u8], mode: u32) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode & 0o777));
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode & 0o777))
+            .map_err(|e| format!("cannot restore permissions on {}: {e}", tmp.display()))?;
     }
     #[cfg(not(unix))]
     let _ = mode;
@@ -323,7 +324,11 @@ pub fn check_config(v: &Verified, staging: &Path) -> Result<(), String> {
         }
     }
     let r = Config::load(&staging.join(&v.manifest.config_file)).map(|_| ()).map_err(|e| format!("restored configuration is invalid: {e}"));
-    let _ = std::fs::remove_dir_all(staging);
+    if let Err(e) = std::fs::remove_dir_all(staging) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("warning: cannot remove restore staging directory {}: {e}", staging.display());
+        }
+    }
     r
 }
 

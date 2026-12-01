@@ -383,11 +383,22 @@ async fn wait_for_signals(_server: &dns_server::ServerHandle) {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-/// Write a private key: directory 0700, file created 0600 (never briefly readable). When
-/// run as root, both get the owner of the closest existing parent directory (the
-/// `easydns` user for `/etc/easydns/data/...`), so the server can read the key.
+/// Write a private key: directory 0700, file created 0600 (never briefly readable).
+/// When run as root, inherit the nearest non-root ancestor's ownership (normally
+/// `/etc/easydns/data`, owned by `easydns`), even if `dir` already exists as root.
 fn write_private_key(dir: &Path, path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    let owner_src = dir.ancestors().find(|a| a.exists()).map(Path::to_path_buf);
+    #[cfg(unix)]
+    let owner = if running_as_root() {
+        use std::os::unix::fs::MetadataExt;
+        dir.ancestors().find_map(|p| {
+            let m = std::fs::metadata(p).ok()?;
+            (m.uid() != 0).then(|| (p.to_path_buf(), m.uid(), m.gid()))
+        })
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let created_dirs: Vec<PathBuf> = dir.ancestors().take_while(|p| !p.exists()).map(Path::to_path_buf).collect();
     std::fs::create_dir_all(dir)?;
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
@@ -395,17 +406,64 @@ fn write_private_key(dir: &Path, path: &Path, contents: &[u8]) -> std::io::Resul
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         o.mode(0o600);
+        if std::fs::symlink_metadata(dir)?.file_type().is_symlink() {
+            return Err(std::io::Error::other(format!("refusing symlinked DNSSEC key directory {}", dir.display())));
+        }
+        if let Some((ref base, uid, gid)) = owner {
+            // Repair every root-owned ancestor below the service-owned data directory,
+            // including an existing `keys/` directory that may have mode 0700.
+            let below_base: Vec<&Path> = dir.ancestors().take_while(|p| *p != base.as_path()).collect();
+            for p in below_base.into_iter().rev() {
+                if std::fs::symlink_metadata(p)?.file_type().is_symlink() {
+                    return Err(std::io::Error::other(format!("refusing symlinked DNSSEC key directory {}", p.display())));
+                }
+                std::os::unix::fs::chown(p, Some(uid), Some(gid))?;
+                if created_dirs.iter().any(|created| created.as_path() == p) {
+                    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))?;
+                }
+            }
+        }
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    std::io::Write::write_all(&mut o.open(path)?, contents)?;
+    let mut file = o.open(path)?;
+    std::io::Write::write_all(&mut file, contents)?;
+    drop(file);
     #[cfg(unix)]
-    if let Some(meta) = owner_src.and_then(|p| std::fs::metadata(p).ok()) {
-        use std::os::unix::fs::MetadataExt;
-        for p in [dir, path] {
-            let _ = std::os::unix::fs::chown(p, Some(meta.uid()), Some(meta.gid()));
+    if let Some((_, uid, gid)) = owner {
+        if let Err(e) = std::os::unix::fs::chown(path, Some(uid), Some(gid)) {
+            let _ = std::fs::remove_file(path);
+            return Err(e);
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod dnssec_key_permissions_tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    fn keygen_keeps_private_modes_and_uses_service_owner() {
+        let root = std::env::temp_dir().join(format!("easydns-key-owner-{}-{}", std::process::id(), now_secs()));
+        std::fs::create_dir(&root).unwrap();
+        let zone_dir = root.join("keys/example.test");
+        std::fs::create_dir_all(&zone_dir).unwrap();
+        // Simulate an existing, root-owned key directory below a service-owned data dir.
+        if running_as_root() {
+            std::os::unix::fs::chown(&root, Some(65534), Some(65534)).unwrap();
+            std::fs::set_permissions(root.join("keys"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let expected_owner = std::fs::metadata(&root).unwrap().uid();
+        let path = zone_dir.join("example.test.12345.csk.key");
+        write_private_key(&zone_dir, &path, b"private test key").unwrap();
+        assert_eq!(std::fs::metadata(&zone_dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(&root.join("keys")).unwrap().uid(), expected_owner);
+        assert_eq!(std::fs::metadata(&zone_dir).unwrap().uid(), expected_owner);
+        assert_eq!(std::fs::metadata(&path).unwrap().uid(), expected_owner);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
 
 /// Log lint warnings (named-checkzone style) of the loaded primary zones, in the
@@ -554,7 +612,10 @@ async fn download_blocklists(cli: &Cli, force: bool) -> ExitCode {
         }
     }
     if changed {
-        let _ = api(cli, "POST", "/config/reload", None);
+        if let Err(e) = api(cli, "POST", "/config/reload", None) {
+            eprintln!("block lists updated, but server reload failed ({e:?})");
+            rc = ExitCode::from(1);
+        }
     }
     rc
 }
@@ -687,10 +748,15 @@ fn backup_cmd(cli: &Cli, cmd: &BackupCmd) -> ExitCode {
                 Ok(n) => {
                     println!("{n} files restored");
                     match api(cli, "POST", "/config/reload", None) {
-                        Ok(_) => println!("running server reloaded"),
-                        Err(_) => println!("server not reachable: start it or run `easydns reload`"),
+                        Ok(_) => {
+                            println!("running server reloaded");
+                            ExitCode::SUCCESS
+                        }
+                        Err(code) => {
+                            eprintln!("easydns: restore completed, but reloading the server failed ({code:?}); check the server logs");
+                            code
+                        }
                     }
-                    ExitCode::SUCCESS
                 }
                 Err(e) => fail(format!("{e}; the previous state is in {}", pre.display())),
             }
@@ -701,11 +767,25 @@ fn backup_cmd(cli: &Cli, cmd: &BackupCmd) -> ExitCode {
                 Err(e) => return e,
             };
             let dir = cfg.data_dir().join("backups");
-            let mut v: Vec<_> = std::fs::read_dir(&dir).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ExitCode::SUCCESS,
+                Err(e) => return fail(format!("cannot list backups in {}: {e}", dir.display())),
+            };
+            let mut v = Vec::new();
+            for entry in entries {
+                match entry {
+                    Ok(entry) => v.push(entry.path()),
+                    Err(e) => return fail(format!("cannot inspect backups in {}: {e}", dir.display())),
+                }
+            }
             v.retain(|p: &PathBuf| p.extension().is_some_and(|e| e == "gz"));
             v.sort();
             for p in v {
-                let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                let size = match std::fs::metadata(&p) {
+                    Ok(m) => m.len(),
+                    Err(e) => return fail(format!("cannot inspect backup {}: {e}", p.display())),
+                };
                 println!("{:>12}  {}", size, p.display());
             }
             ExitCode::SUCCESS
@@ -1032,6 +1112,13 @@ fn dnssec_cmd(cmd: &DnssecCmd) -> ExitCode {
                 eprintln!("easydns: {}: {e}", path.display());
                 return ExitCode::from(1);
             }
+            #[cfg(unix)]
+            if running_as_root() {
+                use std::os::unix::fs::MetadataExt;
+                if std::fs::metadata(dir).is_ok_and(|m| m.uid() == 0) {
+                    eprintln!("easydns: warning: {} is owned by root; check that the server user can read this key", dir.display());
+                }
+            }
             println!("created {} (key tag {}, {role})", path.display(), key.tag);
             if ksk && let Ok(ds) = key.ds_record(&z, 3600) {
                 println!("DS for the parent zone:\n{} {} IN DS {}", ds.name, ds.ttl, ds.data);
@@ -1041,15 +1128,39 @@ fn dnssec_cmd(cmd: &DnssecCmd) -> ExitCode {
         DnssecCmd::DsSeen { zone, dir, tag } => {
             let Ok(z) = dns_core::names::parse_name(zone) else { return ExitCode::from(2) };
             let prefix = if z.is_root() { "root.".to_string() } else { z.to_ascii().to_ascii_lowercase() };
-            let file = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).find(|p| {
-                let n = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-                n.starts_with(&format!("{prefix}{tag}.")) && (n.ends_with(".ksk.key") || n.ends_with(".csk.key"))
-            });
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    eprintln!("easydns: cannot list DNSSEC keys in {}: {e}", dir.display());
+                    return ExitCode::from(1);
+                }
+            };
+            let mut file = None;
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        eprintln!("easydns: cannot list DNSSEC keys in {}: {e}", dir.display());
+                        return ExitCode::from(1);
+                    }
+                };
+                let n = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if n.starts_with(&format!("{prefix}{tag}.")) && (n.ends_with(".ksk.key") || n.ends_with(".csk.key")) {
+                    file = Some(entry.path());
+                    break;
+                }
+            }
             let Some(file) = file else {
                 eprintln!("easydns: no KSK/CSK {tag} for {z} in {}", dir.display());
                 return ExitCode::from(1);
             };
-            let (mut t, _) = dns_authoritative::keymgr::load_timing(&file);
+            let (mut t, _) = match dns_authoritative::keymgr::load_timing(&file) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("easydns: {e}");
+                    return ExitCode::from(1);
+                }
+            };
             if t.ds_seen.is_none() {
                 t.ds_seen = Some(now_secs());
                 if let Err(e) = dns_authoritative::keymgr::save_timing(&file, &t) {
@@ -1063,13 +1174,36 @@ fn dnssec_cmd(cmd: &DnssecCmd) -> ExitCode {
         DnssecCmd::Ds { zone, dir } => {
             let Ok(z) = dns_core::names::parse_name(zone) else { return ExitCode::from(2) };
             let prefix = if z.is_root() { "root.".to_string() } else { z.to_ascii().to_ascii_lowercase() };
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    eprintln!("easydns: cannot list DNSSEC keys in {}: {e}", dir.display());
+                    return ExitCode::from(1);
+                }
+            };
             let mut found = 0;
-            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let mut failed = false;
+            for entry in entries {
+                let e = match entry {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        eprintln!("easydns: cannot list DNSSEC keys in {}: {err}", dir.display());
+                        failed = true;
+                        continue;
+                    }
+                };
                 let name = e.file_name().to_string_lossy().to_ascii_lowercase();
                 if !name.starts_with(&prefix) || !name.ends_with(".key") {
                     continue;
                 }
-                let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
+                let text = match std::fs::read_to_string(e.path()) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        eprintln!("easydns: cannot read DNSSEC key {}: {err}", e.path().display());
+                        failed = true;
+                        continue;
+                    }
+                };
                 match parse_key_file(&text) {
                     Ok(k) => {
                         found += 1;
@@ -1081,14 +1215,17 @@ fn dnssec_cmd(cmd: &DnssecCmd) -> ExitCode {
                             println!("{} {} IN DS {}", ds.name, ds.ttl, ds.data);
                         }
                     }
-                    Err(err) => eprintln!("{}: {err}", e.path().display()),
+                    Err(err) => {
+                        eprintln!("{}: {err}", e.path().display());
+                        failed = true;
+                    }
                 }
             }
             if found == 0 {
                 eprintln!("easydns: no keys for {z} in {}", dir.display());
                 return ExitCode::from(1);
             }
-            ExitCode::SUCCESS
+            if failed { ExitCode::from(1) } else { ExitCode::SUCCESS }
         }
     }
 }

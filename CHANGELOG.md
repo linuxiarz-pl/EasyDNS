@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.1.8] - Operational diagnostics and safe state handling
+
+### Fixed
+
+- Carry forward the 0.1.7 DNSSEC key-generation ownership fix: root-run `dnssec keygen`
+  repairs root-owned directories below a service-owned ancestor, makes key files private,
+  and the zone signer reports the actual directory/listing/metadata error on load/reload.
+- Log unexpected failures of REST API, metrics and control-socket serving tasks, plus
+  control-socket cleanup; include listening address or socket path and OS error.
+- Report audit-log directory creation, serialization, opening and writing errors; warn
+  about corrupt JSON lines and distinguish a missing log from a read failure.
+- Distinguish missing, unreadable and malformed blocklist state; report save failures,
+  and reject use of an explicitly configured update CA file that cannot be read.
+- Refuse to silently reset unreadable/corrupt RFC 5011 state and DNSSEC key rollover
+  timelines. Initial runtime build rejects those states with a path-specific error;
+  the RFC 5011 maintenance worker logs the error and retains active anchors.
+- Distinguish missing from corrupt secondary freshness metadata and IXFR journal
+  contents. Persisted journal clear and encoding failures are now reported.
+- Report catalog membership/producer read and parse failures. Reject unreadable or
+  corrupt catalog membership instead of treating it as an empty catalog.
+- Report API overlay serialization/persistence errors and failed rollbacks; return
+  HTTP 500 for a failed rollback or an unreadable overlay in zone/upstream views.
+  Report inability to archive deleted zone files or clean up failed creations.
+- Report cache snapshot task panics, snapshot permission errors, TLS listener accept
+  failures and failed server task shutdown. Failed directory fsync in atomic writes
+  is no longer treated as a successful durable write on Unix.
+- CLI now reports failed blocklist reload, DNSSEC key directory reads, key timing
+  parse errors, backup listing errors and failed restore reloads.
+
 ## [0.1.7] - Data durability and API consistency
 
 ### Fixed

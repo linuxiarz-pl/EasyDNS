@@ -66,20 +66,24 @@ impl Journal {
     /// Load a journal; a corrupt or unreadable file is ignored (IXFR then falls back to AXFR).
     pub fn load(path: &Path, max: usize) -> Self {
         let mut j = Self { entries: VecDeque::new(), max: max.max(1), path: Some(path.to_path_buf()) };
-        if let Ok(text) = std::fs::read_to_string(path) {
-            for (i, line) in text.lines().enumerate() {
-                match Self::parse_line(line) {
-                    Some(d) => j.entries.push_back(d),
-                    None => {
-                        tracing::warn!(file = %path.display(), line = i + 1, "corrupt journal entry; truncating journal");
-                        j.entries.clear();
-                        break;
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                for (i, line) in text.lines().enumerate() {
+                    match Self::parse_line(line) {
+                        Some(d) => j.entries.push_back(d),
+                        None => {
+                            tracing::warn!(file = %path.display(), line = i + 1, "corrupt journal entry; truncating journal");
+                            j.entries.clear();
+                            break;
+                        }
                     }
                 }
+                while j.entries.len() > j.max {
+                    j.entries.pop_front();
+                }
             }
-            while j.entries.len() > j.max {
-                j.entries.pop_front();
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(path = %path.display(), error = %e, "cannot read IXFR journal; AXFR fallback will be used"),
         }
         j
     }
@@ -118,7 +122,7 @@ impl Journal {
             compact = true;
         }
         if let Err(e) = self.persist(compact) {
-            tracing::error!(error = %e, "failed to persist IXFR journal");
+            tracing::error!(path = ?self.path, error = %e, "failed to persist IXFR journal");
         }
     }
 
@@ -127,10 +131,9 @@ impl Journal {
         if rewrite || self.entries.len() == 1 {
             let mut s = String::new();
             for d in &self.entries {
-                if let Some(l) = Self::line(d) {
-                    s.push_str(&l);
-                    s.push('\n');
-                }
+                let line = Self::line(d).ok_or_else(|| std::io::Error::other("cannot encode IXFR journal entry"))?;
+                s.push_str(&line);
+                s.push('\n');
             }
             dns_core::zonefile::atomic_write(path, s.as_bytes()).map_err(std::io::Error::other)
         } else if let Some(d) = self.entries.back() {
@@ -138,9 +141,8 @@ impl Journal {
                 std::fs::create_dir_all(dir)?;
             }
             let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
-            if let Some(l) = Self::line(d) {
-                writeln!(f, "{l}")?;
-            }
+            let line = Self::line(d).ok_or_else(|| std::io::Error::other("cannot encode IXFR journal entry"))?;
+            writeln!(f, "{line}")?;
             f.sync_data()
         } else {
             Ok(())
@@ -149,7 +151,9 @@ impl Journal {
 
     pub fn clear(&mut self) {
         self.entries.clear();
-        let _ = self.persist(true);
+        if let Err(e) = self.persist(true) {
+            tracing::error!(path = ?self.path, error = %e, "cannot clear persisted IXFR journal");
+        }
     }
 
     pub fn len(&self) -> usize {

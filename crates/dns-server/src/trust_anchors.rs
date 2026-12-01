@@ -1,5 +1,5 @@
 //! RFC 5011 trust anchor maintenance for the resolver (`recursion.rfc5011`).
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use dns_core::proto::rr::RecordType;
@@ -20,15 +20,48 @@ pub fn state_path(cfg: &dns_config::Config) -> PathBuf {
     cfg.data_dir().join("managed-keys.json")
 }
 
-pub fn load(cfg: &dns_config::Config) -> ManagedKeys {
-    std::fs::read(state_path(cfg)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+fn load_path(path: &Path) -> Result<ManagedKeys, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ManagedKeys::default()),
+        Err(e) => return Err(format!("cannot read RFC 5011 trust-anchor state {}: {e}", path.display())),
+    };
+    serde_json::from_slice(&bytes).map_err(|e| format!("invalid RFC 5011 trust-anchor state {}: {e}", path.display()))
+}
+
+pub fn load(cfg: &dns_config::Config) -> Result<ManagedKeys, String> {
+    load_path(&state_path(cfg))
 }
 
 fn save(cfg: &dns_config::Config, m: &ManagedKeys) {
-    if let Ok(b) = serde_json::to_vec_pretty(m) {
-        if let Err(e) = dns_core::zonefile::atomic_write(&state_path(cfg), &b) {
-            tracing::error!(error = %e, "cannot write managed-keys.json");
+    let path = state_path(cfg);
+    match serde_json::to_vec_pretty(m) {
+        Ok(bytes) => {
+            if let Err(e) = dns_core::zonefile::atomic_write(&path, &bytes) {
+                tracing::error!(path = %path.display(), error = %e, "cannot save RFC 5011 trust-anchor state");
+            }
         }
+        Err(e) => tracing::error!(path = %path.display(), error = %e, "cannot serialize RFC 5011 trust-anchor state"),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod persistence_tests {
+    use super::*;
+
+    #[test]
+    fn missing_state_is_initial_install_but_corrupt_state_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("edns-anchors-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("managed-keys.json");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(load_path(&path).unwrap(), ManagedKeys::default());
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(load_path(&path).unwrap_err().contains("invalid RFC 5011"));
+        std::fs::write(&path, serde_json::to_vec(&ManagedKeys::default()).unwrap()).unwrap();
+        assert_eq!(load_path(&path).unwrap(), ManagedKeys::default());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
@@ -74,7 +107,13 @@ pub async fn tick(shared: &Shared) {
     }
     let Some(res) = rt.resolver.clone() else { return };
     let Some(v) = res.validator() else { return };
-    let mut m = load(&rt.cfg);
+    let mut m = match load(&rt.cfg) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::error!(error = %e, "RFC 5011 maintenance skipped; existing trust anchors kept");
+            return;
+        }
+    };
     apply(&mut m, v);
     let t = now();
     for z in m.zones() {

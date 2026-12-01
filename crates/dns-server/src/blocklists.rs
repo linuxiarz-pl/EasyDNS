@@ -55,12 +55,30 @@ fn state_path(cfg: &Config, name: &str) -> PathBuf {
 }
 
 pub fn load_state(cfg: &Config, name: &str) -> ListState {
-    std::fs::read(state_path(cfg, name)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    let path = state_path(cfg, name);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ListState::default(),
+        Err(e) => {
+            tracing::warn!(list = %name, path = %path.display(), error = %e, "cannot load block list state; using defaults");
+            return ListState::default();
+        }
+    };
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        tracing::warn!(list = %name, path = %path.display(), error = %e, "invalid block list state; using defaults");
+        ListState::default()
+    })
 }
 
 fn save_state(cfg: &Config, name: &str, s: &ListState) {
-    if let Ok(b) = serde_json::to_vec_pretty(s) {
-        let _ = dns_core::zonefile::atomic_write(&state_path(cfg, name), &b);
+    let path = state_path(cfg, name);
+    match serde_json::to_vec_pretty(s) {
+        Ok(bytes) => {
+            if let Err(e) = dns_core::zonefile::atomic_write(&path, &bytes) {
+                tracing::error!(list = %name, path = %path.display(), error = %e, "cannot save block list state");
+            }
+        }
+        Err(e) => tracing::error!(list = %name, path = %path.display(), error = %e, "cannot serialize block list state"),
     }
 }
 
@@ -107,7 +125,23 @@ pub async fn update_list(cfg: &Config, l: &BlocklistConfig, force: bool) -> Outc
         }
     }
     let hdr_refs: Vec<(&str, &str)> = hdrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let ca = cfg.policy.update_ca_file.as_ref().and_then(|p| std::fs::read(cfg.resolve_path(p)).ok());
+    let ca = match &cfg.policy.update_ca_file {
+        Some(p) => {
+            let path = cfg.resolve_path(p);
+            match std::fs::read(&path) {
+                Ok(bytes) => Some(bytes),
+                Err(e) => {
+                    tracing::error!(list = %l.name, path = %path.display(), error = %e, "cannot read configured update CA file");
+                    let message = format!("cannot read configured update CA file {}: {e}; previous copy kept", path.display());
+                    st.ok = false;
+                    st.message = message.clone();
+                    save_state(cfg, &l.name, &st);
+                    return Outcome { name: l.name.clone(), changed: false, ok: false, message };
+                }
+            }
+        }
+        None => None,
+    };
     let r = dns_core::tls::https_get_with(url, TIMEOUT, MAX_LIST_BYTES, &hdr_refs, ca.as_deref()).await;
     let (changed, ok, message) = match r {
         Ok(resp) if resp.status == 304 => (false, true, "not modified".to_string()),
@@ -197,6 +231,22 @@ pub async fn tick(shared: &Shared) -> Vec<Outcome> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corrupt_state_is_detected_and_reset_without_panic() {
+        let dir = std::env::temp_dir().join(format!("edns-blockstate-{}", std::process::id()));
+        let mut cfg = Config::default();
+        cfg.server.data_dir = dir.clone();
+        let path = state_path(&cfg, "bad-list");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        assert_eq!(load_state(&cfg, "bad-list"), ListState::default());
+        std::fs::write(&path, "corrupted json").unwrap();
+        assert_eq!(load_state(&cfg, "bad-list"), ListState::default());
+        let expected = ListState { last_attempt: 123, ..Default::default() };
+        save_state(&cfg, "bad-list", &expected);
+        assert_eq!(load_state(&cfg, "bad-list"), expected);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn plausibility() {

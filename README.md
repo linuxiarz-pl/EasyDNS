@@ -8,17 +8,17 @@ resolver**, a **Forwarder** and any **Hybrid** combination of them - and comes w
 
 > Migration from BIND: [docs/migration-from-bind.md](docs/migration-from-bind.md) - Feature status and gaps: [docs/spec-gaps.md](docs/spec-gaps.md)
 
-## Project status: 0.1.7 
+## Project status: 0.1.8
 
 All DNS roles listed below are implemented. The repository includes unit and loopback
 integration tests for DNS, transfers, DNSSEC and the REST API.
 
-Version **0.1.7** builds on API-managed Secondary zones, settings, upstreams,
-ACLs, views and rate limits. It adds atomic ETag checks for record writes,
-fail-safe signed-zone and Secondary transfer persistence, explicit zone reload
-errors and protections against file/overlay ACL and view ownership conflicts.
-See [REST API](docs/api.md). Run Rust/DNSSEC regressions and verify disk failure
-handling on the target platform before production deployment.
+Version **0.1.8** retains the 0.1.7 durability and API protections, adds
+reliable operational error reporting for API services, audit logs, blocklists,
+DNSSEC key state, RFC 5011 anchors, secondary freshness metadata, catalog files,
+cache snapshots, IXFR journals and API rollback. Disk/permission/JSON errors are
+reported with file and operation context, rather than silently treated as missing
+state. Normal client/protocol noise remains at DEBUG.
 
 ## Features
 
@@ -233,7 +233,7 @@ Every item of the previous roadmap except the API and benchmark items below - de
   mostly for memory (same machine, one core):
 
   | | 0.1.3 | 0.1.4 | BIND 9.18 |
-  |---|---|---|---|
+  | --- | --- | --- | --- |
   | two 10 000-record zones (one signed) | 141-153 MB | 65-77 MB | 52-53 MB |
   | 1 M-record zone: load / memory | 10 s / 1.35-1.6 GB | 1.6 s / 350 MB | 1.1-2.6 s / 311 MB |
   | 100 000 names signed (NSEC3): restart / memory | 4.9 s / 545 MB | 2.4 s / 220 MB | 2.0 s / 172 MB (pre-signed) |

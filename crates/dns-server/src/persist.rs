@@ -29,7 +29,8 @@ pub fn save(shared: &Shared) -> Result<usize, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("cannot restrict cache snapshot permissions on {}: {e}", p.display()))?;
     }
     Ok(n)
 }

@@ -89,7 +89,10 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, toki
     fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::UnixListener>) -> Self {
         match stream.io().peer_cred() {
             Ok(c) => UnixPeer { uid: Some(c.uid()), pid: c.pid() },
-            Err(_) => UnixPeer { uid: None, pid: None },
+            Err(e) => {
+                tracing::debug!(error = %e, "cannot obtain control socket peer credentials; request will not be trusted");
+                UnixPeer { uid: None, pid: None }
+            }
         }
     }
 }
@@ -117,12 +120,19 @@ pub async fn serve_unix(state: Arc<ApiState>, path: std::path::PathBuf, mut shut
     let app = unix_router(state).into_make_service_with_connect_info::<UnixPeer>();
     let cleanup = path.clone();
     tokio::spawn(async move {
-        let _ = axum::serve(l, app)
+        if let Err(e) = axum::serve(l, app)
             .with_graceful_shutdown(async move {
                 let _ = shutdown.changed().await;
             })
-            .await;
-        let _ = std::fs::remove_file(&cleanup);
+            .await
+        {
+            tracing::error!(path = %cleanup.display(), error = %e, "control socket server stopped with an error");
+        }
+        if let Err(e) = std::fs::remove_file(&cleanup) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(path = %cleanup.display(), error = %e, "cannot remove control socket");
+            }
+        }
     });
     tracing::info!(path = %path.display(), "control socket listening");
     Ok(())
@@ -134,11 +144,14 @@ pub async fn serve_api(state: Arc<ApiState>, addr: SocketAddr, mut shutdown: wat
     let bound = l.local_addr().map_err(|e| e.to_string())?;
     let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
     tokio::spawn(async move {
-        let _ = axum::serve(l, app)
+        if let Err(e) = axum::serve(l, app)
             .with_graceful_shutdown(async move {
                 let _ = shutdown.changed().await;
             })
-            .await;
+            .await
+        {
+            tracing::error!(%bound, error = %e, "REST API server stopped with an error");
+        }
     });
     tracing::info!(%bound, "REST API listening");
     Ok(bound)
@@ -179,11 +192,14 @@ pub async fn serve_metrics(server: Arc<ServerHandle>, addr: SocketAddr, mut shut
         )
         .route("/healthz", get(|| async { "ok\n" }));
     tokio::spawn(async move {
-        let _ = axum::serve(l, app)
+        if let Err(e) = axum::serve(l, app)
             .with_graceful_shutdown(async move {
                 let _ = shutdown.changed().await;
             })
-            .await;
+            .await
+        {
+            tracing::error!(%bound, error = %e, "metrics server stopped with an error");
+        }
     });
     tracing::info!(%bound, "metrics listening");
     Ok(bound)

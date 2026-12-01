@@ -121,7 +121,21 @@ pub fn prepare(cfg: &mut Config) -> Result<(), String> {
             None => producer_file(cfg, cname),
         };
         // keep the serial when nothing changed
-        let old = std::fs::read_to_string(&path).ok().and_then(|t| dns_core::zonefile::parse_str(&t, cname, None).ok());
+        let old_text = match std::fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("catalog {cname}: cannot read producer zone {}: {e}", path.display())),
+        };
+        let old = match old_text {
+            Some(text) => match dns_core::zonefile::parse_str(&text, cname, None) {
+                Ok(records) => Some(records),
+                Err(e) => {
+                    tracing::warn!(catalog = %cname, path = %path.display(), error = %e, "invalid catalog producer zone; regenerating");
+                    None
+                }
+            },
+            None => None,
+        };
         let old_members: Option<BTreeSet<Name>> =
             old.as_ref().and_then(|r| Zone::from_records(cname, r.clone()).ok()).and_then(|z| members(&z).ok());
         let old_serial = old.as_ref().and_then(|r| {
@@ -151,8 +165,14 @@ pub fn prepare(cfg: &mut Config) -> Result<(), String> {
         if z.zone_type != ZoneType::Secondary {
             return Err(format!("zone {}: a consumer catalog must be a secondary zone", z.name));
         }
-        let Ok(text) = std::fs::read(members_file(cfg, cname)) else { continue };
-        let list: Vec<String> = serde_json::from_slice(&text).unwrap_or_default();
+        let path = members_file(cfg, cname);
+        let text = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("catalog {cname}: cannot read membership file {}: {e}", path.display())),
+        };
+        let list: Vec<String> = serde_json::from_slice(&text)
+            .map_err(|e| format!("catalog {cname}: invalid membership file {}: {e}", path.display()))?;
         for m in list.into_iter().take(MAX_MEMBERS) {
             let Ok(n) = dns_core::names::parse_name(&m) else { continue };
             if configured.contains(&n.to_lowercase()) || extra.iter().any(|e: &ZoneConfig| e.name.eq_ignore_ascii_case(&m)) {
@@ -176,7 +196,12 @@ pub fn update_members(cfg: &Config, catalog: &Name, zone: &Zone) -> Result<bool,
     let m = members(zone)?;
     let list: Vec<String> = m.iter().map(|n| n.to_ascii()).collect();
     let path = members_file(cfg, catalog);
-    let old: Option<Vec<String>> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let old = match std::fs::read(&path) {
+        Ok(bytes) => Some(serde_json::from_slice::<Vec<String>>(&bytes)
+            .map_err(|e| format!("catalog {catalog}: invalid membership file {}: {e}", path.display()))?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("catalog {catalog}: cannot read membership file {}: {e}", path.display())),
+    };
     if old.as_ref() == Some(&list) {
         return Ok(false);
     }

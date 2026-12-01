@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::store::{TransferEvent, ZoneEntry};
 use crate::xfr::{Applied, apply_transfer};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct Meta {
     last_success_unix: u64,
     serial: u32,
@@ -32,10 +32,50 @@ fn meta_path(e: &ZoneEntry) -> std::path::PathBuf {
     p.into()
 }
 
+fn read_metadata(path: &std::path::Path) -> Result<Option<Meta>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read secondary freshness metadata {}: {e}", path.display())),
+    };
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|e| format!("invalid secondary freshness metadata {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod persistence_tests {
+    use super::*;
+
+    #[test]
+    fn secondary_metadata_differentiates_absence_and_corruption() {
+        let dir = std::env::temp_dir().join(format!("edns-meta-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("example.zone.meta.json");
+        let _ = std::fs::remove_file(&path);
+        assert!(read_metadata(&path).unwrap().is_none());
+        std::fs::write(&path, "bad json").unwrap();
+        assert!(read_metadata(&path).unwrap_err().contains("invalid secondary freshness metadata"));
+        std::fs::write(&path, r#"{"last_success_unix":123,"serial":100,"primary":"127.0.0.1:53"}"#).unwrap();
+        assert_eq!(read_metadata(&path).unwrap().unwrap().serial, 100);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// Load the persisted snapshot at startup.
 pub fn load_snapshot(e: &ZoneEntry) {
-    if !e.file.is_file() {
-        return;
+    match std::fs::metadata(&e.file) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => {
+            tracing::error!(zone = %e.name, path = %e.file.display(), "secondary snapshot path is not a regular file");
+            return;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            tracing::error!(zone = %e.name, path = %e.file.display(), error = %err, "cannot inspect secondary snapshot");
+            return;
+        }
     }
     let zone = match crate::zone::Zone::from_file(&e.file, &e.name, usize::MAX, &|_| true) {
         Ok(z) => z,
@@ -45,7 +85,13 @@ pub fn load_snapshot(e: &ZoneEntry) {
         }
     };
     let (_, _, expire, _) = zone.soa_timers();
-    let meta: Option<Meta> = std::fs::read_to_string(meta_path(e)).ok().and_then(|s| serde_json::from_str(&s).ok());
+    let meta = match read_metadata(&meta_path(e)) {
+        Ok(meta) => meta,
+        Err(err) => {
+            tracing::warn!(zone = %e.name, error = %err, "secondary freshness metadata unavailable; snapshot will be treated as expired");
+            None
+        }
+    };
     // Never trust freshness metadata from a partially completed disk commit.
     let meta = meta.filter(|m| m.serial == zone.serial());
     let last = meta.as_ref().map(|m| m.last_success_unix).unwrap_or(0);
@@ -78,7 +124,13 @@ fn persist_metadata(e: &ZoneEntry, serial: u32, primary: SocketAddr) -> Result<(
 /// Repair a missing or stale snapshot when the remote and in-memory SOA match.
 fn persist_meta_only(e: &ZoneEntry, primary: SocketAddr) -> Result<(), String> {
     let Some(zone) = e.snapshot_any() else { return Err("secondary snapshot not loaded".into()) };
-    let meta_serial = std::fs::read_to_string(meta_path(e)).ok().and_then(|s| serde_json::from_str::<Meta>(&s).ok()).map(|m| m.serial);
+    let meta_serial = match read_metadata(&meta_path(e)) {
+        Ok(meta) => meta.map(|m| m.serial),
+        Err(err) => {
+            tracing::warn!(zone = %e.name, error = %err, "secondary freshness metadata needs repair");
+            None
+        }
+    };
     if !e.file.is_file() || meta_serial != Some(zone.serial()) {
         return persist_snapshot(e, &zone, primary);
     }

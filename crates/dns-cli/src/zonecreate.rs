@@ -157,7 +157,9 @@ fn chown_like_parent(path: &Path) {
     if let Some(meta) = path.parent().and_then(|p| std::fs::metadata(p).ok()) {
         use std::os::unix::fs::MetadataExt;
         // as root: give the file to the owner of the directory (the easydns user)
-        let _ = std::os::unix::fs::chown(path, Some(meta.uid()), Some(meta.gid()));
+        if let Err(e) = std::os::unix::fs::chown(path, Some(meta.uid()), Some(meta.gid())) {
+            eprintln!("warning: cannot set owner of {}: {e}", path.display());
+        }
     }
 }
 
@@ -172,7 +174,8 @@ fn write_new(path: &Path, text: &str, force: bool, mode: u32) -> Result<(), Stri
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("cannot set permissions on {}: {e}", path.display()))?;
     }
     #[cfg(not(unix))]
     let _ = mode;

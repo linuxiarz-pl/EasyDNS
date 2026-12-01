@@ -64,7 +64,7 @@ impl Runtime {
             if cfg.recursion.dnssec_validation && cfg.recursion.rfc5011 {
                 if let Some(v) = r.validator() {
                     // managed (RFC 5011) keys replace the configured/built-in DNSKEY anchors
-                    let mut m = crate::trust_anchors::load(&cfg);
+                    let mut m = crate::trust_anchors::load(&cfg)?;
                     crate::trust_anchors::apply(&mut m, v);
                 }
             }

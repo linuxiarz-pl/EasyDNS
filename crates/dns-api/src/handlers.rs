@@ -176,16 +176,17 @@ pub async fn zone_show(State(st): St, Path(zone): Path<String>) -> Response {
     };
     let serial = e.current().map(|z| z.serial()).unwrap_or(0);
     let mut v = zone_summary(&e);
+    let cfg = st.server.shared.rt().cfg.clone();
+    let overlay = match cfg.load_overlay() {
+        Ok(overlay) => overlay,
+        Err(err) => {
+            tracing::error!(path = %cfg.overlay_path().display(), error = %err, "cannot inspect API zone: overlay unreadable");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "cannot load API overlay; check server logs");
+        }
+    };
     v["api_managed"] = json!(
         e.config.source.is_none()
-            && st
-                .server
-                .shared
-                .rt()
-                .cfg
-                .load_overlay()
-                .ok()
-                .is_some_and(|o| { o.zones.iter().any(|z| dns_core::names::parse_name(&z.name).ok().as_ref() == Some(&e.name)) })
+            && overlay.zones.iter().any(|z| dns_core::names::parse_name(&z.name).ok().as_ref() == Some(&e.name))
     );
     v["config"] = serde_json::to_value(&e.config).unwrap_or(Value::Null);
     v["settings_etag"] = json!(settings_etag(&e.config));
@@ -231,7 +232,10 @@ fn overlay_guard() -> std::sync::MutexGuard<'static, ()> {
 fn commit_overlay(st: &ApiState, cfg: &Config, old: &ApiOverlay, new: &ApiOverlay) -> Result<(), Response> {
     persist_overlay(cfg, new)?;
     if let Err(r) = reload(st) {
-        let _ = persist_overlay(cfg, old);
+        if persist_overlay(cfg, old).is_err() {
+            tracing::error!(path = %cfg.overlay_path().display(), "API overlay rollback failed; disk and running configuration may differ");
+            return Err(error(StatusCode::INTERNAL_SERVER_ERROR, "reload rejected configuration and restoring the previous overlay failed; check server logs"));
+        }
         return Err(r);
     }
     Ok(())
@@ -242,13 +246,22 @@ fn api_zone<'a>(overlay: &'a mut ApiOverlay, name: &Name) -> Option<&'a mut Zone
 }
 
 fn persist_overlay(cfg: &Config, o: &ApiOverlay) -> Result<(), Response> {
-    let text = serde_norway::to_string(o).map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-    dns_core::zonefile::atomic_write(&cfg.overlay_path(), text.as_bytes())
-        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
+    let path = cfg.overlay_path();
+    let text = serde_norway::to_string(o).map_err(|e| {
+        tracing::error!(path = %path.display(), error = %e, "cannot serialize API configuration overlay");
+        error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())
+    })?;
+    dns_core::zonefile::atomic_write(&path, text.as_bytes()).map_err(|e| {
+        tracing::error!(path = %path.display(), error = %e, "cannot persist API configuration overlay");
+        error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())
+    })
 }
 
 fn reload(st: &ApiState) -> Result<dns_server::server::ReloadReport, Response> {
-    st.server.reload().map_err(|e| error(StatusCode::UNPROCESSABLE_ENTITY, &format!("reload failed, previous configuration kept: {e}")))
+    st.server.reload().map_err(|e| {
+        tracing::warn!(error = %e, "API configuration reload rejected; previous running configuration kept");
+        error(StatusCode::UNPROCESSABLE_ENTITY, &format!("reload failed, previous configuration kept: {e}"))
+    })
 }
 
 /// Create a primary or secondary zone. Both are API-overlay resources; a
@@ -352,7 +365,11 @@ pub async fn zone_create(State(st): St, Extension(c): Extension<Caller>, Json(b)
         Err(r) => {
             // The overlay is rolled back; remove only the file created by this request.
             if let Some(path) = &file {
-                let _ = std::fs::remove_file(path);
+                if let Err(e) = std::fs::remove_file(path) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!(zone = %name, path = %path.display(), error = %e, "cannot clean up rejected zone file");
+                    }
+                }
             }
             audit(&st, &c, "zone-create", &name.to_string(), "failed", "reload rejected configuration");
             r
@@ -603,7 +620,9 @@ pub async fn zone_delete(State(st): St, Extension(c): Extension<Caller>, Path(zo
                 let backup_dir = rt.cfg.data_dir().join("zones").join("deleted");
                 let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
                 let backup = backup_dir.join(format!("{}{}.zone", e.name.to_ascii(), nonce));
-                if std::fs::create_dir_all(&backup_dir).is_err() || std::fs::rename(&expected, &backup).is_err() {
+                if let Err(err) = std::fs::create_dir_all(&backup_dir).and_then(|_| std::fs::rename(&expected, &backup)) {
+                    tracing::error!(zone = %e.name, source = %expected.display(), destination = %backup.display(), error = %err,
+                        "deleted zone file could not be archived");
                     audit(&st, &c, "zone-delete", &e.name.to_string(), "warning", "zone removed; generated file could not be archived");
                     return ok(
                         json!({"deleted": true, "warning": "generated file could not be archived; remove the orphan file before recreating the zone"}),
@@ -848,7 +867,13 @@ fn upstream_id(address: &str) -> String {
 
 pub async fn upstreams_list(State(st): St) -> Response {
     let rt = st.server.shared.rt();
-    let overlay = rt.cfg.load_overlay().unwrap_or_default();
+    let overlay = match rt.cfg.load_overlay() {
+        Ok(overlay) => overlay,
+        Err(e) => {
+            tracing::error!(path = %rt.cfg.overlay_path().display(), error = %e, "cannot list API upstreams: overlay unreadable");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "cannot load API overlay; check server logs");
+        }
+    };
     let mut groups = Vec::new();
     if let Some(p) = &rt.router.default_pool {
         groups.push(json!({ "group": "default", "strategy": p.strategy,
@@ -1237,10 +1262,15 @@ pub async fn block_rules_list(State(st): St) -> Response {
 fn save_block_rules(st: &ApiState, cfg: &Config, old: &ApiOverlay, new: &ApiOverlay) -> Result<(), Response> {
     let file = cfg.data_dir().join("blocklists").join("api.txt");
     let content = |rules: &[String]| if rules.is_empty() { String::new() } else { rules.join("\n") + "\n" };
-    dns_core::zonefile::atomic_write(&file, content(&new.block_rules).as_bytes())
-        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    dns_core::zonefile::atomic_write(&file, content(&new.block_rules).as_bytes()).map_err(|e| {
+        tracing::error!(path = %file.display(), error = %e, "cannot persist API block rules");
+        error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())
+    })?;
     if let Err(r) = commit_overlay(st, cfg, old, new) {
-        let _ = dns_core::zonefile::atomic_write(&file, content(&old.block_rules).as_bytes());
+        if let Err(e) = dns_core::zonefile::atomic_write(&file, content(&old.block_rules).as_bytes()) {
+            tracing::error!(path = %file.display(), error = %e, "cannot restore API block rules after failed reload");
+            return Err(error(StatusCode::INTERNAL_SERVER_ERROR, "reload rejected block rules and restoring the previous list failed; check server logs"));
+        }
         return Err(r);
     }
     Ok(())

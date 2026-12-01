@@ -3,7 +3,7 @@
 ## Metrics (`metrics.listen`, default 127.0.0.1:9090, path `/metrics`)
 
 | Metric | Labels |
-|---|---|
+| --- | --- |
 | `dns_queries_total` | transport (udp, tcp, dot, doh) |
 | `dns_queries_by_type_total` | qtype (A, AAAA, ..., OTHER) |
 | `dns_responses_total` | rcode (NOERROR, NXDOMAIN, SERVFAIL, ...) |
@@ -35,3 +35,28 @@ transport, latency and a note (upstream used, block reason). Audit entries use t
 
 `/healthz` (metrics and API listeners), `/readyz` (API: all primary zones loaded),
 `/api/v1/health` (`degraded` when a secondary zone is expired).
+
+## Error diagnostics in 0.1.8
+
+Unexpected filesystem, state-deserialization, persistence, rollback and listener
+errors include the operation and relevant `path`, `zone`, `list`, or listener
+address, plus the underlying OS/parse error. Normal missing first-run state
+files are not reported as errors. Network-level errors for individual clients
+remain at DEBUG to avoid flooding logs on busy DNS servers.
+
+For a systemd deployment, view the last startup/reload errors with:
+
+```sh
+journalctl -u easydns -b -p warning --no-pager
+journalctl -u easydns -f
+```
+
+A failed start or rejected reload exposes the reason to the CLI and service
+logs; reload retains the previous active configuration. A corrupted RFC 5011
+state file or DNSSEC rollover timing file is a configuration/state error, not
+an indication to silently recreate a default trust anchor or restart key timing.
+Correct the offending file or restore it from a verified backup before retrying.
+
+**Audit durability:** an audit event is still emitted to the `audit` tracing
+stream, but an on-disk write may fail. Such failures are logged at ERROR; the
+current audit API does not provide a synchronous guarantee of disk persistence.

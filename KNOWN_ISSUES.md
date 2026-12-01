@@ -1,8 +1,9 @@
-# Known issues and limitations (0.1.7)
+# Known issues and limitations (0.1.8)
 
 Items that are **not** implemented are listed explicitly; none of them is faked by a stub.
 
 ## Not implemented
+
 - **RPZ `NSDNAME` / `NSIP` triggers** - zones using them load; those rules are reported and
   ignored. QNAME, client-IP and response-IP triggers work.
 - **Catalog zone properties** (`group`, `coo`) - producers do not write them, consumers
@@ -20,6 +21,7 @@ Items that are **not** implemented are listed explicitly; none of them is faked 
 - API token management endpoints, JWT/mTLS, user accounts.
 
 ## Limitations
+
 - Zone files changed through the API/DDNS are rewritten in canonical form; comments and
   `$INCLUDE` structure of the original file are not preserved (a backup is advisable).
 - `$INCLUDE`d files are parsed by the base parser only: DNSKEY/RRSIG/NSEC*/RFC 3597 records

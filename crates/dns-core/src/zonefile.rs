@@ -196,9 +196,8 @@ pub fn atomic_write(path: &Path, contents: &[u8]) -> CoreResult<()> {
         f.sync_all()?;
     }
     std::fs::rename(&tmp, path)?;
-    if let Ok(d) = std::fs::File::open(dir) {
-        let _ = d.sync_all();
-    }
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
 

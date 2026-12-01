@@ -93,20 +93,24 @@ pub fn state_path(key_file: &Path) -> PathBuf {
     key_file.with_extension("state")
 }
 
-/// Read the timing of a key; keys without a state file are active since the file was written.
-pub fn load_timing(key_file: &Path) -> (Timing, bool) {
-    if let Ok(b) = std::fs::read(state_path(key_file)) {
-        if let Ok(t) = serde_json::from_slice::<Timing>(&b) {
-            return (t, true);
+/// Read key timing. A missing state file denotes a manual key; corrupt or unreadable
+/// state is an error, never a request to reactivate an old key.
+pub fn load_timing(key_file: &Path) -> Result<(Timing, bool), String> {
+    let path = state_path(key_file);
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let timing = serde_json::from_slice::<Timing>(&bytes)
+                .map_err(|e| format!("invalid DNSSEC key timing {}: {e}", path.display()))?;
+            return Ok((timing, true));
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot read DNSSEC key timing {}: {e}", path.display())),
     }
-    let mtime = std::fs::metadata(key_file)
+    let modified = std::fs::metadata(key_file)
         .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    (Timing { created: mtime, published: 0, active: Some(0), ..Default::default() }, false)
+        .map_err(|e| format!("cannot inspect DNSSEC key {}: {e}", key_file.display()))?;
+    let mtime = modified.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    Ok((Timing { created: mtime, published: 0, active: Some(0), ..Default::default() }, false))
 }
 
 pub fn save_timing(key_file: &Path, t: &Timing) -> Result<(), String> {
@@ -204,6 +208,22 @@ mod tests {
     }
     fn active(since: u64) -> Timing {
         Timing { created: since, published: since, active: Some(since), ..Default::default() }
+    }
+
+    #[test]
+    fn malformed_key_timing_must_not_reactivate_a_managed_key() {
+        let dir = std::env::temp_dir().join(format!("edns-key-state-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("test.example.1234.csk.key");
+        std::fs::write(&key, "dummy private key").unwrap();
+        assert!(!load_timing(&key).unwrap().1);
+        let timing_file = state_path(&key);
+        std::fs::write(&timing_file, "invalid JSON").unwrap();
+        assert!(load_timing(&key).unwrap_err().contains("invalid DNSSEC key timing"));
+        let timing = Timing { created: 100, published: 101, active: Some(200), ..Default::default() };
+        save_timing(&key, &timing).unwrap();
+        assert_eq!(load_timing(&key).unwrap(), (timing, true));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

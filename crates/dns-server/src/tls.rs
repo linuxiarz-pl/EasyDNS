@@ -148,7 +148,14 @@ pub async fn serve_dot(shared: Arc<Shared>, listener: TcpListener, tls: Arc<Serv
     let idle = cfg.server.tcp_idle_timeout;
     loop {
         let (stream, peer) = tokio::select! {
-            r = listener.accept() => match r { Ok(v) => v, Err(_) => continue },
+            r = listener.accept() => match r {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(error = %e, "encrypted DNS listener accept failed; retrying");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            },
             _ = shutdown.changed() => break,
         };
         // without this, the TLS handshake waits ~40 ms on delayed ACKs (Nagle)
@@ -296,7 +303,14 @@ pub async fn serve_doh(shared: Arc<Shared>, listener: TcpListener, tls: Option<A
     let idle = cfg.server.tcp_idle_timeout.max(Duration::from_secs(30));
     loop {
         let (stream, peer) = tokio::select! {
-            r = listener.accept() => match r { Ok(v) => v, Err(_) => continue },
+            r = listener.accept() => match r {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(error = %e, "encrypted DNS listener accept failed; retrying");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            },
             _ = shutdown.changed() => break,
         };
         let _ = stream.set_nodelay(true);

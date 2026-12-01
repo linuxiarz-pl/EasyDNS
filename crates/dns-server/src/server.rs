@@ -62,7 +62,14 @@ async fn check_parent_ds(z: &ZoneEntry) {
                 recursion_desired: false,
                 ..Default::default()
             };
-            let Ok(ex) = dns_core::client::query(*a, &z.name, dns_core::proto::rr::RecordType::DS, &opts).await else { continue };
+            let ex = match dns_core::client::query(*a, &z.name, dns_core::proto::rr::RecordType::DS, &opts).await {
+                Ok(ex) => ex,
+                Err(err) => {
+                    tracing::debug!(zone = %z.name, key_tag = tag, agent = %a, error = %err,
+                        "could not query parental agent for published DNSSEC DS");
+                    continue;
+                }
+            };
             let seen = ex
                 .message
                 .answers
@@ -200,7 +207,7 @@ impl Server {
             match tokio::task::spawn_blocking(move || crate::persist::load(&sh)).await {
                 Ok(Ok(msg)) => tracing::info!("{msg}"),
                 Ok(Err(e)) => tracing::warn!(error = %e, "cache snapshot not used"),
-                Err(_) => {}
+                Err(e) => tracing::error!(error = %e, "cache snapshot loading task failed"),
             }
             let shared = Arc::clone(&shared);
             let mut rx = rx.clone();
@@ -215,8 +222,10 @@ impl Server {
                         continue;
                     }
                     let sh = Arc::clone(&shared);
-                    if let Ok(Err(e)) = tokio::task::spawn_blocking(move || crate::persist::save(&sh)).await {
-                        tracing::warn!(error = %e, "writing the cache snapshot failed");
+                    match tokio::task::spawn_blocking(move || crate::persist::save(&sh)).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => tracing::warn!(error = %e, "writing the cache snapshot failed"),
+                        Err(e) => tracing::error!(error = %e, "cache snapshot saving task failed"),
                     }
                 }
             }));
@@ -463,8 +472,12 @@ impl ServerHandle {
             z.refresh_trigger.notify_one();
         }
         let tasks: Vec<JoinHandle<()>> = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|e| e.into_inner()));
-        for t in tasks {
-            let _ = tokio::time::timeout(Duration::from_secs(5), t).await;
+        for task in tasks {
+            match tokio::time::timeout(Duration::from_secs(5), task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::error!(error = %e, "server listener task failed during shutdown"),
+                Err(e) => tracing::warn!(error = %e, "timed out waiting for server listener during shutdown"),
+            }
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let persist = {
@@ -476,7 +489,7 @@ impl ServerHandle {
             match tokio::task::spawn_blocking(move || crate::persist::save(&sh)).await {
                 Ok(Ok(n)) => tracing::info!(entries = n, "cache snapshot written"),
                 Ok(Err(e)) => tracing::warn!(error = %e, "writing the cache snapshot failed"),
-                Err(_) => {}
+                Err(e) => tracing::error!(error = %e, "cache snapshot shutdown task failed"),
             }
         }
         while self.shared.metrics.inflight.load(std::sync::atomic::Ordering::Relaxed) > 0 && tokio::time::Instant::now() < deadline {
