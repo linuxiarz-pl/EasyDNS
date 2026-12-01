@@ -584,3 +584,104 @@ async fn fast_path_matches_full_path() {
         slow.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_concurrent_record_edits_only_one_serial_cas_succeeds() {
+    let dir = tmpdir("audit-cas");
+    let h = start(&dir, &primary_yaml(&dir, "")).await;
+    let entry = h.shared.rt().zones.get(&n("example.com.")).unwrap();
+    let serial = entry.current().unwrap().serial();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let mut tasks = Vec::new();
+    for suffix in [11, 12] {
+        let entry = std::sync::Arc::clone(&entry);
+        let barrier = std::sync::Arc::clone(&barrier);
+        tasks.push(std::thread::spawn(move || {
+            let record = Record::from_rdata(
+                n("cas.example.com."), 300, RData::A(A::new(192, 0, 2, suffix)),
+            );
+            barrier.wait();
+            entry.modify_if_serial(serial, &[], &[record]).unwrap()
+        }));
+    }
+    barrier.wait();
+    let results: Vec<_> = tasks.into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(results.iter().filter(|r| r.is_some()).count(), 1, "exactly one update must commit");
+    assert_eq!(results.iter().filter(|r| r.is_none()).count(), 1, "the stale writer must get HTTP 412");
+    let current = entry.current().unwrap();
+    assert!(dns_core::serial::is_newer(current.serial(), serial));
+    assert_eq!(current.all_records().iter().filter(|r| r.name == n("cas.example.com.")).count(), 1);
+    assert_eq!(entry.modify_if_serial(serial, &[], &[]).unwrap(), None, "no-op with stale ETag is also rejected");
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_reload_reports_rejected_primary_file_and_recovers() {
+    let dir = tmpdir("audit-reload");
+    let h = start(&dir, &primary_yaml(&dir, "")).await;
+    let entry = h.shared.rt().zones.get(&n("example.com.")).unwrap();
+    let old_serial = entry.current().unwrap().serial();
+    let old = std::fs::read_to_string(dir.join("example.com.zone")).unwrap();
+    let rejected = old.replace("192.0.2.10", "192.0.2.99");
+    assert_ne!(old, rejected);
+    std::fs::write(dir.join("example.com.zone"), &rejected).unwrap();
+    let report = h.reload().unwrap();
+    assert_eq!(report.zone_errors.len(), 1, "reload must not report silent success when SOA is stale");
+    assert!(report.zone_errors[0].contains("example.com"));
+    assert!(report.zone_errors[0].contains("serial"));
+    let entry = h.shared.rt().zones.get(&n("example.com.")).unwrap();
+    assert_eq!(entry.current().unwrap().serial(), old_serial);
+    let reply = q(h.bound.dns[0], "www.example.com.", RecordType::A).await;
+    assert_eq!(answers(&reply), vec!["A 192.0.2.10"]);
+
+    let corrected = rejected.replace(&old_serial.to_string(), &(old_serial + 1).to_string());
+    std::fs::write(dir.join("example.com.zone"), corrected).unwrap();
+    let report = h.reload().unwrap();
+    assert!(report.zone_errors.is_empty(), "the corrected file should load: {:?}", report.zone_errors);
+    let reply = q(h.bound.dns[0], "www.example.com.", RecordType::A).await;
+    assert_eq!(answers(&reply), vec!["A 192.0.2.99"]);
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_secondary_transfer_failed_disk_write_is_not_reported_as_success() {
+    let pdir = tmpdir("audit-secondary-primary");
+    let p = start(&pdir, &primary_yaml(&pdir, "")).await;
+    let paddr = p.bound.dns[0];
+    let sdir = tmpdir("audit-secondary-disk");
+    let snap = sdir.join("data/zones/secondary/example.com.zone");
+    // A directory at the destination forces atomic rename to fail without
+    // depending on test-process privileges or filesystem chmod semantics.
+    std::fs::create_dir_all(&snap).unwrap();
+    let yaml = format!(r#"
+server: {{ mode: secondary, listen: ["127.0.0.1:0"], data_dir: data }}
+keys:
+  - {{ name: xfr-key, algorithm: hmac-sha256, secret: "base64:{KEY_B64}" }}
+api: {{ enabled: false }}
+rate_limit: {{ enabled: false }}
+zones:
+  - name: example.com
+    type: secondary
+    primaries: ["{paddr}"]
+    transfer: {{ prefer: axfr, tsig_key: xfr-key }}
+"#);
+    let s = start(&sdir, &yaml).await;
+    let entry = s.shared.rt().zones.get(&n("example.com.")).unwrap();
+    let err = dns_authoritative::secondary::refresh_once(&entry).await.unwrap_err();
+    assert!(err.contains("snapshot"), "unexpected error: {err}");
+    assert!(entry.snapshot_any().is_none(), "failed persist must not install a new zone");
+    assert!(entry.transfers().iter().any(|event| !event.ok && event.error.as_ref().is_some_and(|s| s.contains("snapshot"))));
+    std::fs::remove_dir(&snap).unwrap();
+    let success = dns_authoritative::secondary::refresh_once(&entry).await.unwrap();
+    assert!(matches!(success, dns_authoritative::secondary::RefreshOutcome::Updated { .. }));
+    assert!(snap.is_file());
+    assert!(snap.with_extension("zone.meta.json").is_file());
+    assert!(entry.snapshot_any().is_some());
+    s.shutdown().await;
+    p.shutdown().await;
+
+    let recovered = start(&sdir, &yaml).await;
+    let entry = recovered.shared.rt().zones.get(&n("example.com.")).unwrap();
+    assert!(entry.snapshot_any().is_some(), "durable snapshot should be loaded on restart");
+    recovered.shutdown().await;
+}

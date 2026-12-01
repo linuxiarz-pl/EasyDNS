@@ -1,10 +1,8 @@
-# Known issues and limitations (0.1.5)
+# Known issues and limitations (0.1.7)
 
 Items that are **not** implemented are listed explicitly; none of them is faked by a stub.
 
 ## Not implemented
-- **Web panel** - developed as a separate project on top of the REST API (mockup in
-  `easydns-web/`, not packaged).
 - **RPZ `NSDNAME` / `NSIP` triggers** - zones using them load; those rules are reported and
   ignored. QNAME, client-IP and response-IP triggers work.
 - **Catalog zone properties** (`group`, `coo`) - producers do not write them, consumers
@@ -27,7 +25,12 @@ Items that are **not** implemented are listed explicitly; none of them is faked 
 - `$INCLUDE`d files are parsed by the base parser only: DNSKEY/RRSIG/NSEC*/RFC 3597 records
   must be in the main zone file.
 - Changes of listen addresses, TLS settings, API/metrics listen and cache size need a
-  restart; a reload reports them in `restart_required` instead of silently ignoring them.
+  restart; a reload reports them in `restart_required` (panel shows the warning).
+- A reload can keep the previous primary zone snapshot if an edited zone file has an invalid
+  or stale SOA serial; `zone_errors` lists every rejected file.
+- Signed zone source and signed-cache files use separate atomic writes; a power failure
+  between these writes may leave an older source, which the startup cache validation must
+  reject or re-sign.
 - Remote block lists are fetched by the server only when `policy.update_interval` (or a
   per-list `update_interval`) is set; otherwise by `easydns blocklists update` and its timer.
 - The persistent cache snapshot is ignored after an upgrade or a change of the routing

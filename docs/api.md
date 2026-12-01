@@ -25,8 +25,8 @@ Errors: `{"error": {"status": 403, "message": "..."}}`. Machine-readable descrip
 | GET | `/api/v1/status` | version, mode, roles, listeners, zone states |
 | GET | `/api/v1/stats` | counters, latency quantiles, cache hit rate |
 | GET/POST | `/api/v1/zones` | list (`?page&per_page&name&kind`) / create Primary (`zone_file` or `ns` + `hostmaster`) or Secondary (`kind: secondary`, `primaries: ["IP:port"]`) |
-| GET/PUT/DELETE | `/api/v1/zones/{zone}` | details + ETag / replace contents (`zone_file`) / delete API-created zone (409 for config zones; generated primary file archived under `data/zones/deleted/`) |
-| GET | `/api/v1/zones/{zone}/file` | Current loaded RR snapshot (normalized zone text and serial), not original source with comments/includes |
+| GET/PUT/DELETE | `/api/v1/zones/{zone}` | details + SOA-serial ETag / replace complete Primary zone (`zone_file`, `If-Match`, maximum 8 MiB): saves record **and SOA** edits atomically, returns `unchanged` on no-op, bumps unchanged serial automatically or accepts an explicitly newer RFC 1982 serial; 412 stale ETag, 422 invalid zone, 500 storage failure / delete API-created zone (409 for config zones; generated primary file archived under `data/zones/deleted/`) |
+| GET | `/api/v1/zones/{zone}/file` | Normalized editable zone and serial + ETag; unsigned source for DNSSEC-signed Primary zones (signatures regenerated during PUT), current snapshot for Secondary zones. Never returns original comments or `$INCLUDE` directives. |
 | PUT | `/api/v1/zones/{zone}/settings` | Update API-owned ACL/NOTIFY/views; Secondary `transfer` (preferred AXFR/IXFR, fallback, timeout, max records, outgoing TSIG key); Primary `journal_size`, `update_keys` and `update_acl`; optional `If-Match` with `settings_etag` from GET zone -> 412 on conflict; 409 for file-owned zone |
 | GET/POST | `/api/v1/zones/{zone}/records` | list (`?name&type&page&per_page`) / add `{name,type,ttl,data}` |
 | GET/PUT/DELETE | `/api/v1/zones/{zone}/records/{id}` | replace / delete; `If-Match: "<serial>"` -> 412 on conflict |
@@ -44,7 +44,7 @@ Errors: `{"error": {"status": 403, "message": "..."}}`. Machine-readable descrip
 | GET | `/api/v1/blocklists/rules` | List API-owned rules only, each with opaque ID |
 | PUT/DELETE | `/api/v1/blocklists/rules/{id}` | Edit or remove API-owned rule |
 | GET | `/api/v1/config/check` | Read-only disk/overlay configuration validation, no reload; returns `valid`, counts, and issues |
-| POST | `/api/v1/config/reload` | hot reload with rollback |
+| POST | `/api/v1/config/reload` | hot reload with rollback; returns `zone_errors` (rejected zone file) and `restart_required` (pending restart), with partial status in audit |
 | GET | `/api/v1/audit` | audit log tail (`?n=`) |
 | GET | `/api/v1/query?name=&type=` | resolve through this server |
 
@@ -69,7 +69,7 @@ curl -X POST -H "Authorization: Bearer $T" -H 'Content-Type: application/json' \
 
 The API does **not** overwrite definitions from `config.yaml` or included BIND/YAML files. Those definitions retain their existing update procedure. `GET /zones/{zone}/file` exports the **current normalized RR snapshot**, not the original text, comments or `$INCLUDE` structure. ACL/view creation requires valid references; changing a remote Primary's transfer ACL is a separate operation on that installation. TSIG key *names* may be selected for an API-owned zone, while TSIG secret creation, renewal and distribution remain file/secret-manager operations. On Secondary, `transfer.tsig_key` signs outgoing SOA/AXFR/IXFR; on Primary, top-level `transfer_tsig_key` gates incoming transfers. Primary DDNS update ACL via this API is rejected unless a signing key/update policy is configured, preventing accidental unsigned updates. `GET /config/check` runs schema and static validation, not live bind/transfer checks.
 
-Native clustering/election/quorum, multi-server replication orchestration, OS process lifecycle, listener changes requiring restart, DNSSEC key generation/rotation, per-zone QPS and historical query logs are **not claimed** as REST functions in 0.1.6. `GET /audit` is administrative audit, not a DNS query log. Views from the overlay follow file-owned views in match order. API upstream addresses can exist while default resolution is not using a forwarder; those are listed separately as inactive. Upstream/record IDs are opaque and can change after updates.
+Native clustering/election/quorum, multi-server replication orchestration, OS process lifecycle, listener changes requiring restart, DNSSEC key generation/rotation, per-zone QPS and historical query logs are **not claimed** as REST functions in 0.1.7. `GET /audit` is administrative audit, not a DNS query log. Views from the overlay follow file-owned views in match order. API upstream addresses can exist while default resolution is not using a forwarder; those are listed separately as inactive. Upstream/record IDs are opaque and can change after updates.
 
 ### Examples
 

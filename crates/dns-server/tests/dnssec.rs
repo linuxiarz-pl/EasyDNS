@@ -234,3 +234,29 @@ async fn signed_zone_changes_are_resigned_and_persisted() {
     assert_eq!(h2.shared.rt().zones.get(&n("example.com.")).unwrap().ds_records().len(), 1);
     h2.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_dnssec_cache_write_failure_keeps_source_and_live_zone() {
+    let dir = tmpdir("audit-dnssec-commit");
+    keygen(&kdir(&dir, "example.com."), "example.com.");
+    let zone = "$TTL 300\n@ IN SOA ns hm 10 3600 600 86400 60\n@ IN NS ns\nns IN A 127.0.0.1\n".to_string();
+    let h = server(&dir, "p", "127.0.0.2", free_port(), &[("example.com.", zone, true)]).await;
+    let entry = h.shared.rt().zones.get(&n("example.com.")).unwrap();
+    let old_serial = entry.current().unwrap().serial();
+    let src = dir.join("p/example.com.zone");
+    let old_source = std::fs::read_to_string(&src).unwrap();
+    let signed = dir.join("p/data/zones/signed/example.com.zone");
+    assert!(signed.is_file());
+    std::fs::remove_file(&signed).unwrap();
+    std::fs::create_dir(&signed).unwrap();
+    let rec = dns_core::proto::rr::Record::from_rdata(
+        n("blocked.example.com."), 300,
+        dns_core::proto::rr::RData::A(dns_core::proto::rr::rdata::A::new(192, 0, 2, 55)),
+    );
+    let err = entry.modify_if_serial(old_serial, &[], &[rec]).unwrap_err();
+    assert!(err.contains("persist DNSSEC"), "unexpected error: {err}");
+    assert_eq!(entry.current().unwrap().serial(), old_serial);
+    assert_eq!(std::fs::read_to_string(&src).unwrap(), old_source, "failed signed-cache write must not change source");
+    std::fs::remove_dir(&signed).unwrap();
+    h.shutdown().await;
+}

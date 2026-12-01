@@ -15,6 +15,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post, put};
 use dns_server::ServerHandle;
 use tokio::net::TcpListener;
@@ -46,7 +47,9 @@ fn routes() -> Router<Arc<ApiState>> {
         .route("/status", get(status))
         .route("/stats", get(stats))
         .route("/zones", get(zones_list).post(zone_create))
-        .route("/zones/{zone}", get(zone_show).put(zone_replace).delete(zone_delete))
+        // Full-zone editor accepts substantially larger payloads than Axum's
+        // 2 MiB JSON default. Other API mutation routes retain that default.
+        .route("/zones/{zone}", get(zone_show).put(zone_replace).delete(zone_delete).layer(DefaultBodyLimit::max(16 << 20)))
         .route("/zones/{zone}/file", get(zone_file))
         .route("/zones/{zone}/settings", put(zone_settings))
         .route("/zones/{zone}/records", get(records_list).post(record_add))

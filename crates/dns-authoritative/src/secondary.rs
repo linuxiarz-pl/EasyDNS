@@ -46,6 +46,8 @@ pub fn load_snapshot(e: &ZoneEntry) {
     };
     let (_, _, expire, _) = zone.soa_timers();
     let meta: Option<Meta> = std::fs::read_to_string(meta_path(e)).ok().and_then(|s| serde_json::from_str(&s).ok());
+    // Never trust freshness metadata from a partially completed disk commit.
+    let meta = meta.filter(|m| m.serial == zone.serial());
     let last = meta.as_ref().map(|m| m.last_success_unix).unwrap_or(0);
     let expired = now().saturating_sub(last) > u64::from(expire);
     tracing::info!(zone = %e.name, serial = zone.serial(), expired, "loaded secondary snapshot");
@@ -58,17 +60,33 @@ pub fn load_snapshot(e: &ZoneEntry) {
     });
 }
 
-fn persist(e: &ZoneEntry, primary: SocketAddr) {
-    let Some(z) = e.snapshot_any() else { return };
-    let text = dns_core::zonefile::emit(&e.name, &z.all_records());
-    if let Err(err) = dns_core::zonefile::atomic_write(&e.file, text.as_bytes()) {
-        tracing::error!(zone = %e.name, error = %err, "failed to persist snapshot");
-        return;
+/// Persist the candidate *before* publishing it. A failed disk write must
+/// never be reported as a successful transfer or acknowledged as a new SOA.
+fn persist_snapshot(e: &ZoneEntry, zone: &crate::zone::Zone, primary: SocketAddr) -> Result<(), String> {
+    let text = dns_core::zonefile::emit(&e.name, &zone.all_records());
+    dns_core::zonefile::atomic_write(&e.file, text.as_bytes())
+        .map_err(|err| format!("secondary snapshot {}: {err}", e.file.display()))?;
+    persist_metadata(e, zone.serial(), primary)
+}
+
+fn persist_metadata(e: &ZoneEntry, serial: u32, primary: SocketAddr) -> Result<(), String> {
+    let meta = Meta { last_success_unix: now(), serial, primary: primary.to_string() };
+    let text = serde_json::to_string(&meta).map_err(|err| format!("secondary metadata serialize: {err}"))?;
+    dns_core::zonefile::atomic_write(&meta_path(e), text.as_bytes())
+        .map_err(|err| format!("secondary metadata {}: {err}", meta_path(e).display()))
+}
+
+/// Repair a missing or stale snapshot when the remote and in-memory SOA match.
+fn persist_meta_only(e: &ZoneEntry, primary: SocketAddr) -> Result<(), String> {
+    let Some(zone) = e.snapshot_any() else { return Err("secondary snapshot not loaded".into()) };
+    let meta_serial = std::fs::read_to_string(meta_path(e))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Meta>(&s).ok())
+        .map(|m| m.serial);
+    if !e.file.is_file() || meta_serial != Some(zone.serial()) {
+        return persist_snapshot(e, &zone, primary);
     }
-    let meta = Meta { last_success_unix: now(), serial: z.serial(), primary: primary.to_string() };
-    if let Ok(s) = serde_json::to_string(&meta) {
-        let _ = dns_core::zonefile::atomic_write(&meta_path(e), s.as_bytes());
-    }
+    persist_metadata(e, zone.serial(), primary)
 }
 
 /// Outcome of one refresh attempt.
@@ -126,7 +144,8 @@ async fn do_transfer(e: &ZoneEntry, primary: SocketAddr, ixfr: bool) -> Result<R
         Ok(stream) => {
             ev.records = stream.records.len();
             match apply_transfer(&e.name, current.as_deref(), &stream.records, e.max_records) {
-                Ok(Applied::UpToDate) => Ok(RefreshOutcome::UpToDate(current.map(|z| z.serial()).unwrap_or(0))),
+                Ok(Applied::UpToDate) => persist_meta_only(e, primary)
+                    .map(|()| RefreshOutcome::UpToDate(current.as_ref().map(|z| z.serial()).unwrap_or(0))),
                 Ok(Applied::Full(z)) => {
                     let serial = z.serial();
                     let diffs = match &current {
@@ -136,15 +155,25 @@ async fn do_transfer(e: &ZoneEntry, primary: SocketAddr, ixfr: bool) -> Result<R
                         }
                         _ => Vec::new(),
                     };
-                    e.install(z, diffs);
-                    let kind = if label == "IXFR" { "IXFR(AXFR-style)" } else { "AXFR" };
-                    ev.kind = kind.into();
-                    Ok(RefreshOutcome::Updated { serial, kind })
+                    match persist_snapshot(e, &z, primary) {
+                        Ok(()) => {
+                            e.install(z, diffs);
+                            let kind = if label == "IXFR" { "IXFR(AXFR-style)" } else { "AXFR" };
+                            ev.kind = kind.into();
+                            Ok(RefreshOutcome::Updated { serial, kind })
+                        }
+                        Err(err) => Err(err),
+                    }
                 }
                 Ok(Applied::Incremental(z, diffs)) => {
                     let serial = z.serial();
-                    e.install(z, diffs);
-                    Ok(RefreshOutcome::Updated { serial, kind: "IXFR" })
+                    match persist_snapshot(e, &z, primary) {
+                        Ok(()) => {
+                            e.install(z, diffs);
+                            Ok(RefreshOutcome::Updated { serial, kind: "IXFR" })
+                        }
+                        Err(err) => Err(err),
+                    }
                 }
                 Err(err) => Err(format!("transfer rejected: {err}")),
             }
@@ -164,6 +193,7 @@ async fn do_transfer(e: &ZoneEntry, primary: SocketAddr, ixfr: bool) -> Result<R
 
 /// One refresh cycle against the configured primaries (in order).
 pub async fn refresh_once(e: &ZoneEntry) -> Result<RefreshOutcome, String> {
+    let _refresh_guard = e.refresh_lock.lock().await;
     let mut errors = Vec::new();
     for &primary in &e.config.primaries {
         let remote = match primary_serial(e, primary).await {
@@ -179,9 +209,16 @@ pub async fn refresh_once(e: &ZoneEntry) -> Result<RefreshOutcome, String> {
         {
             if remote != z.serial() {
                 tracing::warn!(zone = %e.name, local = z.serial(), remote, %primary, "primary serial is older than ours; not transferring");
+                errors.push(format!("{primary}: primary serial {remote} older than local {}", z.serial()));
+                continue;
             }
-            persist_meta_only(e, primary);
-            return Ok(RefreshOutcome::UpToDate(z.serial()));
+            match persist_meta_only(e, primary) {
+                Ok(()) => return Ok(RefreshOutcome::UpToDate(z.serial())),
+                Err(err) => {
+                    errors.push(format!("{primary}: {err}"));
+                    continue;
+                }
+            }
         }
         let want_ixfr = e.config.transfer.prefer == TransferPreference::Ixfr && current.is_some();
         let res = match do_transfer(e, primary, want_ixfr).await {
@@ -193,7 +230,6 @@ pub async fn refresh_once(e: &ZoneEntry) -> Result<RefreshOutcome, String> {
         };
         match res {
             Ok(o) => {
-                persist(e, primary);
                 e.update_status(|s| s.source = Some(primary.to_string()));
                 return Ok(o);
             }
@@ -201,18 +237,6 @@ pub async fn refresh_once(e: &ZoneEntry) -> Result<RefreshOutcome, String> {
         }
     }
     Err(if errors.is_empty() { "no primaries configured".into() } else { errors.join("; ") })
-}
-
-fn persist_meta_only(e: &ZoneEntry, primary: SocketAddr) {
-    if let Some(z) = e.snapshot_any() {
-        let meta = Meta { last_success_unix: now(), serial: z.serial(), primary: primary.to_string() };
-        if let Ok(s) = serde_json::to_string(&meta) {
-            let _ = dns_core::zonefile::atomic_write(&meta_path(e), s.as_bytes());
-        }
-        if !e.file.is_file() {
-            persist(e, primary);
-        }
-    }
 }
 
 /// Long-running refresh task for one secondary zone.

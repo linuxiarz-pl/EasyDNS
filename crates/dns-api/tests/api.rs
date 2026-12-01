@@ -123,6 +123,52 @@ zones: [ {{ name: example.test, type: primary, file: z.zone }} ]
     assert_eq!(a("PUT", "/api/v1/zones/example.test/settings".into(), Some("admin-secret"),
         Some(json!({"transfer_acl": ["0.0.0.0/0"]})), "").await.unwrap().0, 409);
 
+    // Full replacement must preserve edited SOA fields (including TTL and
+    // refresh timers), not just the non-SOA record diff. It must persist in
+    // the configured source file, survive reload and reject stale edits.
+    let updated = "$ORIGIN example.test.\n@ 120 IN SOA ns.example.test. hostmaster.example.test. 3 7200 1800 1209600 600\n@ 60 IN NS ns.example.test.\nns.example.test. 60 IN A 127.0.0.1\nwww.example.test. 120 IN A 192.0.2.77\n";
+    let (s, v, _) = a("PUT", "/api/v1/zones/example.test".into(), Some("admin-secret"),
+        Some(json!({"zone_file": updated})), "If-Match: \"3\"\r\n").await.unwrap();
+    assert_eq!(s, 200, "{v}");
+    assert_eq!((v["serial"].as_u64(), v["unchanged"].as_bool()), (Some(4), Some(false)));
+    let (s, v, _) = a("GET", "/api/v1/zones/example.test/file".into(), Some("reader-secret"), None, "").await.unwrap();
+    assert_eq!(s, 200, "{v}");
+    let exported = v["zone_file"].as_str().unwrap().to_string();
+    assert!(exported.contains("192.0.2.77") && exported.contains(" 7200 1800 1209600 600"), "{exported}");
+    assert!(std::fs::read_to_string(dir.join("z.zone")).unwrap().contains("192.0.2.77"));
+    assert_eq!(a("PUT", "/api/v1/zones/example.test".into(), Some("admin-secret"),
+        Some(json!({"zone_file": updated})), "If-Match: \"3\"\r\n").await.unwrap().0, 412);
+    let (s, v, _) = a("PUT", "/api/v1/zones/example.test".into(), Some("admin-secret"),
+        Some(json!({"zone_file": exported})), "If-Match: \"4\"\r\n").await.unwrap();
+    assert_eq!(s, 200, "{v}");
+    assert_eq!((v["serial"].as_u64(), v["unchanged"].as_bool()), (Some(4), Some(true)));
+    assert_eq!(a("PUT", "/api/v1/zones/example.test".into(), Some("admin-secret"),
+        Some(json!({"zone_file": "$ORIGIN example.test.\n@ 60 IN NS ns.example.test.\n"})),
+        "If-Match: \"4\"\r\n").await.unwrap().0, 422);
+    // Updating SOA alone (without changes to any other record) is a real
+    // replacement and cannot be silently ignored.
+    let soa_only = exported.replace(" 4 7200 1800", " 4 3600 900");
+    assert_ne!(soa_only, exported);
+    let (s, v, _) = a("PUT", "/api/v1/zones/example.test".into(), Some("admin-secret"),
+        Some(json!({"zone_file": soa_only})), "If-Match: \"4\"\r\n").await.unwrap();
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["serial"], 5);
+    let persisted = std::fs::read_to_string(dir.join("z.zone")).unwrap();
+    assert!(persisted.contains(" 3600 900 1209600 600"), "{persisted}");
+    assert_eq!(a("POST", "/api/v1/config/reload".into(), Some("admin-secret"), None, "").await.unwrap().0, 200);
+    let (s, v, _) = a("GET", "/api/v1/zones/example.test/file".into(), Some("reader-secret"), None, "").await.unwrap();
+    assert_eq!(s, 200, "{v}");
+    assert!(v["zone_file"].as_str().unwrap().contains(" 3600 900 1209600 600"));
+    let manual_serial = v["zone_file"].as_str().unwrap().replace(" 5 3600 900", " 16 3600 900");
+    assert!(manual_serial.contains(" 16 3600 900"));
+    let (s, v, _) = a("PUT", "/api/v1/zones/example.test".into(), Some("admin-secret"),
+        Some(json!({"zone_file": manual_serial})), "If-Match: \"5\"\r\n").await.unwrap();
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["serial"], 16, "a manually increased SOA serial must be respected");
+    assert_eq!(a("PUT", "/api/v1/zones/example.test".into(), Some("admin-secret"),
+        Some(json!({"zone_file": soa_only})), "If-Match: \"16\"\r\n").await.unwrap().0, 422,
+        "an older manual SOA serial must not silently overwrite the active zone");
+
     // API-owned policy operations are admin-only and do not rewrite config.yaml.
     assert_eq!(a("PUT", "/api/v1/policies/acls/trusted".into(), Some("reader-secret"),
         Some(json!({"clients":["192.0.2.0/24"]})), "").await.unwrap().0, 403);
@@ -258,4 +304,114 @@ async fn control_socket_without_token() {
     server.shutdown().await;
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert!(!sock.exists(), "socket removed at shutdown");
+}
+
+
+/// A signed zone must expose an editable *unsigned* snapshot. The full replace
+/// operation then re-signs the new data and persists the unsigned source.
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_zone_full_replacement_persists() {
+    use dns_core::dnssec::{KeyAlgorithm, ZoneKey, key_file_contents};
+
+    let dir = std::env::temp_dir().join(format!("easydns-api-replace-signed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("keys")).unwrap();
+    let (private, key) = ZoneKey::generate(KeyAlgorithm::Ed25519, true).unwrap();
+    let key_file = dir.join("keys").join(format!("example.test.{}.csk.key", key.tag));
+    std::fs::write(&key_file, key_file_contents(KeyAlgorithm::Ed25519, true, &private)).unwrap();
+    std::fs::write(dir.join("z.zone"), "$TTL 300\n@ IN SOA ns hm 1 3600 900 86400 300\n@ IN NS ns\nns IN A 192.0.2.1\nwww IN A 192.0.2.2\n").unwrap();
+    std::fs::write(dir.join("admin.token"), "admin-secret").unwrap();
+    std::fs::write(dir.join("config.yaml"), r#"
+server: { listen: ["127.0.0.1:0"], data_dir: data }
+api: { listen: "127.0.0.1:0", tokens: [ { name: admin, role: admin, token: "file:admin.token" } ] }
+zones:
+  - name: example.test
+    type: primary
+    file: z.zone
+    dnssec: { keys_dir: keys, auto_generate: false }
+"#).unwrap();
+
+    let cfg = dns_config::Config::load(&dir.join("config.yaml")).unwrap();
+    let auth = dns_api::Auth::from_config(&cfg).unwrap();
+    let server = Arc::new(dns_server::Server::start(cfg.clone(), Some(dir.join("config.yaml")), Default::default()).await.unwrap());
+    let st = Arc::new(dns_api::ApiState { server: Arc::clone(&server), auth });
+    let addr = dns_api::serve_api(st, cfg.api.listen, server.shutdown_signal()).await.unwrap();
+    let call = |method: &'static str, path: &'static str, body: Option<Value>, tag: String| {
+        tokio::task::spawn_blocking(move || http(addr, method, path, Some("admin-secret"), body, &tag))
+    };
+
+    let (status, before, _) = call("GET", "/api/v1/zones/example.test/file", None, String::new()).await.unwrap();
+    assert_eq!(status, 200, "{before}");
+    let snapshot = before["zone_file"].as_str().unwrap();
+    assert!(snapshot.contains("192.0.2.2"));
+    for managed in ["RRSIG", "DNSKEY", "NSEC", "NSEC3"] {
+        assert!(!snapshot.contains(&format!(" IN {managed} ")), "editable snapshot contains {managed}: {snapshot}");
+    }
+    let desired = snapshot.replace("192.0.2.2", "192.0.2.55");
+    let initial_serial = before["serial"].as_u64().unwrap() as u32;
+    let tag = format!("If-Match: \"{initial_serial}\"\r\n");
+    let (status, replaced, _) = call("PUT", "/api/v1/zones/example.test", Some(json!({"zone_file": desired})), tag).await.unwrap();
+    assert_eq!(status, 200, "{replaced}");
+    assert_eq!(replaced["unchanged"], false);
+    let (status, after, _) = call("GET", "/api/v1/zones/example.test/file", None, String::new()).await.unwrap();
+    assert_eq!(status, 200, "{after}");
+    assert!(after["zone_file"].as_str().unwrap().contains("192.0.2.55"));
+    assert!(std::fs::read_to_string(dir.join("z.zone")).unwrap().contains("192.0.2.55"));
+
+    let (status, dnskey, _) = call("GET", "/api/v1/zones/example.test/records?type=DNSKEY", None, String::new()).await.unwrap();
+    assert_eq!(status, 200, "{dnskey}");
+    assert!(!dnskey["items"].as_array().unwrap().is_empty(), "zone wasn't re-signed: {dnskey}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_overlay_name_collision_cannot_claim_success() {
+    let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("easydns-audit-owners-{}-{id}", std::process::id()));
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::write(dir.join("z.zone"), "$TTL 60\n@ IN SOA ns hm 1 3600 600 86400 60\n@ IN NS ns\nns IN A 127.0.0.1\n").unwrap();
+    std::fs::write(dir.join("admin.token"), "admin-secret").unwrap();
+    std::fs::write(dir.join("data/api-overlay.yaml"), r#"
+acls:
+  shared: ["192.0.2.0/24"]
+views:
+  - name: shared
+    clients: ["192.0.2.0/24"]
+"#).unwrap();
+    let yaml = r#"
+server: { listen: ["127.0.0.1:0"], data_dir: data }
+api: { listen: "127.0.0.1:0", tokens: [ { name: admin, role: admin, token: "file:admin.token" } ] }
+zones: [ { name: example.test, type: primary, file: z.zone } ]
+acls:
+  shared: ["127.0.0.0/8"]
+resolution:
+  views:
+    - name: shared
+      clients: ["127.0.0.0/8"]
+"#;
+    let path = dir.join("config.yaml");
+    std::fs::write(&path, yaml).unwrap();
+    let cfg = dns_config::Config::load(&path).unwrap();
+    assert!(cfg.file_acls.contains("shared"));
+    assert!(cfg.file_views.contains("shared"));
+    assert_eq!(cfg.acls["shared"], vec!["127.0.0.0/8"]);
+    let auth = dns_api::Auth::from_config(&cfg).unwrap();
+    let server = Arc::new(dns_server::Server::start(cfg.clone(), Some(path), Default::default()).await.unwrap());
+    let st = Arc::new(dns_api::ApiState { server: Arc::clone(&server), auth });
+    let addr = dns_api::serve_api(st, cfg.api.listen, server.shutdown_signal()).await.unwrap();
+    for (method, endpoint, payload) in [
+        ("PUT", "/api/v1/policies/acls/shared", Some(json!({"clients":["203.0.113.0/24"]}))),
+        ("DELETE", "/api/v1/policies/acls/shared", None),
+        ("PUT", "/api/v1/policies/views/shared", Some(json!({"name":"shared","clients":["203.0.113.0/24"]}))),
+        ("DELETE", "/api/v1/policies/views/shared", None),
+    ] {
+        let endpoint = endpoint.to_string();
+        let (status, body, _) = tokio::task::spawn_blocking(move || {
+            http(addr, method, &endpoint, Some("admin-secret"), payload, "")
+        }).await.unwrap();
+        assert_eq!(status, 409, "file-owned resource {method} must not report success: {body}");
+    }
+    let saved = std::fs::read_to_string(dir.join("data/api-overlay.yaml")).unwrap();
+    assert!(saved.contains("192.0.2.0/24"), "rejected writes must leave the overlay intact");
+    server.shutdown().await;
 }

@@ -39,6 +39,12 @@ pub struct Config {
     pub keys: Vec<KeyConfig>,
     /// Named address match lists that can be referenced as `acl:<name>`.
     pub acls: std::collections::BTreeMap<String, Vec<String>>,
+    /// Resource names defined by config files before applying the API overlay.
+    /// API writes must not report success when file-owned entries shadow them.
+    #[serde(skip)]
+    pub file_acls: std::collections::BTreeSet<String>,
+    #[serde(skip)]
+    pub file_views: std::collections::BTreeSet<String>,
     pub recursion: RecursionConfig,
     pub zones: Vec<ZoneConfig>,
     pub forward_zones: Vec<ForwardZoneConfig>,
@@ -1070,6 +1076,9 @@ impl Config {
 
     /// Merge changes made through the API (`<data_dir>/api-overlay.yaml`).
     pub fn merge_api_overlay(&mut self) -> Result<(), ConfigError> {
+        // Capture ownership from the file/includes *before* merging overlay data.
+        self.file_acls = self.acls.keys().cloned().collect();
+        self.file_views = self.resolution.views.iter().map(|v| v.name.clone()).collect();
         let o = self.load_overlay()?;
         for z in o.zones {
             if !self.zones.iter().any(|c| c.name.trim_end_matches('.').eq_ignore_ascii_case(z.name.trim_end_matches('.'))) {

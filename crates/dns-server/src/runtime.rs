@@ -18,6 +18,8 @@ use crate::router::{RECURSION_NS, Router};
 pub struct Runtime {
     pub cfg: Arc<Config>,
     pub zones: Arc<ZoneStore>,
+    /// Primary files rejected during the most recent reload, not just log entries.
+    pub zone_reload_errors: Vec<String>,
     pub ring: KeyRing,
     pub recursion_acl: Acl,
     pub views: Views,
@@ -95,7 +97,7 @@ impl Runtime {
             }
         }
         // Zones last: building the store has side effects (stopping removed secondaries).
-        let (zones, fresh) = ZoneStore::build(&cfg, &ring, previous.map(|p| p.zones.as_ref()))?;
+        let (zones, fresh, zone_reload_errors) = ZoneStore::build(&cfg, &ring, previous.map(|p| p.zones.as_ref()))?;
         let rpz = crate::rpz::RpzSet::build(&cfg.policy.rpz, &zones)?;
         let rt = Runtime {
             hosts,
@@ -109,6 +111,7 @@ impl Runtime {
             router,
             resolver,
             zones: Arc::new(zones),
+            zone_reload_errors,
             ring,
             cfg,
         };

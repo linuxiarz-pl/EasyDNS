@@ -464,9 +464,19 @@ pub async fn zone_file(State(st): St, Path(zone): Path<String>) -> Response {
         Ok(e) => e,
         Err(r) => return r,
     };
-    let Some(cur) = e.current() else { return error(StatusCode::SERVICE_UNAVAILABLE, "zone not loaded or expired") };
-    let zone_file = dns_core::zonefile::emit(&e.name, &cur.all_records());
-    ([(header::ETAG, etag(cur.serial()))], Json(json!({ "zone_file": zone_file, "serial": cur.serial() }))).into_response()
+    // Signed primaries must export their *unsigned source*. Exporting the
+    // published DNSSEC signatures makes the replace form unsafe/unusable.
+    let (editable, serial) = if e.kind == ZoneKind::Primary {
+        match e.editable_primary_snapshot() {
+            Some(snapshot) => snapshot,
+            None => return error(StatusCode::SERVICE_UNAVAILABLE, "editable zone source not loaded"),
+        }
+    } else {
+        let Some(cur) = e.current() else { return error(StatusCode::SERVICE_UNAVAILABLE, "zone not loaded or expired") };
+        ((*cur).clone(), cur.serial())
+    };
+    let zone_file = dns_core::zonefile::emit(&e.name, &editable.all_records());
+    ([(header::ETAG, etag(serial))], Json(json!({ "zone_file": zone_file, "serial": serial, "editable": e.kind == ZoneKind::Primary }))).into_response()
 }
 
 #[derive(Deserialize)]
@@ -474,7 +484,8 @@ pub struct ReplaceZone {
     zone_file: String,
 }
 
-/// Replace the full contents of a primary zone (serial is bumped automatically).
+/// Replace the complete primary source (SOA changes included; serial auto-bumped
+/// unless an explicitly RFC 1982-newer serial is requested).
 pub async fn zone_replace(
     State(st): St,
     Extension(c): Extension<Caller>,
@@ -482,6 +493,9 @@ pub async fn zone_replace(
     h: HeaderMap,
     Json(b): Json<ReplaceZone>,
 ) -> Response {
+    if b.zone_file.len() > 8 << 20 {
+        return error(StatusCode::PAYLOAD_TOO_LARGE, "zone-file text exceeds the 8 MiB limit");
+    }
     let e = match zone_entry(&st, &zone) {
         Ok(e) => e,
         Err(r) => return r,
@@ -498,14 +512,26 @@ pub async fn zone_replace(
         Ok(z) => z,
         Err(err) => return error(StatusCode::UNPROCESSABLE_ENTITY, &err.to_string()),
     };
-    let (rm, add) = cur.diff(&new);
-    match e.modify(&rm, &add) {
-        Ok(serial) => {
-            e.send_notifies();
-            audit(&st, &c, "zone-replace", &e.name.to_string(), "ok", &format!("+{} -{} serial {serial}", add.len(), rm.len()));
-            ([(header::ETAG, etag(serial))], Json(json!({ "serial": serial, "added": add.len(), "removed": rm.len() }))).into_response()
+    match e.replace_primary(new, cur.serial()) {
+        Ok(Some(result)) => {
+            if !result.unchanged {
+                e.send_notifies();
+            }
+            audit(&st, &c, "zone-replace", &e.name.to_string(), "ok", &format!("+{} -{} serial {} unchanged {}", result.added, result.removed, result.serial, result.unchanged));
+            ([(header::ETAG, etag(result.serial))], Json(json!({ "serial": result.serial, "added": result.added, "removed": result.removed, "unchanged": result.unchanged }))).into_response()
         }
-        Err(err) => error(StatusCode::UNPROCESSABLE_ENTITY, &err),
+        Ok(None) => {
+            audit(&st, &c, "zone-replace", &e.name.to_string(), "conflict", "zone serial changed during replacement");
+            error(StatusCode::PRECONDITION_FAILED, "zone changed while editing; reload the current snapshot before saving")
+        }
+        Err(dns_authoritative::store::ReplaceError::Invalid(err)) => {
+            audit(&st, &c, "zone-replace", &e.name.to_string(), "rejected", &err);
+            error(StatusCode::UNPROCESSABLE_ENTITY, &err)
+        }
+        Err(dns_authoritative::store::ReplaceError::Storage(err)) => {
+            audit(&st, &c, "zone-replace", &e.name.to_string(), "failed", &err);
+            error(StatusCode::INTERNAL_SERVER_ERROR, &err)
+        }
     }
 }
 
@@ -644,8 +670,9 @@ async fn change(
     if let Err(r) = check_if_match(h, cur.serial()) {
         return r;
     }
-    match e.modify(&removed, &added) {
-        Ok(serial) => {
+    match e.modify_if_serial(cur.serial(), &removed, &added) {
+        Ok(None) => error(StatusCode::PRECONDITION_FAILED, "zone changed during edit; reload records and retry with a fresh ETag"),
+        Ok(Some(serial)) => {
             e.send_notifies();
             audit(st, c, action, &e.name.to_string(), "ok", &format!("+{} -{} serial {serial}", added.len(), removed.len()));
             let body = json!({ "serial": serial, "records": added.iter().map(record_json).collect::<Vec<_>>() });
@@ -901,8 +928,11 @@ pub async fn policies_get(State(st): St) -> Response {
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
     ok(json!({
-        "api_managed_acls": overlay.acls.keys().collect::<Vec<_>>(),
-        "api_managed_views": overlay.views.iter().map(|v| &v.name).collect::<Vec<_>>(),
+        // An overlay entry shadowed by a file is not effectively API-managed.
+        "api_managed_acls": overlay.acls.keys().filter(|n| !cfg.file_acls.contains(*n)).collect::<Vec<_>>(),
+        "api_managed_views": overlay.views.iter().filter(|v| !cfg.file_views.contains(&v.name)).map(|v| &v.name).collect::<Vec<_>>(),
+        "shadowed_api_acls": overlay.acls.keys().filter(|n| cfg.file_acls.contains(*n)).collect::<Vec<_>>(),
+        "shadowed_api_views": overlay.views.iter().filter(|v| cfg.file_views.contains(&v.name)).map(|v| &v.name).collect::<Vec<_>>(),
         "rate_limit_overridden": overlay.rate_limit.is_some(),
         "recursion_allowed_clients": cfg.recursion.allowed_clients,
         "acls": cfg.acls,
@@ -965,8 +995,8 @@ pub async fn acl_put(State(st): St, Extension(c): Extension<Caller>, Path(name):
         Ok(o) => o,
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
-    if rt.cfg.acls.contains_key(&name) && !o.acls.contains_key(&name) {
-        return error(StatusCode::CONFLICT, "ACL is defined in a configuration file");
+    if rt.cfg.file_acls.contains(&name) {
+        return error(StatusCode::CONFLICT, "ACL is defined in a configuration file and takes precedence over the API overlay");
     }
     let old = o.clone();
     let created = !o.acls.contains_key(&name);
@@ -987,6 +1017,9 @@ pub async fn acl_delete(State(st): St, Extension(c): Extension<Caller>, Path(nam
         Ok(o) => o,
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
+    if rt.cfg.file_acls.contains(&name) {
+        return error(StatusCode::CONFLICT, "file-owned ACL takes precedence; remove the name collision from the config file first");
+    }
     let old = o.clone();
     if o.acls.remove(&name).is_none() {
         return error(StatusCode::CONFLICT, "only API-managed ACLs can be deleted");
@@ -1010,8 +1043,8 @@ pub async fn view_put(State(st): St, Extension(c): Extension<Caller>, Path(name)
         Ok(o) => o,
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
-    if rt.cfg.resolution.views.iter().any(|v| v.name == name) && !o.views.iter().any(|v| v.name == name) {
-        return error(StatusCode::CONFLICT, "view is defined in a configuration file");
+    if rt.cfg.file_views.contains(&name) {
+        return error(StatusCode::CONFLICT, "view is defined in a configuration file and takes precedence over the API overlay");
     }
     let old = o.clone();
     let mut created = true;
@@ -1037,6 +1070,9 @@ pub async fn view_delete(State(st): St, Extension(c): Extension<Caller>, Path(na
         Ok(o) => o,
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
+    if rt.cfg.file_views.contains(&name) {
+        return error(StatusCode::CONFLICT, "file-owned view takes precedence; remove the name collision from the config file first");
+    }
     let old = o.clone();
     let before = o.views.len();
     o.views.retain(|v| v.name != name);
@@ -1240,7 +1276,8 @@ pub async fn config_check(State(st): St) -> Response {
 pub async fn config_reload(State(st): St, Extension(c): Extension<Caller>) -> Response {
     match st.server.reload() {
         Ok(rep) => {
-            audit(&st, &c, "config-reload", "config", "ok", &format!("{rep:?}"));
+            let status = if rep.zone_errors.is_empty() && rep.restart_required.is_empty() { "ok" } else { "partial" };
+            audit(&st, &c, "config-reload", "config", status, &format!("{rep:?}"));
             ok(serde_json::to_value(rep).unwrap_or(Value::Null))
         }
         Err(e) => {

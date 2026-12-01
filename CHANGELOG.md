@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.7] - Data durability and API consistency
+
+### Fixed
+
+- REST record create/update/delete now compares the expected zone serial while holding the same write lock as the durable commit, rejecting racing stale writes with HTTP 412.
+- Signing or writing a DNSSEC signed-zone snapshot must succeed before the new primary source file is persisted or the live zone changes. Signed-cache I/O failures are no longer logged and ignored.
+- Secondary AXFR/IXFR commits the snapshot and freshness metadata before publishing a transferred zone or reporting success; failed persistence is logged as a failed transfer and retried. Freshness metadata is ignored on restart when its serial differs from the snapshot.
+- Configuration reload reports rejected primary file changes in `zone_errors` rather than silently presenting an unqualified success; the previous served snapshot remains active.
+- File-owned ACL and split-horizon view names are always protected from shadowed API overlay writes, even when a stale overlay contains colliding names; API returns HTTP 409. Policy listing distinguishes shadowed from editable overlay names.
+
 ## [0.1.6] - API gap closure
 
 ### Added
@@ -12,6 +22,7 @@
 - Additional fixes in the same **0.1.6** version: Secondary transfer client settings including separate outbound TSIG, Primary IXFR journal size and authenticated RFC 2136 update ACL/key references.
 - `GET /api/v1/config/check` for read-only configuration preflight; `settings_etag` and optional `If-Match` protection for concurrent zone settings changes.
 - Propagate overlay I/O/encoding errors instead of treating them as empty configuration, avoiding accidental loss of API-owned resources. Added Rust regression tests (require Cargo to run).
+- Fix `PUT /api/v1/zones/{zone}` full-zone replacement: persist changes to SOA fields (including TTL and refresh/retry/expire/minimum), persist canonical source atomically, distinguish unchanged content from a saved edit, and check the zone ETag under the write lock. Honor explicitly newer SOA serials; bump automatically when the submitted serial is unchanged. For signed primaries, `GET /file` now returns editable unsigned source and replacement re-signs automatically. Invalid data returns 422, stale ETags 412, storage failures 500; editor source limited to 8 MiB. Add regression tests for SOA-only edits, reload persistence, stale edits and DNSSEC-signed replacements (require Cargo to run).
 
 ### Scope
 

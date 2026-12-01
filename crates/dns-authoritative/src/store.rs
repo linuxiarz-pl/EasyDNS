@@ -90,6 +90,8 @@ pub struct ZoneEntry {
     history: Mutex<VecDeque<TransferEvent>>,
     /// Wakes the secondary refresh task (NOTIFY / manual sync).
     pub refresh_trigger: tokio::sync::Notify,
+    /// A manual sync and a scheduled refresh must not interleave disk writes.
+    pub refresh_lock: tokio::sync::Mutex<()>,
     pub shutdown: AtomicBool,
     write_lock: Mutex<()>,
     pub transfer_acl: Vec<IpNet>,
@@ -112,6 +114,23 @@ pub struct ZoneEntry {
     source: Mutex<Option<Zone>>,
     signed_file: PathBuf,
     keys_dir: Option<PathBuf>,
+}
+
+/// Outcome of an atomic full-zone replacement.
+/// `unchanged` is important for REST clients: a successful no-op must not be
+/// reported as an edit which was written to disk.
+pub struct ReplaceOutcome {
+    pub serial: u32,
+    pub removed: usize,
+    pub added: usize,
+    pub unchanged: bool,
+}
+
+/// Distinguish invalid replacement content from a filesystem failure so the
+/// REST API can return an actionable HTTP status instead of always using 422.
+pub enum ReplaceError {
+    Invalid(String),
+    Storage(String),
 }
 
 impl std::fmt::Debug for ZoneEntry {
@@ -229,6 +248,7 @@ impl ZoneEntry {
             status: Mutex::new(ZoneStatus::default()),
             history: Mutex::new(VecDeque::new()),
             refresh_trigger: tokio::sync::Notify::new(),
+            refresh_lock: tokio::sync::Mutex::new(()),
             shutdown: AtomicBool::new(false),
             write_lock: Mutex::new(()),
             transfer_acl: cfg.expand_acl(&zc.transfer_acl)?,
@@ -334,6 +354,100 @@ impl ZoneEntry {
         lock(&self.signer).is_some()
     }
 
+    /// Editable primary source, excluding automatically generated DNSSEC data.
+    /// The published signed snapshot is only suitable for querying/transfer,
+    /// not as the input to the full-zone editor.
+    pub fn editable_primary_snapshot(&self) -> Option<(Zone, u32)> {
+        if self.kind != ZoneKind::Primary {
+            return None;
+        }
+        // Keep the content and its ETag consistent under concurrent updates.
+        let _g = lock(&self.write_lock);
+        let cur = self.current()?;
+        if self.is_signed() {
+            lock(&self.source).clone().map(|z| (z, cur.serial()))
+        } else {
+            Some(((*cur).clone(), cur.serial()))
+        }
+    }
+
+    /// Replace the *entire* primary source. Unlike `modify`, this preserves
+    /// changes to SOA fields other than the serial. The serial ETag is checked
+    /// while holding the same write lock as the disk write, preventing an edit
+    /// made just after the HTTP handler's preflight check from being lost.
+    ///
+    /// `Ok(None)` means the expected serial is stale. No file is touched.
+    pub fn replace_primary(&self, desired: Zone, expected_serial: u32) -> Result<Option<ReplaceOutcome>, ReplaceError> {
+        if self.kind != ZoneKind::Primary {
+            return Err(ReplaceError::Invalid("zone is not a primary zone".into()));
+        }
+        let _g = lock(&self.write_lock);
+        let cur = self.snapshot_any().ok_or_else(|| ReplaceError::Invalid("zone not loaded".into()))?;
+        if cur.serial() != expected_serial {
+            return Ok(None);
+        }
+        if self.is_signed() && desired.all_records().iter().any(|r| dns_core::dnssec::is_dnssec_type(r.record_type())) {
+            return Err(ReplaceError::Invalid("signed-zone replacement must contain only editable source records; export the zone again to remove generated DNSSEC records".into()));
+        }
+        let base = if self.is_signed() {
+            lock(&self.source).clone().ok_or_else(|| ReplaceError::Invalid("signed zone source not loaded".into()))?
+        } else {
+            (*cur).clone()
+        };
+        let (rm, add) = base.diff(&desired);
+        let mut proposed_soa = desired.soa().clone();
+        let requested_serial = desired.serial();
+        if let RData::SOA(soa) = &mut proposed_soa.data {
+            soa.serial = cur.serial();
+        }
+        let soa_changed = &proposed_soa != base.soa();
+        let serial_changed = requested_serial != cur.serial();
+        if serial_changed && !dns_core::serial::is_newer(requested_serial, cur.serial()) {
+            return Err(ReplaceError::Invalid(format!("requested SOA serial {requested_serial} is not newer than current serial {}", cur.serial())));
+        }
+        if rm.is_empty() && add.is_empty() && !soa_changed && !serial_changed {
+            return Ok(Some(ReplaceOutcome { serial: cur.serial(), removed: 0, added: 0, unchanged: true }));
+        }
+        let new_serial = if serial_changed {
+            requested_serial
+        } else {
+            dns_core::serial::next_serial(cur.serial(), self.config.serial_strategy, now())
+        };
+        let mut soa = desired.soa().clone();
+        if let RData::SOA(s) = &mut soa.data {
+            s.serial = new_serial;
+        }
+        let new_src = desired.with_soa(soa).map_err(|e| ReplaceError::Invalid(e.to_string()))?;
+
+        // Validate that the DNSSEC signer can produce the new snapshot *before*
+        // changing the authoritative source file. On a signer failure the live
+        // zone and its source file must both remain unchanged.
+        let signed = {
+            let guard = lock(&self.signer);
+            guard.as_ref().map(|s| s.sign(&new_src, now() as u32)).transpose().map_err(ReplaceError::Invalid)?
+        };
+        // The signed cache is written first: it is expendable if the subsequent
+        // source-file write fails, whereas the source must never be published
+        // without a durably written signed snapshot.
+        if let Some(z) = signed.as_ref() {
+            self.persist_signed(z).map_err(ReplaceError::Storage)?;
+        }
+        let text = dns_core::zonefile::emit(&self.name, &new_src.all_records());
+        dns_core::zonefile::atomic_write(&self.file, text.as_bytes())
+            .map_err(|e| ReplaceError::Storage(format!("could not save zone file {}: {e}", self.file.display())))?;
+
+        if let Some(signed) = signed {
+            let (removed, added) = cur.diff(&signed);
+            let diff = Diff { from_soa: cur.soa().clone(), to_soa: signed.soa().clone(), removed, added };
+            self.install(signed, vec![diff]);
+            *lock(&self.source) = Some(new_src);
+        } else {
+            let diff = Diff { from_soa: cur.soa().clone(), to_soa: new_src.soa().clone(), removed: rm.clone(), added: add.clone() };
+            self.install(new_src, vec![diff]);
+        }
+        Ok(Some(ReplaceOutcome { serial: new_serial, removed: rm.len(), added: add.len(), unchanged: false }))
+    }
+
     /// DS records to publish in the parent (signed zones).
     pub fn ds_records(&self) -> Vec<Record> {
         lock(&self.signer).as_ref().map(|s| s.ds_records(&self.name)).unwrap_or_default()
@@ -380,11 +494,10 @@ impl ZoneEntry {
         zone.with_soa(soa).map_err(|e| e.to_string())
     }
 
-    fn persist_signed(&self, z: &Zone) {
+    fn persist_signed(&self, z: &Zone) -> Result<(), String> {
         let text = format!("{SIGNED_CACHE_FORMAT}\n{}", dns_core::zonefile::emit(&self.name, &z.all_records()));
-        if let Err(e) = dns_core::zonefile::atomic_write(&self.signed_file, text.as_bytes()) {
-            tracing::error!(zone = %self.name, error = %e, "cannot persist signed zone");
-        }
+        dns_core::zonefile::atomic_write(&self.signed_file, text.as_bytes())
+            .map_err(|e| format!("cannot persist DNSSEC signed zone {}: {e}", self.signed_file.display()))
     }
 
     fn signed_cache_current(&self) -> bool {
@@ -405,7 +518,7 @@ impl ZoneEntry {
             }
             None => Vec::new(),
         };
-        self.persist_signed(&signed);
+        self.persist_signed(&signed)?;
         self.install(signed, diffs);
         *lock(&self.source) = Some(src);
         Ok(())
@@ -534,11 +647,26 @@ impl ZoneEntry {
     /// persist the zone file atomically, publish and record the IXFR diff.
     /// Returns the new serial.
     pub fn modify(&self, removed: &[Record], added: &[Record]) -> Result<u32, String> {
+        // DDNS uses unconditional modifications; REST must use modify_if_serial.
+        self.modify_inner(None, removed, added).map(|s| s.expect("unconditional modification cannot conflict"))
+    }
+
+    /// REST compare-and-swap. Check the expected SOA serial while holding the
+    /// same lock used for the zone file and snapshot update.
+    /// `Ok(None)` means conflict (HTTP 412); neither disk nor memory changed.
+    pub fn modify_if_serial(&self, expected_serial: u32, removed: &[Record], added: &[Record]) -> Result<Option<u32>, String> {
+        self.modify_inner(Some(expected_serial), removed, added)
+    }
+
+    fn modify_inner(&self, expected_serial: Option<u32>, removed: &[Record], added: &[Record]) -> Result<Option<u32>, String> {
         if self.kind != ZoneKind::Primary {
             return Err("zone is not a primary zone".into());
         }
         let _g = lock(&self.write_lock);
         let cur = self.snapshot_any().ok_or("zone not loaded")?;
+        if expected_serial.is_some_and(|s| s != cur.serial()) {
+            return Ok(None);
+        }
         if removed.iter().chain(added.iter()).any(|r| self.is_signed() && dns_core::dnssec::is_dnssec_type(r.record_type())) {
             return Err("DNSSEC records of a signed zone are managed automatically".into());
         }
@@ -553,18 +681,30 @@ impl ZoneEntry {
         let new_src = base.apply(removed, added, soa, usize::MAX).map_err(|e| e.to_string())?;
         let (rm, add) = base.diff(&new_src);
         if rm.is_empty() && add.is_empty() {
-            return Ok(cur.serial());
+            return Ok(Some(cur.serial()));
+        }
+        // Sign and persist the signed cache *before* touching the primary
+        // source file. If signing or writing its cache fails, reject the
+        // request with both authoritative source and live snapshot unchanged.
+        let signed = {
+            let signer_guard = lock(&self.signer);
+            signer_guard.as_ref().map(|s| s.sign(&new_src, now() as u32)).transpose()?
+        };
+        if let Some(z) = signed.as_ref() {
+            self.persist_signed(z)?;
         }
         let text = dns_core::zonefile::emit(&self.name, &new_src.all_records());
         dns_core::zonefile::atomic_write(&self.file, text.as_bytes()).map_err(|e| e.to_string())?;
-        let signer_guard = lock(&self.signer);
-        if let Some(signer) = signer_guard.as_ref() {
-            self.publish_signed(signer, new_src, new_serial)?;
+        if let Some(signed) = signed {
+            let (removed, added) = cur.diff(&signed);
+            let diff = Diff { from_soa: cur.soa().clone(), to_soa: signed.soa().clone(), removed, added };
+            self.install(signed, vec![diff]);
+            *lock(&self.source) = Some(new_src);
         } else {
             let diff = Diff { from_soa: cur.soa().clone(), to_soa: new_src.soa().clone(), removed: rm, added: add };
             self.install(new_src, vec![diff]);
         }
-        Ok(new_serial)
+        Ok(Some(new_serial))
     }
 
     /// Send NOTIFY to all configured targets (fire-and-forget, with retries).
@@ -604,9 +744,10 @@ pub struct ZoneStore {
 impl ZoneStore {
     /// Build the store from configuration, reusing unchanged entries from `previous`
     /// (so running secondary tasks and loaded data survive a reload).
-    pub fn build(cfg: &Config, ring: &KeyRing, previous: Option<&ZoneStore>) -> Result<(Self, Vec<Arc<ZoneEntry>>), String> {
+    pub fn build(cfg: &Config, ring: &KeyRing, previous: Option<&ZoneStore>) -> Result<(Self, Vec<Arc<ZoneEntry>>, Vec<String>), String> {
         let mut zones = Vec::new();
         let mut fresh = Vec::new();
+        let mut reload_errors = Vec::new();
         for zc in &cfg.zones {
             let reuse =
                 previous.and_then(|p| p.zones.iter().find(|e| serde_json::to_string(&e.config).ok() == serde_json::to_string(zc).ok()));
@@ -618,6 +759,7 @@ impl ZoneStore {
                             Ok(false) => {}
                             Err(err) => {
                                 tracing::error!(zone = %e.name, error = %err, "reload failed; keeping previous version");
+                                reload_errors.push(format!("{}: {err}", e.name));
                                 e.update_status(|s| s.last_error = Some(err));
                             }
                         }
@@ -645,7 +787,7 @@ impl ZoneStore {
                 }
             }
         }
-        Ok((Self { zones }, fresh))
+        Ok((Self { zones }, fresh, reload_errors))
     }
 
     /// Longest-match zone for `qname` visible in `view`.

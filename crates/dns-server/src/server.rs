@@ -43,6 +43,8 @@ pub struct ReloadReport {
     pub zones: usize,
     pub new_zones: Vec<String>,
     pub restart_required: Vec<String>,
+    /// File-backed zones that could not be reloaded and still serve their prior snapshot.
+    pub zone_errors: Vec<String>,
 }
 
 /// KSK rollover: ask the zone's parental agents whether the successor's DS is published.
@@ -438,6 +440,7 @@ impl ServerHandle {
         let (rt, fresh) = Runtime::build(cfg, Arc::clone(&self.shared.cache), Some(&old))?;
         report.zones = rt.zones.all().len();
         report.new_zones = fresh.iter().map(|e| e.name.to_string()).collect();
+        report.zone_errors = rt.zone_reload_errors.clone();
         for e in fresh {
             spawn_secondary(e);
         }
@@ -445,7 +448,10 @@ impl ServerHandle {
         for r in &report.restart_required {
             tracing::warn!(setting = %r, "changed setting requires a restart to take effect");
         }
-        tracing::info!(zones = report.zones, "configuration reloaded");
+        for zone_error in &report.zone_errors {
+            tracing::warn!(error = %zone_error, "zone kept its previous version; reload partially applied");
+        }
+        tracing::info!(zones = report.zones, failed_zones = report.zone_errors.len(), "configuration reload finished");
         Ok(report)
     }
 
