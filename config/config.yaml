@@ -21,20 +21,28 @@ server:
 logging:
   level: info                     # error | warn | info | debug | trace
   format: text                    # text | json
-  query_log: false                # legacy flag; use query.enabled below
-  anonymize_clients: true
   audit_path: /var/log/easydns/audit.log
-  query:
+  resolver_query:
     enabled: false                # disabled by default (privacy)
-    path: /var/log/easydns/query.log
+    path: /var/log/easydns/resolver-query.log
     format: jsonl                 # jsonl | text
     anonymize_clients: true      # IPv4 /24, IPv6 /48
     include:
-      allowed: false               # log only blocked/errors by default
-      blocked: true
+      allowed: false               # zero selected categories => no logger workers or I/O
+      blocked: false               # explicitly enable blocked/errors if needed
       cached: false
-      errors: true
+      errors: false
     sample_every: 1               # enabled allowed/cache traffic: 1=all, 100=1 in 100
+    queue_capacity: 8192
+    batch_size: 256
+    flush_interval: 1s
+  zone_query:
+    enabled: false
+    path: /var/log/easydns/zone-query.log
+    format: jsonl
+    anonymize_clients: true
+    include: { allowed: true, blocked: false, cached: true, errors: true }
+    sample_every: 1
     queue_capacity: 8192
     batch_size: 256
     flush_interval: 1s

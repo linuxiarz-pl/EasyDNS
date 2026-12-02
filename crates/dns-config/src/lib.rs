@@ -142,20 +142,47 @@ pub enum LogFormat {
 pub struct LoggingConfig {
     pub level: String,
     pub format: LogFormat,
-    /// Per-query logging (off by default - privacy).
-    pub query_log: bool,
-    /// Mask client IPs in query logs (/24 and /48).
-    pub anonymize_clients: bool,
     /// Path to the audit trail (relative paths live under server.data_dir).
     pub audit_path: PathBuf,
-    /// Dedicated, bounded query-log pipeline. Replaces tracing-based query log output.
-    pub query: QueryLoggingConfig,
+    /// Resolver/forwarder events; authoritative-zone answers never enter this stream.
+    pub resolver_query: QueryLoggingConfig,
+    /// Authoritative-zone answers (from any client IP), including cache hits.
+    #[serde(default = "default_zone_query_config", deserialize_with = "deserialize_zone_query_config")]
+    pub zone_query: QueryLoggingConfig,
 }
 
 impl Default for LoggingConfig {
     fn default() -> Self {
-        Self { level: "info".into(), format: LogFormat::Text, query_log: false, anonymize_clients: true, audit_path: PathBuf::from("audit.log"), query: QueryLoggingConfig::default() }
+        Self { level: "info".into(), format: LogFormat::Text, audit_path: PathBuf::from("audit.log"), resolver_query: QueryLoggingConfig::default(), zone_query: default_zone_query_config() }
     }
+}
+
+
+/// Zone defaults are deliberately separate from resolver defaults.
+fn default_zone_query_config() -> QueryLoggingConfig {
+    let mut config = QueryLoggingConfig::default();
+    config.path = PathBuf::from("zone-query.log");
+    config.include.allowed = true;
+    config.include.cached = true;
+    config.include.errors = true;
+    config
+}
+
+/// Keep zone-specific file and category defaults for partial YAML mappings.
+/// An explicit include map replaces the defaults, instead of merging categories.
+fn deserialize_zone_query_config<'de, D>(deserializer: D) -> Result<QueryLoggingConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let input = serde_json::Value::deserialize(deserializer)?;
+    let fields = input.as_object().ok_or_else(|| D::Error::custom("zone_query must be a mapping"))?;
+    let mut defaults = serde_json::to_value(default_zone_query_config()).map_err(D::Error::custom)?;
+    let config = defaults.as_object_mut().ok_or_else(|| D::Error::custom("invalid zone query defaults"))?;
+    for (name, value) in fields {
+        config.insert(name.clone(), value.clone());
+    }
+    serde_json::from_value(defaults).map_err(D::Error::custom)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -175,8 +202,10 @@ pub struct QueryLogInclude {
     pub errors: bool,
 }
 impl Default for QueryLogInclude {
+    // Zero categories is a true no-op even if an operator enables query logging.
+    // Each event category requires explicit opt-in (privacy and QPS first).
     fn default() -> Self {
-        Self { allowed: false, blocked: true, cached: false, errors: true }
+        Self { allowed: false, blocked: false, cached: false, errors: false }
     }
 }
 
@@ -200,7 +229,7 @@ impl Default for QueryLoggingConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            path: PathBuf::from("query.log"),
+            path: PathBuf::from("resolver-query.log"),
             format: QueryLogFormat::Jsonl,
             anonymize_clients: true,
             include: QueryLogInclude::default(),
@@ -1028,7 +1057,9 @@ pub struct ApiOverlay {
     #[serde(default, with = "duration::option", skip_serializing_if = "Option::is_none")]
     pub policy_update_interval: Option<Duration>,
     /// Runtime query logging configuration updated by API/CLI.
-    pub query_logging: Option<QueryLoggingConfig>,
+    pub resolver_query_logging: Option<QueryLoggingConfig>,
+    /// Explicit split of authoritative-zone events into their own log.
+    pub zone_query_logging: Option<QueryLoggingConfig>,
     /// API-owned named ACLs. File-owned definitions cannot be overwritten by REST.
     pub acls: std::collections::BTreeMap<String, Vec<String>>,
     /// API-owned views, appended after file-defined views (ordering is significant).
@@ -1222,8 +1253,11 @@ impl Config {
         if let Some(v) = o.policy_update_interval {
             self.policy.update_interval = v;
         }
-        if let Some(v) = o.query_logging {
-            self.logging.query = v;
+        if let Some(v) = o.resolver_query_logging {
+            self.logging.resolver_query = v;
+        }
+        if let Some(v) = o.zone_query_logging {
+            self.logging.zone_query = v;
         }
         for source in o.blocklist_sources {
             if !self.policy.blocklists.iter().any(|b| b.key() == source.key()) {
@@ -1429,6 +1463,42 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn default_query_categories_are_zero_and_explicit_categories_survive_roundtrip() {
+        let mut cfg = Config::default();
+        assert!(!cfg.logging.resolver_query.enabled);
+        assert!(!cfg.logging.resolver_query.include.allowed);
+        assert!(!cfg.logging.resolver_query.include.blocked);
+        assert!(!cfg.logging.resolver_query.include.cached);
+        assert!(!cfg.logging.resolver_query.include.errors);
+        cfg.logging.resolver_query.enabled = true;
+        cfg.logging.resolver_query.include.blocked = true;
+        cfg.logging.resolver_query.include.errors = true;
+        let text = serde_norway::to_string(&cfg.logging).unwrap();
+        let parsed: LoggingConfig = serde_norway::from_str(&text).unwrap();
+        assert!(parsed.resolver_query.enabled && parsed.resolver_query.include.blocked && parsed.resolver_query.include.errors);
+        assert!(!parsed.resolver_query.include.allowed && !parsed.resolver_query.include.cached);
+    }
+
+    #[test]
+    fn logging_uses_only_resolver_query_and_zone_query() {
+        let cfg: super::Config = serde_norway::from_str("logging:\n  resolver_query:\n    enabled: true\n    include: { blocked: true }\n  zone_query:\n    enabled: true\n    path: zone-query.log\n    include: { allowed: true }\n").unwrap();
+        assert!(cfg.logging.resolver_query.enabled);
+        assert!(cfg.logging.resolver_query.include.blocked);
+        assert!(cfg.logging.zone_query.enabled);
+        assert!(cfg.logging.zone_query.include.allowed);
+        assert_ne!(cfg.logging.resolver_query.path, cfg.logging.zone_query.path);
+        let minimal: super::Config = serde_norway::from_str("logging:\n  zone_query: { enabled: true }\n").unwrap();
+        assert_eq!(minimal.logging.zone_query.path, std::path::PathBuf::from("zone-query.log"));
+        assert!(minimal.logging.zone_query.enabled && minimal.logging.zone_query.include.allowed);
+        assert!(minimal.logging.zone_query.include.cached);
+        let only_blocked: super::Config = serde_norway::from_str("logging:\n  zone_query:\n    enabled: true\n    include: { blocked: true }\n").unwrap();
+        assert!(only_blocked.logging.zone_query.include.blocked);
+        assert!(!only_blocked.logging.zone_query.include.allowed);
+        assert!(serde_norway::from_str::<super::Config>("logging:\n  query: { enabled: true }\n").is_err());
+        assert!(serde_norway::from_str::<super::Config>("logging:\n  query_log: true\n").is_err());
+    }
+
     #[test]
     fn hosts_section_parses_and_validates() {
         let c: super::Config =

@@ -1199,30 +1199,73 @@ pub async fn policy_disable(State(st): St, Extension(c): Extension<Caller>) -> R
 // Query logging: config stored in the same API overlay, writer remains independent.
 pub async fn logging_get(State(st): St) -> Response {
     let rt = st.server.shared.rt();
-    ok(json!({"query": st.server.shared.query_log.config(), "status": st.server.shared.query_log.status(),
+    ok(json!({"resolver_query": st.server.shared.resolver_query_log.config(),
+        "resolver_status": st.server.shared.resolver_query_log.status(),
+        "zone_query": st.server.shared.zone_query_log.config(),
+        "zone_status": st.server.shared.zone_query_log.status(),
         "application": {"level":rt.cfg.logging.level, "format":rt.cfg.logging.format}}))
 }
-pub async fn logging_put(State(st): St, Extension(c): Extension<Caller>, Json(cfg): Json<QueryLoggingConfig>) -> Response {
+pub async fn resolver_logging_put(State(st): St, Extension(c): Extension<Caller>, Json(cfg): Json<QueryLoggingConfig>) -> Response {
     let _guard = overlay_guard();
     let rt = st.server.shared.rt();
     let mut o = match rt.cfg.load_overlay() { Ok(v) => v, Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()) };
-    let old = o.clone(); o.query_logging = Some(cfg);
+    let old = o.clone(); o.resolver_query_logging = Some(cfg);
     match commit_overlay(&st, &rt.cfg, &old, &o) {
-        Ok(()) => { audit(&st, &c, "query-log-configure", "logging.query", "ok", ""); ok(json!({"query":st.server.shared.query_log.config(),"status":st.server.shared.query_log.status()})) },
+        Ok(()) => { audit(&st, &c, "resolver-query-log-configure", "logging.resolver_query", "ok", ""); ok(json!({"resolver_query":st.server.shared.resolver_query_log.config(),"resolver_status":st.server.shared.resolver_query_log.status()})) },
         Err(e) => e,
     }
 }
-pub async fn query_log_status(State(st): St) -> Response { ok(st.server.shared.query_log.status()) }
-async fn set_logging_enabled(st: Arc<ApiState>, c: Caller, enabled: bool) -> Response {
-    let mut q = st.server.shared.query_log.config(); q.enabled = enabled;
-    logging_put(State(st), Extension(c), Json(q)).await
+pub async fn resolver_log_status(State(st): St) -> Response { ok(st.server.shared.resolver_query_log.status()) }
+pub async fn zone_log_status(State(st): St) -> Response { ok(st.server.shared.zone_query_log.status()) }
+
+/// Zone events always use the zone stream, including when it is disabled.
+pub async fn zone_logging_put(State(st): St, Extension(c): Extension<Caller>, Json(cfg): Json<QueryLoggingConfig>) -> Response {
+    let _guard = overlay_guard();
+    let rt = st.server.shared.rt();
+    let mut o = match rt.cfg.load_overlay() {
+        Ok(v) => v,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let old = o.clone();
+    o.zone_query_logging = Some(cfg);
+    match commit_overlay(&st, &rt.cfg, &old, &o) {
+        Ok(()) => {
+            audit(&st, &c, "zone-query-log-configure", "logging.zone_query", "ok", "");
+            ok(json!({"zone_query":st.server.shared.zone_query_log.config(),
+                "zone_status":st.server.shared.zone_query_log.status()}))
+        }
+        Err(e) => e,
+    }
 }
-pub async fn query_log_enable(State(st): St, Extension(c): Extension<Caller>) -> Response { set_logging_enabled(st, c, true).await }
-pub async fn query_log_disable(State(st): St, Extension(c): Extension<Caller>) -> Response { set_logging_enabled(st, c, false).await }
-pub async fn query_log_reopen(State(st): St, Extension(c): Extension<Caller>) -> Response {
+async fn set_zone_log_enabled(st: Arc<ApiState>, c: Caller, enabled: bool) -> Response {
+    let mut q = st.server.shared.zone_query_log.config();
+    q.enabled = enabled;
+    zone_logging_put(State(st), Extension(c), Json(q)).await
+}
+pub async fn zone_log_enable(State(st): St, Extension(c): Extension<Caller>) -> Response {
+    set_zone_log_enabled(st, c, true).await
+}
+pub async fn zone_log_disable(State(st): St, Extension(c): Extension<Caller>) -> Response {
+    set_zone_log_enabled(st, c, false).await
+}
+pub async fn zone_log_reopen(State(st): St, Extension(c): Extension<Caller>) -> Response {
     let shared = st.server.shared.clone();
-    match tokio::task::spawn_blocking(move || shared.query_log.reopen()).await {
-        Ok(Ok(())) => { audit(&st, &c, "query-log-reopen", "logging.query", "ok", ""); ok(json!({"reopened":true})) },
+    match tokio::task::spawn_blocking(move || shared.zone_query_log.reopen()).await {
+        Ok(Ok(())) => { audit(&st, &c, "zone-query-log-reopen", "logging.zone_query", "ok", ""); ok(json!({"reopened":true})) },
+        Ok(Err(e)) => error(StatusCode::CONFLICT, &e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+async fn set_logging_enabled(st: Arc<ApiState>, c: Caller, enabled: bool) -> Response {
+    let mut q = st.server.shared.resolver_query_log.config(); q.enabled = enabled;
+    resolver_logging_put(State(st), Extension(c), Json(q)).await
+}
+pub async fn resolver_log_enable(State(st): St, Extension(c): Extension<Caller>) -> Response { set_logging_enabled(st, c, true).await }
+pub async fn resolver_log_disable(State(st): St, Extension(c): Extension<Caller>) -> Response { set_logging_enabled(st, c, false).await }
+pub async fn resolver_log_reopen(State(st): St, Extension(c): Extension<Caller>) -> Response {
+    let shared = st.server.shared.clone();
+    match tokio::task::spawn_blocking(move || shared.resolver_query_log.reopen()).await {
+        Ok(Ok(())) => { audit(&st, &c, "resolver-query-log-reopen", "logging.resolver_query", "ok", ""); ok(json!({"reopened":true})) },
         Ok(Err(e)) => error(StatusCode::CONFLICT, &e),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
@@ -1232,14 +1275,29 @@ pub struct LogTailParams {
     limit: Option<usize>, cursor: Option<String>, qname: Option<String>, qtype: Option<String>,
     client: Option<String>, rcode: Option<String>, decision: Option<String>, source: Option<String>,
 }
-pub async fn query_log_tail(State(st): St, Extension(c): Extension<Caller>, Query(params): Query<LogTailParams>) -> Response {
+pub async fn resolver_log_tail(State(st): St, Extension(c): Extension<Caller>, Query(params): Query<LogTailParams>) -> Response {
     if c.role != crate::Role::Admin { return error(StatusCode::FORBIDDEN, "query log requires administrator role"); }
     let shared = st.server.shared.clone();
     match tokio::task::spawn_blocking(move || {
         let filter = TailFilter { qname:params.qname.as_deref(), qtype:params.qtype.as_deref(),
             client:params.client.as_deref(), rcode:params.rcode.as_deref(),
             decision:params.decision.as_deref(), source:params.source.as_deref() };
-        shared.query_log.tail(params.limit.unwrap_or(100), params.cursor.as_deref(), &filter)
+        shared.resolver_query_log.tail(params.limit.unwrap_or(100), params.cursor.as_deref(), &filter)
+    }).await {
+        Ok(Ok(v)) => ok(v),
+        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, &e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+pub async fn zone_log_tail(State(st): St, Extension(c): Extension<Caller>, Query(params): Query<LogTailParams>) -> Response {
+    if c.role != crate::Role::Admin { return error(StatusCode::FORBIDDEN, "zone query log requires administrator role"); }
+    let shared = st.server.shared.clone();
+    match tokio::task::spawn_blocking(move || {
+        let filter = TailFilter { qname: params.qname.as_deref(), qtype: params.qtype.as_deref(),
+            client: params.client.as_deref(), rcode: params.rcode.as_deref(),
+            decision: params.decision.as_deref(), source: params.source.as_deref() };
+        shared.zone_query_log.tail(params.limit.unwrap_or(100), params.cursor.as_deref(), &filter)
     }).await {
         Ok(Ok(v)) => ok(v),
         Ok(Err(e)) => error(StatusCode::BAD_REQUEST, &e),

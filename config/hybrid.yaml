@@ -15,8 +15,8 @@ server:
 logging:
   level: info                  # error | warn | info | debug | trace
   format: text                 # text | json
-  query_log: false             # per-query logs are off by default (privacy)
-  anonymize_clients: true
+  # Optional independent streams: logging.resolver_query and logging.zone_query.
+  # Both are disabled by default (privacy and maximum QPS).
 
 # TSIG keys are optional. Zone transfers below are authorised by IP address only.
 # To also require a key, uncomment and add `transfer_tsig_key: xfr-key` to the zone:

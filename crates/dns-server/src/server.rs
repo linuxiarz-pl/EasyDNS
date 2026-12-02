@@ -450,7 +450,15 @@ impl ServerHandle {
         report.zones = rt.zones.all().len();
         report.new_zones = fresh.iter().map(|e| e.name.to_string()).collect();
         report.zone_errors = rt.zone_reload_errors.clone();
-        self.shared.query_log.configure(crate::runtime::query_config(&rt.cfg))?;
+        // Reconfigure both independent streams; keep the old resolver stream
+        // if the new zone writer cannot open its file.
+        let previous_query = self.shared.resolver_query_log.config();
+        self.shared.resolver_query_log.configure(crate::runtime::resolver_query_config(&rt.cfg))?;
+        if let Err(e) = self.shared.zone_query_log.configure(crate::runtime::zone_query_config(&rt.cfg)) {
+            self.shared.resolver_query_log.configure(previous_query)
+                .map_err(|rollback| format!("zone logger: {e}; resolver rollback failed: {rollback}"))?;
+            return Err(format!("zone logger: {e}"));
+        }
         for e in fresh {
             spawn_secondary(e);
         }
@@ -496,9 +504,12 @@ impl ServerHandle {
         while self.shared.metrics.inflight.load(std::sync::atomic::Ordering::Relaxed) > 0 && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let mut logging = self.shared.query_log.config();
+        let mut logging = self.shared.resolver_query_log.config();
         logging.enabled = false;
-        if let Err(e) = self.shared.query_log.configure(logging) { tracing::warn!(error = %e, "query log shutdown failed"); }
+        if let Err(e) = self.shared.resolver_query_log.configure(logging) { tracing::warn!(error = %e, "query log shutdown failed"); }
+        let mut zone_logging = self.shared.zone_query_log.config();
+        zone_logging.enabled = false;
+        if let Err(e) = self.shared.zone_query_log.configure(zone_logging) { tracing::warn!(error = %e, "zone query log shutdown failed"); }
     }
 
     /// Shutdown signal receiver (for auxiliary services such as the API).

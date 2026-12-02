@@ -263,7 +263,11 @@ enum PolicyCmd {
 #[derive(Subcommand)]
 enum LoggingCmd {
     Status,
-    Query {
+    ResolverQuery {
+        #[command(subcommand)] cmd: QueryCmd,
+    },
+    /// Dedicated authoritative-zone query log (separate file from the resolver).
+    ZoneQuery {
         #[command(subcommand)] cmd: QueryCmd,
     },
 }
@@ -1238,13 +1242,20 @@ fn policy_api_cmd(cli: &Cli, cmd: &PolicyCmd) -> ExitCode {
 fn logging_api_cmd(cli: &Cli, cmd: &LoggingCmd) -> ExitCode {
     match cmd {
         LoggingCmd::Status => api_print(cli, "GET", "/logging", None),
-        LoggingCmd::Query {cmd} => match cmd {
-            QueryCmd::Enable => api_print(cli, "POST", "/logging/query/enable", None),
-            QueryCmd::Disable => api_print(cli, "POST", "/logging/query/disable", None),
-            QueryCmd::Stats => api_print(cli, "GET", "/logging/query/stats", None),
-            QueryCmd::Reopen => api_print(cli, "POST", "/logging/query/reopen", None),
+        LoggingCmd::ResolverQuery {cmd} => query_api_cmd(cli, cmd, false),
+        LoggingCmd::ZoneQuery {cmd} => query_api_cmd(cli, cmd, true),
+    }
+}
+
+fn query_api_cmd(cli: &Cli, cmd: &QueryCmd, zones: bool) -> ExitCode {
+    let api_base = if zones { "/logging/zone-query" } else { "/logging/resolver-query" };
+    match cmd {
+            QueryCmd::Enable => api_print(cli, "POST", &format!("{api_base}/enable"), None),
+            QueryCmd::Disable => api_print(cli, "POST", &format!("{api_base}/disable"), None),
+            QueryCmd::Stats => api_print(cli, "GET", &format!("{api_base}/status"), None),
+            QueryCmd::Reopen => api_print(cli, "POST", &format!("{api_base}/reopen"), None),
             QueryCmd::Tail {limit, qname} => {
-                let mut path = format!("/logging/query?limit={}", (*limit).clamp(1,200));
+                let mut path = format!("{api_base}?limit={}", (*limit).clamp(1,200));
                 if let Some(name) = qname {
                     // Escape query parameters, not path segments.
                     let escaped = name.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-.~_".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
@@ -1252,21 +1263,21 @@ fn logging_api_cmd(cli: &Cli, cmd: &LoggingCmd) -> ExitCode {
                 }
                 api_print(cli, "GET", &path, None)
             },
-            QueryCmd::SetPath {path} => modify_query_config(cli, "path", serde_json::json!(path)),
+            QueryCmd::SetPath {path} => modify_query_config(cli, "path", serde_json::json!(path), zones),
             QueryCmd::SetFormat {format} => {
                 if !["jsonl","text"].contains(&format.as_str()) { eprintln!("easydns: format must be jsonl or text"); return ExitCode::from(2); }
-                modify_query_config(cli, "format", serde_json::json!(format))
+                modify_query_config(cli, "format", serde_json::json!(format), zones)
             }
-            QueryCmd::SetAnonymization {enabled} => modify_query_config(cli, "anonymize_clients", serde_json::json!(enabled)),
-        },
+            QueryCmd::SetAnonymization {enabled} => modify_query_config(cli, "anonymize_clients", serde_json::json!(enabled), zones),
     }
 }
 
-fn modify_query_config(cli: &Cli, key: &str, val: Value) -> ExitCode {
+fn modify_query_config(cli: &Cli, key: &str, val: Value, zones: bool) -> ExitCode {
     let config = match api(cli, "GET", "/logging", None) { Ok(v) => v, Err(e) => return e };
-    let Some(mut q) = config.get("query").cloned() else { eprintln!("easydns: logging config not returned by server"); return ExitCode::from(1) };
+    let config_key = if zones { "zone_query" } else { "resolver_query" };
+    let Some(mut q) = config.get(config_key).cloned() else { eprintln!("easydns: logging config not returned by server"); return ExitCode::from(1) };
     q[key] = val;
-    api_print(cli, "PUT", "/logging", Some(&q))
+    api_print(cli, "PUT", if zones { "/logging/zone-query" } else { "/logging/resolver-query" }, Some(&q))
 }
 
 fn dnssec_cmd(cmd: &DnssecCmd) -> ExitCode {

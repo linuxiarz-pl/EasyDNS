@@ -2,7 +2,8 @@
 
 ## [0.1.9] - DNS protection and managed query logging
 
-- Optimize query logging on the DNS request path: sharded producer queues, background JSON/text serialization, one ordered file writer, configurable allowed/cache sampling (`sample_every` 1..10000); default event categories limited to blocked and errors. Apply sampling before QNAME parsing, use shard-local counters, retain cached block decisions, and drain formatter queues on reopen. Remain disabled by default and preserve existing explicitly configured categories.
+- Add independent authoritative-zone query logging (`logging.zone_query`) with separate category selection, JSONL/text file, API/CLI controls, pagination, status and logrotate reopen. Always route zone and resolver events to separate streams; the former `logging.query` field is now `logging.resolver_query`. Include zone responses from UDP fastpath, slow path and packet cache; reject identical live log paths.
+- QPS-focused no-op default (same version): `logging.resolver_query.enabled=false` and all `include` category defaults off. `enabled=true` with no categories now runs no writer/formatter threads, never opens a query log file and allocates no queue shards until explicitly selected. Fast-path authoritative/cache checks are specialized to bypass string classification and sampling for idle or excluded traffic. Live enable/disable and explicit per-stream categories are supported. `status.active` distinguishes a requested idle state from an actually running writer. The old `query` and `query_log` keys are not accepted in the 0.1.9 schema.
 
 - Fix the blocklist scheduler integration regression: `format: auto` now accepts standalone domain lines alongside sinkhole hosts entries, without accepting non-sinkhole IP mappings. Cover parsing, scheduler activation and retention of the last good policy after a rejected download; include the stored download error in test failures.
 - Fix API overlay reload returning HTTP 422 when an unset optional policy update interval was serialized as YAML `null`. Preserve compatibility with previously written overlays; add YAML/JSON and REST regression coverage.
@@ -13,7 +14,6 @@
 - Route audit, query and application diagnostics separately; package `/var/log/easydns`, ownership, hardened systemd writes and `/etc/logrotate.d/easydns`.
 - Add new Rust parser/policy/logger unit tests and updated integration documentation.
 - **Release verification:** Rust toolchain is required to compile and run the new Rust tests in CI; packaging and production deployment require the target builder.
-
 
 ## [0.1.8] - Operational diagnostics and safe state handling
 

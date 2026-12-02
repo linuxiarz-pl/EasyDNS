@@ -66,6 +66,28 @@ fn is_open(nets: &[ipnet::IpNet]) -> bool {
 pub(crate) fn validate(c: &Config) -> Vec<ValidationIssue> {
     let mut v = V(Vec::new());
 
+    // Two simultaneously active loggers must never append to one file. This
+    // would mix streams and break cursor pagination / rotation semantics.
+    {
+        let zone = &c.logging.zone_query;
+        let resolver = &c.logging.resolver_query;
+        let resolver_active = resolver.enabled
+            && (resolver.include.allowed || resolver.include.blocked || resolver.include.cached
+                || resolver.include.errors);
+        let zone_active = zone.enabled
+            && (zone.include.allowed || zone.include.blocked || zone.include.cached || zone.include.errors);
+        if resolver_active && zone_active {
+            let data_dir = c.data_dir();
+            let absolute = |p: &std::path::Path| {
+                let full = if p.is_absolute() { p.to_path_buf() } else { data_dir.join(p) };
+                std::fs::canonicalize(&full).unwrap_or(full)
+            };
+            if absolute(&resolver.path) == absolute(&zone.path) {
+                v.err("logging.zone_query.path", "zone and resolver query logs must use different files");
+            }
+        }
+    }
+
     // server
     if !c.server.udp && !c.server.tcp {
         v.err("server", "at least one of udp/tcp must be enabled");
@@ -89,21 +111,37 @@ pub(crate) fn validate(c: &Config) -> Vec<ValidationIssue> {
     if c.logging.audit_path.as_os_str().is_empty() {
         v.err("logging.audit_path", "audit path must not be empty");
     }
-    let q = &c.logging.query;
+    let q = &c.logging.resolver_query;
     if !(1..=65536).contains(&q.queue_capacity) {
-        v.err("logging.query.queue_capacity", "must be 1..65536");
+        v.err("logging.resolver_query.queue_capacity", "must be 1..65536");
     }
     if q.batch_size == 0 || q.batch_size > 8192 || q.batch_size > q.queue_capacity {
-        v.err("logging.query.batch_size", "must be 1..8192 and at most queue_capacity");
+        v.err("logging.resolver_query.batch_size", "must be 1..8192 and at most queue_capacity");
     }
     if q.flush_interval < std::time::Duration::from_millis(100) || q.flush_interval > std::time::Duration::from_secs(60) {
-        v.err("logging.query.flush_interval", "must be 100ms..60s");
+        v.err("logging.resolver_query.flush_interval", "must be 100ms..60s");
     }
     if !(1..=10_000).contains(&q.sample_every) {
-        v.err("logging.query.sample_every", "must be 1..10000");
+        v.err("logging.resolver_query.sample_every", "must be 1..10000");
     }
     if q.path.as_os_str().is_empty() {
-        v.err("logging.query.path", "query path is required");
+        v.err("logging.resolver_query.path", "query path is required");
+    }
+    let z = &c.logging.zone_query;
+    if !(1..=65536).contains(&z.queue_capacity) {
+        v.err("logging.zone_query.queue_capacity", "must be 1..65536");
+    }
+    if z.batch_size == 0 || z.batch_size > 8192 || z.batch_size > z.queue_capacity {
+        v.err("logging.zone_query.batch_size", "must be 1..8192 and at most queue_capacity");
+    }
+    if z.flush_interval < std::time::Duration::from_millis(100) || z.flush_interval > std::time::Duration::from_secs(60) {
+        v.err("logging.zone_query.flush_interval", "must be 100ms..60s");
+    }
+    if !(1..=10_000).contains(&z.sample_every) {
+        v.err("logging.zone_query.sample_every", "must be 1..10000");
+    }
+    if z.path.as_os_str().is_empty() {
+        v.err("logging.zone_query.path", "query path is required");
     }
     let mut list_ids = HashSet::new();
     for (i, b) in c.policy.blocklists.iter().enumerate() {

@@ -2,7 +2,23 @@
 
 ### 0.1.9 query-log overhead
 
-The query logger adds event creation and one bounded `try_send` to the DNS hot path. DNS threads never write files or wait for log rotation; under saturation events are dropped (counter exposed) rather than blocking queries. The logger preserves the UDP authoritative fast path and packet-cache handling. File reads for the API query tail run on a blocking worker, scan at most 4 MiB and return at most 200 matching events per call. Enabling logging still has CPU, memory, storage and privacy costs. Use `easydns logging query stats` to monitor pressure. See [query-logging.md](query-logging.md).
+#### Before the second optimization (user benchmark, 2026-12-02)
+
+Linux / Intel Core Ultra 5 225U, `easybench` on loopback (server and generator shared CPU), authoritative records, 50 concurrent clients, 3 runs, 15 seconds per run, median QPS. The results below refer to **the previous 0.1.9 logger, not the optimized code from this patch**. These are end-to-end loopback QPS, not outgoing recursion throughput.
+
+| Variant | Median QPS | Cost vs same version, log OFF |
+|---|---:|---:|
+| 0.1.8 OFF | 138,035 | baseline |
+| 0.1.8 all logs | 88,548 | -35.9% |
+| 0.1.9 OFF | 150,401 | baseline |
+| 0.1.9 blocked/errors | 141,334 | -6.0% |
+| 0.1.9 all logs | 103,213 | -31.4% |
+| 0.1.9 sampled 1/100 | 137,343 | -8.7% |
+
+**Expected direction, not a measured improvement:** this follow-up change removes redundant QName heap allocations and redundant packet parsing on the logged UDP fast path, moves QName formatting to background workers, and shards the queue counters. The new QPS, p99, CPU, and dropped-event counts are **not yet measured**; compile with Rust >=1.88 and run the same benchmark with and without logging to quantify them. Check `dropped_total` to avoid mistaking lost logs for a speed-up.
+
+
+The query logger adds event creation and one bounded `try_send` to the DNS hot path. DNS threads never write files or wait for log rotation; under saturation events are dropped (counter exposed) rather than blocking queries. The logger preserves the UDP authoritative fast path and packet-cache handling. File reads for the API query tail run on a blocking worker, scan at most 4 MiB and return at most 200 matching events per call. Enabling logging still has CPU, memory, storage and privacy costs. Use `easydns logging resolver-query stats` to monitor pressure. See [query-logging.md](query-logging.md).
 
 
 > The first two sections have **measurements of both servers on the same machine**
@@ -295,3 +311,13 @@ resperf -s SERVER -d queries.txt -m 200000                    # resolver capacit
 
 Record cores, CPU model, kernel, QPS, p50/p95/p99, lost queries, CPU and RSS
 (`process_resident_memory_bytes`), and the cache hit ratio for resolvers.
+
+**Measurement note (2026-12-02, user benchmark, 3×15 s, localhost):**
+The split-logger build measured 150,304 QPS in `v019_off` and 153,971 in
+`v019_enabled_idle` for authoritative traffic (compared with 153,098 in
+`v018_off`), and 151,165/152,187 QPS for forwarding cache versus 148,790 in
+`v018_off`. Full logging measured 119,636 QPS authoritative and 118,178 QPS
+forward-cache (roughly 20–22% below the same-version OFF baseline). These are
+prior measurements, not a benchmark of the rename. Generator and server shared
+CPU, and runtime variability is visible in the results. The schema rename and
+strict separation require a fresh A/B run before a QPS impact can be claimed.

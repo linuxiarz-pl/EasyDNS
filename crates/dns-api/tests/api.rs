@@ -69,6 +69,18 @@ zones: [ {{ name: example.test, type: primary, file: z.zone }} ]
     assert_eq!(a("GET", "/healthz".into(), None, None, "").await.unwrap().0, 200);
     assert_eq!(a("GET", "/api/v1/zones".into(), None, None, "").await.unwrap().0, 401);
     assert_eq!(a("GET", "/api/v1/zones".into(), Some("wrong"), None, "").await.unwrap().0, 401);
+    // Two dedicated logging streams replace the old query wrapper and routes.
+    let (s, logging, _) = a("GET", "/api/v1/logging".into(), Some("reader-secret"), None, "").await.unwrap();
+    assert_eq!(s, 200, "{logging}");
+    assert!(logging["resolver_query"].is_object() && logging["zone_query"].is_object(), "{logging}");
+    assert!(logging["resolver_status"].is_object() && logging["zone_status"].is_object(), "{logging}");
+    assert!(logging.get("query").is_none() && logging.get("split_zones").is_none());
+    assert_eq!(a("GET", "/api/v1/logging/query".into(), Some("admin-secret"), None, "").await.unwrap().0, 404);
+    assert_eq!(a("GET", "/api/v1/logging/zones".into(), Some("admin-secret"), None, "").await.unwrap().0, 404);
+    assert_eq!(a("GET", "/api/v1/logging/resolver-query/status".into(), Some("reader-secret"), None, "").await.unwrap().0, 200);
+    assert_eq!(a("GET", "/api/v1/logging/zone-query/status".into(), Some("reader-secret"), None, "").await.unwrap().0, 200);
+    assert_eq!(a("GET", "/api/v1/logging/zone-query/stats".into(), Some("reader-secret"), None, "").await.unwrap().0, 200);
+    assert_eq!(a("PUT", "/api/v1/logging/resolver-query".into(), Some("reader-secret"), Some(logging["resolver_query"].clone()), "").await.unwrap().0, 403);
     let (s, v, _) = a("GET", "/api/v1/zones".into(), Some("reader-secret"), None, "").await.unwrap();
     assert_eq!((s, v["pagination"]["total"].as_u64()), (200, Some(1)));
     // read-only cannot modify

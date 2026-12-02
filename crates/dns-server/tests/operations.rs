@@ -27,6 +27,78 @@ fn cache_key(h: &dns_server::ServerHandle) -> dns_cache::Key {
     dns_cache::Key { ns, name: LowerName::new(&n("cached.example.")), rtype: RecordType::A, dnssec: false }
 }
 
+/// A split query logger must record both the first authoritative response and
+/// a packet-cache hit in the zone file, without duplicating them in resolver
+/// history. Non-zone replies use the separate resolver file.
+#[tokio::test(flavor = "multi_thread")]
+async fn authoritative_queries_and_packet_cache_use_zone_log_only() {
+    let dir = tmpdir("zone-log-split");
+    write(&dir, "zone.db", "$ORIGIN split.example.\n$TTL 60\n@ IN SOA ns.split.example. hostmaster.split.example. 1 3600 600 86400 60\n@ IN NS ns.split.example.\nns IN A 192.0.2.53\nwww IN A 192.0.2.42\n");
+    let h = start(&dir, r#"
+server: { mode: primary, listen: ["127.0.0.1:0"], data_dir: data }
+api: { enabled: false }
+metrics: { enabled: false }
+rate_limit: { enabled: false }
+logging:
+  resolver_query:
+    enabled: true
+    path: resolver.jsonl
+    include: { allowed: true, blocked: true, cached: true, errors: true }
+  zone_query:
+    enabled: true
+    path: zones.jsonl
+    include: { allowed: true, cached: true, errors: true }
+zones: [ { name: split.example, type: primary, file: zone.db } ]
+"#).await;
+    let dns = h.bound.dns[0];
+    let a = q(dns, "www.split.example.", RecordType::A).await;
+    assert_eq!(a.metadata.response_code, ResponseCode::NoError);
+    let b = q(dns, "www.split.example.", RecordType::A).await;
+    assert_eq!(b.metadata.response_code, ResponseCode::NoError);
+    let _ = q(dns, "other.example.", RecordType::A).await;
+    h.shared.zone_query_log.reopen().unwrap();
+    h.shared.resolver_query_log.reopen().unwrap();
+    let zones = std::fs::read_to_string(dir.join("data/zones.jsonl")).unwrap();
+    let resolver = std::fs::read_to_string(dir.join("data/resolver.jsonl")).unwrap();
+    assert_eq!(zones.matches("www.split.example.").count(), 2, "{zones}");
+    assert!(zones.contains("\"source\":\"authoritative\""), "{zones}");
+    assert!(zones.contains("\"cached\":true"), "cached authoritative response missing: {zones}");
+    assert!(!resolver.contains("www.split.example."), "zones leaked into resolver log: {resolver}");
+    assert!(resolver.contains("other.example."), "non-zone reply missing: {resolver}");
+    h.shutdown().await;
+}
+
+/// Authoritative answers are not written into the resolver file, even when
+/// zone_query is omitted (and therefore disabled by default).
+#[tokio::test(flavor = "multi_thread")]
+async fn disabled_zone_logger_never_falls_back_to_resolver_logger() {
+    let dir = tmpdir("zone-log-always-disjoint");
+    write(&dir, "zone.db", "$ORIGIN split.example.\n$TTL 60\n@ IN SOA ns.split.example. hostmaster.split.example. 1 3600 600 86400 60\n@ IN NS ns.split.example.\nns IN A 192.0.2.53\nwww IN A 192.0.2.42\n");
+    let h = start(&dir, r#"
+server: { mode: primary, listen: ["127.0.0.1:0"], data_dir: data }
+api: { enabled: false }
+metrics: { enabled: false }
+rate_limit: { enabled: false }
+logging:
+  resolver_query:
+    enabled: true
+    path: resolver.jsonl
+    include: { allowed: true, blocked: true, cached: true, errors: true }
+zones: [ { name: split.example, type: primary, file: zone.db } ]
+"#).await;
+    assert!(!h.shared.zone_query_log.status()["active"].as_bool().unwrap());
+    let addr = h.bound.dns[0];
+    assert_eq!(q(addr, "www.split.example.", RecordType::A).await.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(q(addr, "www.split.example.", RecordType::A).await.metadata.response_code, ResponseCode::NoError);
+    let _ = q(addr, "other.example.", RecordType::A).await;
+    h.shared.resolver_query_log.reopen().unwrap();
+    let resolver = std::fs::read_to_string(dir.join("data/resolver.jsonl")).unwrap();
+    assert!(!resolver.contains("www.split.example."), "zone events leaked into resolver stream: {resolver}");
+    assert!(resolver.contains("other.example."), "non-zone event missing: {resolver}");
+    assert!(!dir.join("data/zone-query.log").exists(), "inactive zone stream must not create a file");
+    h.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn cache_survives_restart_only_with_same_routing() {
     let dir = tmpdir("persist");

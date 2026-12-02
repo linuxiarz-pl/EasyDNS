@@ -1,26 +1,36 @@
 //! Sharded bounded query log. DNS workers enqueue raw values without serializing them,
 //! and never touch files. Format workers feed one file writer to preserve whole log lines.
 //! No global lock is acquired on the DNS query hot path.
+use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dns_config::{QueryLogFormat, QueryLoggingConfig};
+use dns_core::proto::rr::Name;
+use dns_core::proto::serialize::binary::BinDecodable;
 use serde::Serialize;
 use serde_json::{Value, json};
 
 #[derive(Default)]
 struct Counters {
-    pending: AtomicUsize,
-    dropped: AtomicU64,
     written: AtomicU64,
     errors: AtomicU64,
     last_write_unix_ms: AtomicU64,
+}
+
+/// Queue-depth accounting is sharded too: a single global pending counter
+/// otherwise bounces between DNS and formatter/writer cores for every log row.
+#[derive(Default)]
+#[repr(align(64))]
+struct ShardCounters {
+    pending: AtomicUsize,
+    dropped: AtomicU64,
 }
 
 const ALLOWED: u8 = 1;
@@ -34,16 +44,50 @@ std::thread_local! {
     static PRODUCER_ID: usize = NEXT_PRODUCER_ID.fetch_add(1, Ordering::Relaxed);
 }
 
-// DNS threads only allocate the values needed for a selected event.
-// The expensive UTC formatting, anonymization and JSON serialization happen off-thread.
+// Short DNS QNAMEs are copied directly into the queued event (no heap
+// allocation or `Name::to_string()` on DNS workers). Long names use one boxed
+// slice. The formatter uses the same Name::Display rules as before.
+const INLINE_QNAME: usize = 64;
+enum RawName {
+    Text(String),
+    WireInline { len: u8, data: [u8; INLINE_QNAME] },
+    WireLong(Box<[u8]>),
+}
+
+impl RawName {
+    fn from_wire(wire: &[u8]) -> Self {
+        if wire.len() <= INLINE_QNAME {
+            let mut data = [0; INLINE_QNAME];
+            data[..wire.len()].copy_from_slice(wire);
+            Self::WireInline { len: wire.len() as u8, data }
+        } else {
+            Self::WireLong(wire.into())
+        }
+    }
+
+    fn formatted(&self) -> Result<Cow<'_, str>, String> {
+        let wire: &[u8] = match self {
+            Self::Text(text) => return Ok(Cow::Borrowed(text)),
+            Self::WireInline { len, data } => &data[..usize::from(*len)],
+            Self::WireLong(data) => data,
+        };
+        let name = Name::from_bytes(wire).map_err(|e| e.to_string())?;
+        Ok(Cow::Owned(name.to_string()))
+    }
+}
+
+// UTC formatting, QNAME decoding, anonymization and JSON serialization are
+// performed by the formatter threads, not the DNS response workers.
 struct RawEvent {
     timestamp_ms: u64,
     client: IpAddr,
-    qname: String,
-    qtype: String,
-    rcode: String,
-    source: String,
-    transport: String,
+    qname: RawName,
+    // Hot DNS paths pass static labels (zero allocations). Administrative/test
+    // callers may still provide dynamic strings without leaking their memory.
+    qtype: Cow<'static, str>,
+    rcode: Cow<'static, str>,
+    source: Cow<'static, str>,
+    transport: Cow<'static, str>,
     latency_us: u64,
     note: Option<String>,
     cached: bool,
@@ -55,7 +99,7 @@ enum RawCommand {
 }
 
 enum Command {
-    Event(String),
+    Event { line: String, shard: usize },
     Reopen(mpsc::Sender<Result<(), String>>),
 }
 
@@ -68,6 +112,7 @@ struct State {
 #[repr(align(64))]
 struct Shard {
     sender: RwLock<Option<SyncSender<RawCommand>>>,
+    counters: Arc<ShardCounters>,
     // Per-worker counters avoid a cache-line hotspot at high sampling ratios.
     sample_sequence: AtomicU64,
     sampled_out: AtomicU64,
@@ -76,9 +121,15 @@ struct Shard {
 pub struct QueryLog {
     data_dir: PathBuf,
     state: Mutex<State>,
-    shards: Vec<Shard>,
+    // No shard objects, channels, threads or log files are created until a
+    // configuration actually selects a category. Once initialized, shards are
+    // retained so runtime enable/disable never invalidates concurrent readers.
+    shards: OnceLock<Vec<Shard>>,
+    shard_count: usize,
+    // Zero = disabled; one acquire load replaces separate enabled + mask loads.
+    active_mask: AtomicU8,
+    // Effective writer activity; the requested enabled flag lives in State.
     enabled: AtomicBool,
-    include_mask: AtomicU8,
     sample_every: AtomicU32,
     counters: Arc<Counters>,
 }
@@ -160,14 +211,17 @@ fn open_file(path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-fn writer_loop(rx: Receiver<Command>, file: File, path: PathBuf, config: QueryLoggingConfig, counters: Arc<Counters>) {
+fn writer_loop(
+    rx: Receiver<Command>, file: File, path: PathBuf, config: QueryLoggingConfig,
+    counters: Arc<Counters>, shards: Arc<Vec<Arc<ShardCounters>>>,
+) {
     let mut writer = BufWriter::with_capacity(64 * 1024, file);
     let mut batch = 0usize;
     loop {
         match rx.recv_timeout(config.flush_interval) {
-            Ok(Command::Event(line)) => {
+            Ok(Command::Event { line, shard }) => {
                 let written = writer.write_all(line.as_bytes()).and_then(|_| writer.write_all(b"\n"));
-                counters.pending.fetch_sub(1, Ordering::Relaxed);
+                shards[shard].pending.fetch_sub(1, Ordering::Relaxed);
                 if written.is_ok() {
                     counters.written.fetch_add(1, Ordering::Relaxed);
                     counters.last_write_unix_ms.store(now_ms(), Ordering::Relaxed);
@@ -221,7 +275,8 @@ fn event_kind(source: &str, rcode: &str) -> u8 {
     else { ALLOWED }
 }
 
-fn serialize_event(raw: &RawEvent, cfg: &QueryLoggingConfig) -> Result<String, serde_json::Error> {
+fn serialize_event(raw: &RawEvent, cfg: &QueryLoggingConfig) -> Result<String, String> {
+    let qname = raw.qname.formatted()?;
     let cached = raw.cached || raw.source == "cache";
     let decision = match event_kind(&raw.source, &raw.rcode) {
         BLOCKED => "blocked",
@@ -232,7 +287,7 @@ fn serialize_event(raw: &RawEvent, cfg: &QueryLoggingConfig) -> Result<String, s
         schema_version: 1,
         timestamp: utc_timestamp(raw.timestamp_ms),
         client: if cfg.anonymize_clients { private_client(raw.client) } else { raw.client.to_string() },
-        qname: &raw.qname,
+        qname: qname.as_ref(),
         qtype: &raw.qtype,
         qclass: "IN",
         rcode: &raw.rcode,
@@ -244,7 +299,7 @@ fn serialize_event(raw: &RawEvent, cfg: &QueryLoggingConfig) -> Result<String, s
         blocked_by: raw.note.as_deref().and_then(|n| n.strip_prefix("blocked by ")).and_then(|n| n.split_once(" (").map(|(list, _)| list)),
     };
     match cfg.format {
-        QueryLogFormat::Jsonl => serde_json::to_string(&event),
+        QueryLogFormat::Jsonl => serde_json::to_string(&event).map_err(|e| e.to_string()),
         QueryLogFormat::Text => {
             // Preserve key=value filtering and protect one-line log structure.
             let clean = |value: &str| value.chars().map(|c| if c.is_control() { '_' } else { c }).collect::<String>();
@@ -255,20 +310,23 @@ fn serialize_event(raw: &RawEvent, cfg: &QueryLoggingConfig) -> Result<String, s
     }
 }
 
-fn serializer_loop(rx: Receiver<RawCommand>, tx: SyncSender<Command>, cfg: QueryLoggingConfig, counters: Arc<Counters>) {
+fn serializer_loop(
+    rx: Receiver<RawCommand>, tx: SyncSender<Command>, cfg: QueryLoggingConfig,
+    counters: Arc<Counters>, shard_index: usize, shard: Arc<ShardCounters>,
+) {
     for command in rx {
         match command {
             RawCommand::Event(event) => {
                 match serialize_event(&event, &cfg) {
                     Ok(line) if !line.is_empty() => {
                         // The shared writer queue is only touched by background formatters.
-                        if tx.try_send(Command::Event(line)).is_err() {
-                            counters.pending.fetch_sub(1, Ordering::Relaxed);
-                            counters.dropped.fetch_add(1, Ordering::Relaxed);
+                        if tx.try_send(Command::Event { line, shard: shard_index }).is_err() {
+                            shard.pending.fetch_sub(1, Ordering::Relaxed);
+                            shard.dropped.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     _ => {
-                        counters.pending.fetch_sub(1, Ordering::Relaxed);
+                        shard.pending.fetch_sub(1, Ordering::Relaxed);
                         counters.errors.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -285,13 +343,10 @@ impl QueryLog {
         let logger = Self {
             data_dir,
             state: Mutex::new(State { config: QueryLoggingConfig::default(), sender: None }),
-            shards: (0..count).map(|_| Shard {
-                sender: RwLock::new(None),
-                sample_sequence: AtomicU64::new(0),
-                sampled_out: AtomicU64::new(0),
-            }).collect(),
+            shards: OnceLock::new(),
+            shard_count: count,
+            active_mask: AtomicU8::new(0),
             enabled: AtomicBool::new(false),
-            include_mask: AtomicU8::new(0),
             sample_every: AtomicU32::new(1),
             counters: Arc::new(Counters::default()),
         };
@@ -301,21 +356,52 @@ impl QueryLog {
 
     pub fn is_enabled(&self) -> bool { self.enabled.load(Ordering::Acquire) }
 
-    /// Cheap inclusion check for configuration views and tests. DNS handlers use
-    /// should_record() instead so sampling happens before parsing the QNAME.
-    pub fn wants(&self, source: &str, rcode: &str) -> bool {
-        self.is_enabled() && self.include_mask.load(Ordering::Relaxed) & event_kind(source, rcode) != 0
+    fn allocated_shards(&self) -> &[Shard] {
+        self.shards.get().map(Vec::as_slice).unwrap_or(&[])
     }
 
-    /// Call before converting a QNAME to String or parsing a packet-cache hit.
-    /// Sampling applies here, so excluded requests pay no log formatting cost.
-    pub fn should_record(&self, source: &str, rcode: &str) -> bool {
-        if !self.wants(source, rcode) { return false; }
-        if matches!(event_kind(source, rcode), ALLOWED | CACHED) {
+    fn ensure_shards(&self) -> &[Shard] {
+        self.shards.get_or_init(|| (0..self.shard_count).map(|_| Shard {
+            sender: RwLock::new(None),
+            counters: Arc::new(ShardCounters::default()),
+            sample_sequence: AtomicU64::new(0),
+            sampled_out: AtomicU64::new(0),
+        }).collect())
+    }
+
+    /// Authoritative fast path can only return NOERROR or NXDOMAIN. It cannot
+    /// produce a blocked/error decision, so the common blocked/errors mode
+    /// incurs only a single bit check, without string comparisons or sampling.
+    #[inline]
+    pub fn should_record_authoritative(&self) -> bool {
+        self.should_record_kind(ALLOWED)
+    }
+
+    /// Packet cache only stores NOERROR/NXDOMAIN; avoid even checking source
+    /// when neither cached nor blocked requests are selected.
+    #[inline]
+    pub fn should_record_cache(&self, source: &str) -> bool {
+        let mask = self.active_mask.load(Ordering::Acquire);
+        if mask & (BLOCKED | CACHED) == 0 { return false; }
+        let kind = if source == "blocked" { BLOCKED } else { CACHED };
+        if mask & kind == 0 { return false; }
+        self.sample_selected_kind(kind)
+    }
+
+    #[inline]
+    fn should_record_kind(&self, kind: u8) -> bool {
+        // One atomic check on disabled and no-category hot paths.
+        if self.active_mask.load(Ordering::Acquire) & kind == 0 { return false; }
+        self.sample_selected_kind(kind)
+    }
+
+    #[inline]
+    fn sample_selected_kind(&self, kind: u8) -> bool {
+        if matches!(kind, ALLOWED | CACHED) {
             let every = self.sample_every.load(Ordering::Relaxed) as u64;
             if every > 1 {
-                let index = PRODUCER_ID.with(|id| *id % self.shards.len());
-                let shard = &self.shards[index];
+                let index = PRODUCER_ID.with(|id| *id % self.shard_count);
+                let shard = &self.ensure_shards()[index];
                 if shard.sample_sequence.fetch_add(1, Ordering::Relaxed) % every != 0 {
                     shard.sampled_out.fetch_add(1, Ordering::Relaxed);
                     return false;
@@ -323,6 +409,24 @@ impl QueryLog {
             }
         }
         true
+    }
+
+    /// Cheap inclusion check for configuration views and tests. DNS handlers use
+    /// should_record() instead so sampling happens before parsing the QNAME.
+    pub fn wants(&self, source: &str, rcode: &str) -> bool {
+        self.active_mask.load(Ordering::Acquire) & event_kind(source, rcode) != 0
+    }
+
+    /// Call before converting a QNAME to String or parsing a packet-cache hit.
+    /// Sampling applies here, so excluded requests pay no log formatting cost.
+    pub fn should_record(&self, source: &str, rcode: &str) -> bool {
+        // Resolve the kind only when at least one category is enabled.
+        // This is the only test on the general response path in default mode.
+        let mask = self.active_mask.load(Ordering::Acquire);
+        if mask == 0 { return false; }
+        let kind = event_kind(source, rcode);
+        if mask & kind == 0 { return false; }
+        self.sample_selected_kind(kind)
     }
 
     pub fn config(&self) -> QueryLoggingConfig {
@@ -341,42 +445,50 @@ impl QueryLog {
         if cfg.flush_interval < Duration::from_millis(100) || cfg.flush_interval > Duration::from_secs(60) {
             return Err("flush_interval must be 100ms..60s".into());
         }
-        let mut next_shards = Vec::with_capacity(self.shards.len());
-        let sender = if cfg.enabled {
+        let requested_mask = if cfg.enabled { include_mask(&cfg) } else { 0 };
+        // "enabled + zero categories" is an idle configuration: it must NOT
+        // create a file, writer, formatter, queue, or any expensive DNS work.
+        let shards = if requested_mask != 0 { self.ensure_shards() } else { self.allocated_shards() };
+        let mut next_shards = Vec::with_capacity(shards.len());
+        let sender = if requested_mask != 0 {
             let path = file_path(&self.data_dir, &cfg);
             let file = open_file(&path)?;
             let (tx, rx) = mpsc::sync_channel(cfg.queue_capacity);
             let c = Arc::clone(&self.counters);
+            let shard_counters: Arc<Vec<Arc<ShardCounters>>> =
+                Arc::new(shards.iter().map(|s| Arc::clone(&s.counters)).collect());
             let next = cfg.clone();
             std::thread::Builder::new().name("easydns-query-log".into())
-                .spawn(move || writer_loop(rx, file, path, next, c))
+                .spawn(move || writer_loop(rx, file, path, next, c, shard_counters))
                 .map_err(|e| format!("cannot spawn query writer: {e}"))?;
-            // Each worker owns a bounded queue and serializes without touching DNS threads.
-            let per_shard = cfg.queue_capacity.div_ceil(self.shards.len());
-            for i in 0..self.shards.len() {
+            // Every active worker owns a bounded queue and formats off-DNS.
+            let per_shard = cfg.queue_capacity.div_ceil(shards.len());
+            for i in 0..shards.len() {
                 let (raw_tx, raw_rx) = mpsc::sync_channel(per_shard);
                 let output = tx.clone();
                 let c = Arc::clone(&self.counters);
+                let shard_counter = Arc::clone(&shards[i].counters);
                 let next = cfg.clone();
                 std::thread::Builder::new().name(format!("easydns-query-format-{i}"))
-                    .spawn(move || serializer_loop(raw_rx, output, next, c))
+                    .spawn(move || serializer_loop(raw_rx, output, next, c, i, shard_counter))
                     .map_err(|e| format!("cannot spawn query formatter: {e}"))?;
                 next_shards.push(Some(raw_tx));
             }
             Some(tx)
         } else {
-            next_shards.resize_with(self.shards.len(), || None);
+            next_shards.resize_with(shards.len(), || None);
             None
         };
         let mut current = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.active_mask.store(0, Ordering::Release);
         self.enabled.store(false, Ordering::Release);
-        for (shard, next) in self.shards.iter().zip(next_shards) {
+        for (shard, next) in shards.iter().zip(next_shards) {
             *shard.sender.write().unwrap_or_else(|e| e.into_inner()) = next;
         }
         current.config = cfg.clone();
         let previous = std::mem::replace(&mut current.sender, sender);
-        self.include_mask.store(include_mask(&cfg), Ordering::Relaxed);
         self.sample_every.store(cfg.sample_every, Ordering::Relaxed);
+        self.active_mask.store(if current.sender.is_some() { requested_mask } else { 0 }, Ordering::Release);
         self.enabled.store(current.sender.is_some(), Ordering::Release);
         drop(current);
         drop(previous);
@@ -411,23 +523,81 @@ impl QueryLog {
         self.enqueue(client, qname, qtype, rcode, source, transport, latency_us, None, true);
     }
 
-    /// Nonblocking raw enqueue. JSON formatting and file I/O happen off-thread.
+    /// Slow-path response: QNAME and QTYPE are already formatted by the DNS
+    /// handler. Move them into the queue; avoid cloning either String and keep
+    /// the static response/source/transport labels allocation-free.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_selected_owned(
+        &self, client: IpAddr, qname: String, qtype: String, rcode: &'static str,
+        source: &'static str, transport: &'static str, latency_us: u64, note: Option<&str>,
+    ) {
+        if !self.is_enabled() { return; }
+        self.enqueue_event(RawEvent {
+            timestamp_ms: now_ms(), client, qname: RawName::Text(qname),
+            qtype: Cow::Owned(qtype), rcode: Cow::Borrowed(rcode),
+            source: Cow::Borrowed(source), transport: Cow::Borrowed(transport),
+            latency_us, note: note.map(str::to_owned), cached: false,
+        });
+    }
+
+    /// Fast-path enqueue: consume the QNAME produced by the DNS parser instead
+    /// of cloning it. All protocol labels are static; the only mandatory heap
+    /// allocation for these requests is the QNAME itself.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_selected_fast(
+        &self, client: IpAddr, qname: String, qtype: &'static str, rcode: &'static str,
+        source: &'static str, transport: &'static str, latency_us: u64,
+        note: Option<&str>, cached: bool,
+    ) {
+        if !self.is_enabled() { return; }
+        self.enqueue_event(RawEvent {
+            timestamp_ms: now_ms(), client, qname: RawName::Text(qname),
+            qtype: Cow::Borrowed(qtype), rcode: Cow::Borrowed(rcode),
+            source: Cow::Borrowed(source), transport: Cow::Borrowed(transport),
+            latency_us, note: note.map(str::to_owned), cached,
+        });
+    }
+
+    /// DNS fast path: queue validated QNAME bytes without decoding or allocating
+    /// for the common case of wire names up to 64 bytes. Only call after a
+    /// successful packet-cache / fastpath validation and should_record().
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_selected_wire(
+        &self, client: IpAddr, qname_wire: &[u8], qtype: &'static str,
+        rcode: &'static str, source: &'static str, transport: &'static str,
+        latency_us: u64, cached: bool,
+    ) {
+        if !self.is_enabled() { return; }
+        self.enqueue_event(RawEvent {
+            timestamp_ms: now_ms(), client, qname: RawName::from_wire(qname_wire),
+            qtype: Cow::Borrowed(qtype), rcode: Cow::Borrowed(rcode),
+            source: Cow::Borrowed(source), transport: Cow::Borrowed(transport),
+            latency_us, note: None, cached,
+        });
+    }
+
+    /// Compatibility path for callers with dynamic labels (e.g. unknown QTYPE).
     #[allow(clippy::too_many_arguments)]
     fn enqueue(&self, client: IpAddr, qname: &str, qtype: &str, rcode: &str, source: &str, transport: &str, latency_us: u64, note: Option<&str>, cached: bool) {
         if !self.is_enabled() { return; }
-        let index = PRODUCER_ID.with(|id| *id % self.shards.len());
-        let shard = self.shards[index].sender.read().unwrap_or_else(|e| e.into_inner());
-        let Some(tx) = shard.as_ref() else { return; };
-        let event = RawEvent {
+        self.enqueue_event(RawEvent {
             timestamp_ms: now_ms(), client,
-            qname: qname.into(), qtype: qtype.into(), rcode: rcode.into(),
-            source: source.into(), transport: transport.into(), latency_us,
-            note: note.map(str::to_owned), cached,
-        };
-        self.counters.pending.fetch_add(1, Ordering::Relaxed);
+            qname: RawName::Text(qname.into()), qtype: Cow::Owned(qtype.into()), rcode: Cow::Owned(rcode.into()),
+            source: Cow::Owned(source.into()), transport: Cow::Owned(transport.into()),
+            latency_us, note: note.map(str::to_owned), cached,
+        });
+    }
+
+    /// Nonblocking and bounded; no disk I/O or serialization on the DNS worker.
+    fn enqueue_event(&self, event: RawEvent) {
+        let index = PRODUCER_ID.with(|id| *id % self.shard_count);
+        let shard = &self.ensure_shards()[index];
+        let sender = shard.sender.read().unwrap_or_else(|e| e.into_inner());
+        let Some(tx) = sender.as_ref() else { return; };
+        shard.counters.pending.fetch_add(1, Ordering::Relaxed);
         if tx.try_send(RawCommand::Event(event)).is_err() {
-            self.counters.pending.fetch_sub(1, Ordering::Relaxed);
-            self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+            shard.counters.pending.fetch_sub(1, Ordering::Relaxed);
+            shard.counters.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -438,7 +608,7 @@ impl QueryLog {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(tx) = state.sender.as_ref() else { return Ok(()); };
         let mut acks = Vec::new();
-        for shard in &self.shards {
+        for shard in self.allocated_shards() {
             let producer = shard.sender.read().unwrap_or_else(|e| e.into_inner());
             if let Some(producer) = producer.as_ref() {
                 let (ack, result) = mpsc::channel();
@@ -461,12 +631,16 @@ impl QueryLog {
         let path = file_path(&self.data_dir, &state.config);
         let (size, generation) = file_metadata(&path).unwrap_or((0, String::new()));
         json!({
-            "enabled": self.is_enabled(), "path": path, "format": state.config.format,
+            // Keep the requested config visible even in enabled-but-idle mode.
+            "enabled": state.config.enabled, "active": self.is_enabled(),
+            "path": path, "format": state.config.format,
             "anonymize_clients": state.config.anonymize_clients, "include": state.config.include,
             "sample_every": state.config.sample_every,
-            "workers": self.shards.len(),
-            "sampled_out_total": self.shards.iter().map(|s| s.sampled_out.load(Ordering::Relaxed)).sum::<u64>(),
-            "queue": {"capacity": state.config.queue_capacity, "pending": self.counters.pending.load(Ordering::Relaxed), "dropped_total": self.counters.dropped.load(Ordering::Relaxed)},
+            "workers": if self.is_enabled() { self.allocated_shards().len() } else { 0 },
+            "sampled_out_total": self.allocated_shards().iter().map(|s| s.sampled_out.load(Ordering::Relaxed)).sum::<u64>(),
+            "queue": {"capacity": state.config.queue_capacity,
+                "pending": self.allocated_shards().iter().map(|s| s.counters.pending.load(Ordering::Relaxed)).sum::<usize>(),
+                "dropped_total": self.allocated_shards().iter().map(|s| s.counters.dropped.load(Ordering::Relaxed)).sum::<u64>()},
             "written_total": self.counters.written.load(Ordering::Relaxed),
             "write_errors_total": self.counters.errors.load(Ordering::Relaxed),
             "last_write_unix_ms": self.counters.last_write_unix_ms.load(Ordering::Relaxed),
@@ -661,6 +835,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("easydns-packet-block-{}-{}", std::process::id(), now_ms()));
         let log = QueryLog::new(QueryLoggingConfig {
             enabled: true, path: path.clone(), queue_capacity: 32, batch_size: 1,
+            include: dns_config::QueryLogInclude { blocked: true, ..Default::default() },
             ..Default::default()
         }, std::env::temp_dir()).unwrap();
         assert!(log.wants("blocked", "NXDOMAIN"));
@@ -677,9 +852,11 @@ mod tests {
     }
 
     #[test]
-    fn default_categories_exclude_regular_and_packet_cache_events() {
+    fn explicit_blocked_errors_exclude_regular_and_packet_cache_events() {
         let mut cfg = QueryLoggingConfig::default();
         cfg.enabled = true;
+        cfg.include.blocked = true;
+        cfg.include.errors = true;
         cfg.queue_capacity = 32;
         cfg.batch_size = 1;
         let path = std::env::temp_dir().join(format!("easydns-defaults-{}-{}", std::process::id(), now_ms()));
@@ -697,6 +874,174 @@ mod tests {
         let page = log.tail(20, None, &TailFilter::default()).unwrap();
         assert_eq!(page["items"].as_array().unwrap().len(), 1);
         assert_eq!(page["items"][0]["decision"], "blocked");
+        log.configure(QueryLoggingConfig::default()).unwrap();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn enabled_without_selected_categories_still_reports_enabled() {
+        let path = std::env::temp_dir().join(format!("easydns-no-categories-{}-{}", std::process::id(), now_ms()));
+        let cfg = QueryLoggingConfig {
+            enabled: true,
+            path: path.clone(),
+            include: dns_config::QueryLogInclude {
+                allowed: false, blocked: false, cached: false, errors: false,
+            },
+            ..Default::default()
+        };
+        let log = QueryLog::new(cfg, std::env::temp_dir()).unwrap();
+        assert_eq!(log.status()["enabled"], true);
+        assert_eq!(log.status()["active"], false);
+        assert_eq!(log.status()["workers"], 0);
+        assert!(!path.exists(), "idle mode must not open the log file");
+        assert!(!log.wants("blocked", "NXDOMAIN"));
+        assert!(!log.wants("authoritative", "NOERROR"));
+        log.record("192.0.2.1".parse().unwrap(), "unused.example.", "A",
+            "NOERROR", "authoritative", "udp", 0, None);
+        log.reopen().unwrap();
+        assert_eq!(log.status()["queue"]["pending"], 0);
+        assert_eq!(log.status()["written_total"], 0);
+        log.configure(QueryLoggingConfig::default()).unwrap();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn default_configuration_is_completely_idle_and_opt_in_can_be_toggled() {
+        let path = std::env::temp_dir().join(format!("easydns-zero-log-{}-{}", std::process::id(), now_ms()));
+        let mut cfg = QueryLoggingConfig { path: path.clone(), ..Default::default() };
+        let log = QueryLog::new(cfg.clone(), std::env::temp_dir()).unwrap();
+        assert!(!log.is_enabled());
+        assert_eq!(log.status()["workers"], 0);
+        assert!(log.shards.get().is_none(), "idle logger must not allocate producer shards");
+        assert!(!path.exists());
+        assert!(!log.should_record("blocked", "NXDOMAIN"));
+        assert!(!log.should_record_authoritative());
+        assert!(!log.should_record_cache("blocked"));
+        cfg.enabled = true;
+        log.configure(cfg.clone()).unwrap();
+        assert_eq!(log.status()["enabled"], true);
+        assert_eq!(log.status()["active"], false);
+        assert_eq!(log.status()["workers"], 0);
+        assert!(log.shards.get().is_none(), "idle logger must not allocate producer shards");
+        assert!(!path.exists());
+        cfg.include.blocked = true;
+        cfg.queue_capacity = 128;
+        cfg.batch_size = 1;
+        log.configure(cfg.clone()).unwrap();
+        assert!(log.is_enabled());
+        assert!(!log.should_record_authoritative());
+        assert!(log.should_record_cache("blocked"));
+        assert!(!log.should_record_cache("cache"));
+        assert!(log.should_record("blocked", "NXDOMAIN"));
+        log.record_selected("192.0.2.1".parse().unwrap(), "ads.example.", "A", "NXDOMAIN", "blocked", "udp", 8, None);
+        log.reopen().unwrap();
+        assert_eq!(log.tail(10, None, &TailFilter::default()).unwrap()["items"].as_array().unwrap().len(), 1);
+        cfg.include.blocked = false;
+        log.configure(cfg).unwrap();
+        assert!(!log.is_enabled());
+        assert!(!log.should_record_cache("blocked"));
+        assert_eq!(log.status()["active"], false);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn authoritative_fastpath_only_logs_when_allowed_is_selected() {
+        let path = std::env::temp_dir().join(format!("easydns-fastmask-{}-{}", std::process::id(), now_ms()));
+        let cfg = QueryLoggingConfig {
+            enabled: true, path: path.clone(),
+            include: dns_config::QueryLogInclude { blocked: true, errors: true, ..Default::default() },
+            ..Default::default()
+        };
+        let log = QueryLog::new(cfg.clone(), std::env::temp_dir()).unwrap();
+        assert!(!log.should_record_authoritative());
+        assert!(log.should_record("authoritative", "SERVFAIL"));
+        let mut allowed = cfg;
+        allowed.include.allowed = true;
+        log.configure(allowed).unwrap();
+        assert!(log.should_record_authoritative());
+        log.configure(QueryLoggingConfig::default()).unwrap();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn owned_and_static_fastpath_labels_preserve_log_schema() {
+        let path = std::env::temp_dir().join(format!("easydns-fast-log-{}-{}", std::process::id(), now_ms()));
+        let cfg = QueryLoggingConfig {
+            enabled: true,
+            path: path.clone(),
+            queue_capacity: 1024,
+            batch_size: 1,
+            include: dns_config::QueryLogInclude {
+                allowed: true, blocked: true, cached: true, errors: true,
+            },
+            ..Default::default()
+        };
+        let log = QueryLog::new(cfg, std::env::temp_dir()).unwrap();
+        let client = "192.0.2.17".parse().unwrap();
+        assert!(log.should_record("authoritative", "NOERROR"));
+        log.record_selected_fast(client, String::from("fast.example."), "A", "NOERROR",
+            "authoritative", "udp", 12, None, false);
+        assert!(log.should_record("blocked", "NXDOMAIN"));
+        log.record_selected_fast(client, String::from("ads.example."), "AAAA", "NXDOMAIN",
+            "blocked", "udp", 13, None, true);
+        assert!(log.should_record("forwarder", "NOERROR"));
+        log.record_selected_owned(client, String::from("slow.example."), String::from("HTTPS"),
+            "NOERROR", "forwarder", "tcp", 14, None);
+        log.reopen().unwrap();
+        let page = log.tail(20, None, &TailFilter::default()).unwrap();
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["qname"], "slow.example.");
+        assert_eq!(items[0]["qtype"], "HTTPS");
+        assert_eq!(items[0]["transport"], "tcp");
+        assert_eq!(items[1]["qname"], "ads.example.");
+        assert_eq!(items[1]["decision"], "blocked");
+        assert_eq!(items[1]["cached"], true);
+        assert_eq!(items[2]["qname"], "fast.example.");
+        assert_eq!(items[2]["source"], "authoritative");
+        assert_eq!(items[2]["cached"], false);
+        assert_eq!(log.status()["queue"]["pending"], 0);
+        assert_eq!(log.status()["queue"]["dropped_total"], 0);
+        log.configure(QueryLoggingConfig::default()).unwrap();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn raw_wire_names_are_encoded_in_background_without_changing_json() {
+        let short = b"\x03www\x07example\x00";
+        assert!(matches!(RawName::from_wire(short), RawName::WireInline { .. }));
+        let mut long = Vec::new();
+        for _ in 0..2 {
+            long.push(40);
+            long.extend(std::iter::repeat_n(b'a', 40));
+        }
+        long.push(0);
+        assert!(matches!(RawName::from_wire(&long), RawName::WireLong(_)));
+
+        let path = std::env::temp_dir().join(format!("easydns-wire-{}-{}", std::process::id(), now_ms()));
+        let cfg = QueryLoggingConfig {
+            enabled: true, path: path.clone(), queue_capacity: 1024, batch_size: 1,
+            include: dns_config::QueryLogInclude {
+                allowed: true, blocked: true, cached: true, errors: true,
+            },
+            ..Default::default()
+        };
+        let log = QueryLog::new(cfg, std::env::temp_dir()).unwrap();
+        let client = "192.0.2.1".parse().unwrap();
+        log.record_selected_wire(client, short, "A", "NOERROR", "authoritative", "udp", 30, false);
+        log.record_selected_wire(client, &long, "AAAA", "NXDOMAIN", "blocked", "udp", 31, true);
+        log.reopen().unwrap();
+        let page = log.tail(20, None, &TailFilter::default()).unwrap();
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        let expected = format!("{}.{}.", "a".repeat(40), "a".repeat(40));
+        assert_eq!(items[0]["qname"].as_str(), Some(expected.as_str()));
+        assert_eq!(items[0]["decision"], "blocked");
+        assert_eq!(items[0]["cached"], true);
+        assert_eq!(items[1]["qname"], "www.example.");
+        assert_eq!(items[1]["qtype"], "A");
+        assert_eq!(log.status()["queue"]["pending"], 0);
+        assert_eq!(log.status()["queue"]["dropped_total"], 0);
         log.configure(QueryLoggingConfig::default()).unwrap();
         let _ = std::fs::remove_file(path);
     }

@@ -88,6 +88,9 @@ pub struct Hit {
     pub qtype: u16,
     pub rcode: &'static str,
     pub source: &'static str,
+    /// End of the wire-format QNAME (exclusive). The cache already parsed the
+    /// question, so logging does not need to parse the whole DNS request again.
+    pub qname_end: usize,
 }
 
 pub struct PacketCache {
@@ -292,7 +295,8 @@ impl PacketCache {
             }
         }
         self.stats.hits.fetch_add(1, Relaxed);
-        Some(Hit { bytes: out, qtype: shape.qtype, rcode: entry.rcode, source: entry.source })
+        Some(Hit { bytes: out, qtype: shape.qtype, rcode: entry.rcode, source: entry.source,
+            qname_end: shape.question_end - 4 })
     }
 
     /// Remember the response to `raw`. `meta.generation` must be taken *before* the response
@@ -363,6 +367,7 @@ mod tests {
     use dns_core::proto::op::{Message, ResponseCode};
     use dns_core::proto::rr::rdata::A;
     use dns_core::proto::rr::{Name, RData, Record, RecordType};
+    use dns_core::proto::serialize::binary::BinDecodable;
 
     fn query(name: &str, dnssec: bool) -> Vec<u8> {
         let o = QueryOptions { dnssec_ok: dnssec, ..Default::default() };
@@ -393,6 +398,10 @@ mod tests {
         assert_eq!(m.queries[0].name.to_ascii(), "WwW.ExAmPlE.CoM.");
         assert!(m.answers[0].ttl <= 300 && m.answers[0].ttl >= 299);
         assert_eq!(hit.qtype, 1);
+        // Use the already parsed QNAME boundary when logging a cache hit;
+        // no need to re-run fastpath::parse on the complete wire packet.
+        let qname = Name::from_bytes(&q2[12..hit.qname_end]).unwrap();
+        assert_eq!(qname.to_ascii(), "WwW.ExAmPlE.CoM.");
         // other profile, DO bit or name: miss
         assert!(c.lookup(&q2, 2).is_none());
         assert!(c.lookup(&query("www.example.com.", true), 1).is_none());

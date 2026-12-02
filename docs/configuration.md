@@ -2,7 +2,7 @@
 
 ### 0.1.9: DNS filtering sources and query logging
 
-`policy.enabled` defaults to `true`; it disables the blocklist policy without changing unrelated DNS routing. Blocklist definitions support stable `id`, `name`, `type: domain-list`, `format: auto|domain-list|hosts|adguard-filter`, `file` or HTTPS `url`, `category`, `description`, `tags`, `enabled`, `types` and `update_interval` (alias `refresh_interval`). Client policies refer to source IDs. `logging.audit_path` defaults to `audit.log` under `server.data_dir`; `logging.query` controls the bounded writer and defaults to `enabled: false`, `path: query.log`, `format: jsonl`, `anonymize_clients: true`, queue 8192, batch 256 and 1s flush. See [blocklists.md](blocklists.md) and [query-logging.md](query-logging.md) for executable YAML and all options.
+`policy.enabled` defaults to `true`; it disables the blocklist policy without changing unrelated DNS routing. Blocklist definitions support stable `id`, `name`, `type: domain-list`, `format: auto|domain-list|hosts|adguard-filter`, `file` or HTTPS `url`, `category`, `description`, `tags`, `enabled`, `types` and `update_interval` (alias `refresh_interval`). Client policies refer to source IDs. `logging.audit_path` defaults to `audit.log` under `server.data_dir`; `logging.resolver_query` controls the bounded writer and defaults to `enabled: false`, `path: resolver-query.log`, `format: jsonl`, `anonymize_clients: true`, queue 8192, batch 256 and 1s flush. See [blocklists.md](blocklists.md) and [query-logging.md](query-logging.md) for executable YAML and all options.
 
 
 `config.yaml` (JSON is accepted too). Unknown keys are rejected with file/line information.
@@ -138,7 +138,7 @@ server:
   max_inflight: 10000      # server-wide limit of UDP queries being processed at once
   udp_sockets: 0           # UDP sockets per address (SO_REUSEPORT); 0 = one per CPU, max 16
   identity: null          # answers id.server/version.bind (CH TXT) only when set
-logging: { level: info, format: text|json, query_log: false, anonymize_clients: true }
+logging: { level: info, format: text, resolver_query: {enabled: false}, zone_query: {enabled: false} }
 keys:   [ { name, algorithm: hmac-sha256, secret: "env:..." } ]
 acls:   { name: ["10.0.0.0/8", "acl:other", "any", "none"] }
 recursion:
@@ -212,7 +212,7 @@ hits are answered directly in the receive loop (batched with `sendmmsg` on Linux
   cached; only NOERROR/NXDOMAIN answers are stored.
 * Zone changes (file reload, API, DDNS, re-signing, secondary transfer or expiry), a
   configuration reload and `easydns cache clear` invalidate it immediately.
-* With `logging.query_log: true` the cache is bypassed, so every query is logged.
+* In 0.1.9, query logging does **not** disable the packet cache or the authoritative fast path. Logging depends on the selected categories (`logging.resolver_query.include`) and `sample_every`; when only blocked/errors are selected, successful cached resolver answers are not written. Authoritative responses use the independent `logging.zone_query` stream.
 * Memory: about 0.3-1 KiB per entry (20 000 entries ~ 6-20 MB at most).
 * Metrics: `dns_answer_cache_hits_total`, `..._misses_total`, `..._inserts_total`, `dns_answer_cache_entries`.
 

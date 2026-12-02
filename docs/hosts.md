@@ -132,7 +132,7 @@ easydig @127.0.0.1 nas.lan AAAA
 easydig @127.0.0.1 -x 192.168.1.10
 ```
 
-With `logging.query_log: true` these answers are logged with `source=local
+With `logging.resolver_query.enabled: true` these answers are logged with `source=local
 note="hosts file"`.
 
 ## Migrating from dnsmasq

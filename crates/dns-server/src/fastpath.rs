@@ -5,7 +5,7 @@
 //! written straight into the output buffer (no `Message` assembly; records are emitted by
 //! one encoder positioned in the buffer, so name compression stays correct). Everything
 //! else (CNAMEs leaving the zone, referrals, truncation, TSIG, EDNS versions > 0, hosts
-//! files, query logging ...) falls back to the full path, which remains the reference: a
+//! files ...) falls back to the full path, which remains the reference: a
 //! differential test checks that both produce the same message.
 use std::net::IpAddr;
 
@@ -22,6 +22,8 @@ pub struct Parsed {
     pub rd: bool,
     pub cd: bool,
     pub qname: Name,
+    /// Validated end of the QNAME in the original wire query (12..qname_end).
+    pub qname_end: usize,
     pub qtype: RecordType,
     /// EDNS present: (client UDP payload, DO bit).
     pub edns: Option<(u16, bool)>,
@@ -58,6 +60,7 @@ pub fn parse(raw: &[u8]) -> Option<Parsed> {
         }
     }
     let qname = Name::from_bytes(raw.get(12..pos)?).ok()?;
+    let qname_end = pos;
     let qtype = RecordType::from(u16::from_be_bytes([*raw.get(pos)?, *raw.get(pos + 1)?]));
     let qclass = u16::from_be_bytes([*raw.get(pos + 2)?, *raw.get(pos + 3)?]);
     if qclass != 1
@@ -88,7 +91,7 @@ pub fn parse(raw: &[u8]) -> Option<Parsed> {
     if pos != raw.len() {
         return None;
     }
-    Some(Parsed { id: u16::from_be_bytes([raw[0], raw[1]]), rd: f1 & 0x01 != 0, cd: f2 & 0x10 != 0, qname, qtype, edns })
+    Some(Parsed { id: u16::from_be_bytes([raw[0], raw[1]]), rd: f1 & 0x01 != 0, cd: f2 & 0x10 != 0, qname, qname_end, qtype, edns })
 }
 
 /// Answer `p` from a local zone, or `None` to use the full path. Returns the response and

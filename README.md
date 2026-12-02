@@ -8,10 +8,14 @@ resolver**, a **Forwarder** and any **Hybrid** combination of them - and comes w
 
 > Migration from BIND: [docs/migration-from-bind.md](docs/migration-from-bind.md) - Feature status and gaps: [docs/spec-gaps.md](docs/spec-gaps.md)
 
+**Separate query logs (0.1.9):** `logging.resolver_query` covers forwarding, recursion and non-zone responses; `logging.zone_query` covers all authoritative-zone responses (also external clients and authoritative cache hits). Routing is always separate even when one logger is disabled. Both streams have independent enable flags, categories and rotation. See [query-logging.md](docs/query-logging.md).
+
 ## Project status: 0.1.9
 
 All DNS roles listed below are implemented. The repository includes unit and loopback
 integration tests for DNS, transfers, DNSSEC and the REST API.
+
+Version **0.1.9** defaults to **no active query logging categories** (no log worker, file or queue until opt-in), so DNS hot paths only perform an atomic readiness check. To log blocked requests or errors, set `logging.resolver_query.enabled: true` and explicitly select `logging.resolver_query.include.blocked/errors: true`; application/audit logs are separate. See [query logging](docs/query-logging.md).
 
 Version **0.1.9** adds stable-ID blocklist source management and client policies, DNS-only domain/hosts/AdGuard-filter parsers, asynchronous refresh jobs, and a dedicated bounded JSONL/text DNS query logger with runtime control, privacy masking, and tail API. The REST API, CLI and EasyDNS Web panel use the same control plane. The DEB/RPM packaging includes logrotate and non-root log permissions. See [blocklists](docs/blocklists.md) and [query logging](docs/query-logging.md).
 

@@ -2,7 +2,7 @@
 
 ### 0.1.9 DNS event monitoring
 
-Use `easydns logging query stats` or `GET /api/v1/logging/query/status` for writer depth, dropped/written/error totals and file generation; `GET /api/v1/logging/query` for admin-only bounded tail with filters. Normal application logs remain in `journalctl -u easydns` and the audit log records administrative actions separately. Enable query logging only with an explicit privacy policy; see [query-logging.md](query-logging.md).
+Use `easydns logging resolver-query stats` or `GET /api/v1/logging/resolver-query/status` for writer depth, dropped/written/error totals and file generation; `GET /api/v1/logging/resolver-query` for admin-only bounded tail with filters. Normal application logs remain in `journalctl -u easydns` and the audit log records administrative actions separately. Enable query logging only with an explicit privacy policy; see [query-logging.md](query-logging.md).
 
 
 ## Metrics (`metrics.listen`, default 127.0.0.1:9090, path `/metrics`)
@@ -32,7 +32,7 @@ No label ever contains a queried name or a client address. A Grafana dashboard i
 
 `tracing` with `logging.level` (error, warn, info, debug, trace or a filter such as
 `info,query=info`), text or JSON (`logging.format: json`) on stderr. Optional query log
-(`logging.query_log: true`): client (anonymised by default), name, type, RCODE, source,
+(`logging.resolver_query.enabled: true`): client (anonymised by default), name, type, RCODE, source,
 transport, latency and a note (upstream used, block reason). Audit entries use target
 `audit`, policy decisions target `policy`.
 

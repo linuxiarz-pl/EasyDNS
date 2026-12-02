@@ -129,9 +129,14 @@ impl Ctx<'_> {
         {
             let _ = self.slot.info.set((source, rcs));
         }
-        if self.shared.query_log.should_record(source.as_str(), rcs) {
+        let log = if source == Source::Authoritative {
+            self.shared.authoritative_log()
+        } else {
+            &self.shared.resolver_query_log
+        };
+        if log.should_record(source.as_str(), rcs) {
             let (qn, qt) = req.queries.first().map(|q| (q.name.to_string(), q.query_type.to_string())).unwrap_or_default();
-            self.shared.query_log.record_selected(self.client.ip(), &qn, &qt, rcs, source.as_str(),
+            log.record_selected_owned(self.client.ip(), qn, qt, rcs, source.as_str(),
                 self.transport.as_str(), self.start.elapsed().as_micros() as u64, note);
         }
         self.encode(req, resp)
@@ -153,11 +158,20 @@ fn cache_hit(shared: &Shared, raw: &[u8], profile: u64, transport: Transport, cl
     shared.metrics.response(hit.rcode, hit.source, start.elapsed());
     // A cached NXDOMAIN produced by a blocklist is still a blocked DNS request,
     // not an ordinary cache hit; preserve its policy decision for category logging.
-    let log_source = if hit.source == "blocked" { "blocked" } else { "cache" };
-    if shared.query_log.should_record(log_source, hit.rcode) {
-        if let Some(q) = crate::fastpath::parse(raw) {
-            shared.query_log.record_packet_cache_selected(client.ip(), &q.qname.to_string(), qtype,
-                hit.rcode, log_source, transport.as_str(), start.elapsed().as_micros() as u64);
+    let log = if hit.source == Source::Authoritative.as_str() {
+        shared.authoritative_log()
+    } else {
+        &shared.resolver_query_log
+    };
+    if log.should_record_cache(hit.source) {
+        let log_source = if hit.source == "blocked" { "blocked" }
+            else if hit.source == Source::Authoritative.as_str() { Source::Authoritative.as_str() }
+            else { "cache" };
+        // A cache hit has already validated this QNAME boundary. Pass the wire
+        // bytes to the background formatter instead of parsing again here.
+        if let Some(qname_wire) = raw.get(12..hit.qname_end) {
+            log.record_selected_wire(client.ip(), qname_wire, qtype,
+                hit.rcode, log_source, transport.as_str(), start.elapsed().as_micros() as u64, true);
         }
     }
     Some(hit.bytes)
@@ -188,9 +202,10 @@ pub fn udp_fast_path(shared: &Shared, raw: &[u8], client: SocketAddr) -> FastPat
                 let qtype: &'static str = p.qtype.into();
                 shared.metrics.query(Transport::Udp.as_str(), qtype);
                 shared.metrics.response(rcode, Source::Authoritative.as_str(), start.elapsed());
-                if shared.query_log.should_record(Source::Authoritative.as_str(), rcode) {
-                    shared.query_log.record_selected(client.ip(), &p.qname.to_string(), qtype, rcode,
-                        Source::Authoritative.as_str(), "udp", start.elapsed().as_micros() as u64, None);
+                let zone_log = shared.authoritative_log();
+                if zone_log.should_record_authoritative() {
+                    zone_log.record_selected_wire(client.ip(), &raw[12..p.qname_end], qtype, rcode,
+                        Source::Authoritative.as_str(), "udp", start.elapsed().as_micros() as u64, false);
                 }
                 let meta = crate::packet_cache::StoreMeta {
                     kind: crate::packet_cache::Kind::Authoritative,
@@ -289,9 +304,10 @@ async fn handle_inner(
             let qtype: &'static str = p.qtype.into();
             shared.metrics.query(transport.as_str(), qtype);
             shared.metrics.response(rcode, Source::Authoritative.as_str(), start.elapsed());
-            if shared.query_log.should_record(Source::Authoritative.as_str(), rcode) {
-                shared.query_log.record_selected(client.ip(), &p.qname.to_string(), qtype, rcode,
-                    Source::Authoritative.as_str(), transport.as_str(), start.elapsed().as_micros() as u64, None);
+            let zone_log = shared.authoritative_log();
+            if zone_log.should_record_authoritative() {
+                zone_log.record_selected_wire(client.ip(), &raw[12..p.qname_end], qtype, rcode,
+                    Source::Authoritative.as_str(), transport.as_str(), start.elapsed().as_micros() as u64, false);
             }
             let _ = slot.info.set((Source::Authoritative, rcode));
             return Reply::One(bytes);

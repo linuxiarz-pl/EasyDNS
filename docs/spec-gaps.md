@@ -2,7 +2,7 @@
 
 ### 0.1.9 source management and query logging
 
-This version implements API/CLI source CRUD, per-source refresh jobs, DNS-only list parsers and bounded file-based query logging. It does **not** claim all EasyList/AdGuard browser filters, file-based `error.log` diagnostics (application output uses journald), historical analytics database, or RPZ integration into the global blocklist protection switch. Query-log tail is a capped backward file reader, not full-text search across retained rotations. The `docs/api.md` statement that historical query log REST was unavailable in 0.1.8 is superseded by `/api/v1/logging/query`. Build/functional validation requires Rust toolchain and a running server. See [blocklists.md](blocklists.md), [query-logging.md](query-logging.md).
+This version implements API/CLI source CRUD, per-source refresh jobs, DNS-only list parsers and bounded file-based query logging. It does **not** claim all EasyList/AdGuard browser filters, file-based `error.log` diagnostics (application output uses journald), historical analytics database, or RPZ integration into the global blocklist protection switch. Query-log tail is a capped backward file reader, not full-text search across retained rotations. The `docs/api.md` statement that historical query log REST was unavailable in 0.1.8 is superseded by `/api/v1/logging/resolver-query`. Build/functional validation requires Rust toolchain and a running server. See [blocklists.md](blocklists.md), [query-logging.md](query-logging.md).
 
 
 What EasyDNS does not do yet, does only partly, or has not been verified outside the

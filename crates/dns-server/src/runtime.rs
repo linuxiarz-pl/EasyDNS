@@ -152,7 +152,8 @@ pub struct Shared {
     pub overrides: Overrides,
     pub started: Instant,
     pub audit: AuditLog,
-    pub query_log: QueryLog,
+    pub resolver_query_log: QueryLog,
+    pub zone_query_log: QueryLog,
     pub version: &'static str,
     /// Encoded answers for repeated queries (see `packet_cache`).
     pub packet_cache: crate::packet_cache::PacketCache,
@@ -169,10 +170,12 @@ impl Shared {
             rt.cfg.data_dir().join(&rt.cfg.logging.audit_path)
         };
         let audit = AuditLog::new(Some(audit_path));
-        let query_log = QueryLog::new(query_config(&rt.cfg), rt.cfg.data_dir())?;
+        let resolver_query_log = QueryLog::new(resolver_query_config(&rt.cfg), rt.cfg.data_dir())?;
+        let zone_query_log = QueryLog::new(zone_query_config(&rt.cfg), rt.cfg.data_dir())?;
         let packet_cache = crate::packet_cache::PacketCache::new(rt.cfg.cache.answer_entries, rt.cfg.cache.answer_max_age);
         Ok(Self {
-            query_log,
+            resolver_query_log,
+            zone_query_log,
             alt_svc: std::sync::OnceLock::new(),
             packet_cache,
             metrics,
@@ -189,6 +192,12 @@ impl Shared {
     /// Current runtime snapshot.
     pub fn rt(&self) -> Arc<Runtime> {
         self.runtime.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Authoritative answers and their packet-cache hits always use the zone stream.
+    #[inline]
+    pub fn authoritative_log(&self) -> &QueryLog {
+        &self.zone_query_log
     }
 
     /// Replace the runtime only if `expected` is still the current one.
@@ -210,12 +219,39 @@ impl Shared {
     }
 }
 
-/// Translate the legacy boolean to the dedicated query logger.
-pub fn query_config(cfg: &Config) -> dns_config::QueryLoggingConfig {
-    let mut q = cfg.logging.query.clone();
-    if cfg.logging.query_log {
-        q.enabled = true;
-        q.anonymize_clients = cfg.logging.anonymize_clients;
+/// Resolver and authoritative logging are always disjoint, including while idle.
+pub fn resolver_query_config(cfg: &Config) -> dns_config::QueryLoggingConfig {
+    cfg.logging.resolver_query.clone()
+}
+
+pub fn zone_query_config(cfg: &Config) -> dns_config::QueryLoggingConfig {
+    cfg.logging.zone_query.clone()
+}
+
+#[cfg(test)]
+mod query_log_defaults_tests {
+    use super::*;
+
+    #[test]
+    fn both_streams_are_idle_by_default() {
+        let cfg = Config::default();
+        let resolver = resolver_query_config(&cfg);
+        let zone = zone_query_config(&cfg);
+        assert!(!resolver.enabled && !zone.enabled);
+        assert_eq!(resolver.path, PathBuf::from("resolver-query.log"));
+        assert_eq!(zone.path, PathBuf::from("zone-query.log"));
+        assert!(!resolver.include.allowed && !resolver.include.blocked && !resolver.include.cached && !resolver.include.errors);
+        assert!(zone.include.allowed && zone.include.cached && zone.include.errors);
+        assert!(cfg.validate().iter().all(|i| !i.is_error()));
     }
-    q
+
+    #[test]
+    fn rejects_same_file_when_both_loggers_are_active() {
+        let mut cfg = Config::default();
+        cfg.logging.resolver_query.enabled = true;
+        cfg.logging.resolver_query.include.allowed = true;
+        cfg.logging.zone_query.enabled = true;
+        cfg.logging.zone_query.path = cfg.logging.resolver_query.path.clone();
+        assert!(cfg.validate().iter().any(|i| i.path == "logging.zone_query.path" && i.is_error()));
+    }
 }
