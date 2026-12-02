@@ -85,6 +85,8 @@ pub struct ZoneEntry {
     pub views: Vec<String>,
     data: RwLock<Option<ZoneRef>>,
     expired: AtomicBool,
+    /// Per-server generation shared by all entries in the owning ZoneStore.
+    generation: Arc<AtomicU64>,
     pub journal: Mutex<Journal>,
     status: Mutex<ZoneStatus>,
     history: Mutex<VecDeque<TransferEvent>>,
@@ -199,7 +201,7 @@ fn default_signed_file(data_dir: &Path, zone_ascii: &str) -> PathBuf {
 }
 
 impl ZoneEntry {
-    fn new(cfg: &Config, zc: &ZoneConfig, ring: &KeyRing) -> Result<Self, String> {
+    fn new(cfg: &Config, zc: &ZoneConfig, ring: &KeyRing, generation: Arc<AtomicU64>) -> Result<Self, String> {
         let name = dns_core::names::parse_name(&zc.name).map_err(|e| e.to_string())?;
         let key = |k: &Option<String>| -> Result<Option<TsigKey>, String> {
             match k {
@@ -244,6 +246,7 @@ impl ZoneEntry {
             views: zc.views.clone(),
             data: RwLock::new(None),
             expired: AtomicBool::new(false),
+            generation,
             journal: Mutex::new(Journal::load(&journal_path, zc.journal_size)),
             status: Mutex::new(ZoneStatus::default()),
             history: Mutex::new(VecDeque::new()),
@@ -285,6 +288,7 @@ impl ZoneEntry {
 
     pub fn set_expired(&self, v: bool) {
         if self.expired.swap(v, Ordering::AcqRel) != v {
+            self.generation.fetch_add(1, Ordering::AcqRel);
             bump_data_generation();
         }
         lock(&self.status).expired = v;
@@ -301,6 +305,7 @@ impl ZoneEntry {
             }
         }
         *self.data.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(zone));
+        self.generation.fetch_add(1, Ordering::AcqRel);
         bump_data_generation();
         let mut st = lock(&self.status);
         st.serial = Some(serial);
@@ -735,12 +740,15 @@ impl ZoneEntry {
 #[derive(Debug, Default)]
 pub struct ZoneStore {
     zones: Vec<Arc<ZoneEntry>>,
+    /// One generation per running server, preserved across configuration reloads.
+    generation: Arc<AtomicU64>,
 }
 
 impl ZoneStore {
     /// Build the store from configuration, reusing unchanged entries from `previous`
     /// (so running secondary tasks and loaded data survive a reload).
     pub fn build(cfg: &Config, ring: &KeyRing, previous: Option<&ZoneStore>) -> Result<(Self, Vec<Arc<ZoneEntry>>, Vec<String>), String> {
+        let generation = previous.map_or_else(|| Arc::new(AtomicU64::new(1)), |p| Arc::clone(&p.generation));
         let mut zones = Vec::new();
         let mut fresh = Vec::new();
         let mut reload_errors = Vec::new();
@@ -763,7 +771,7 @@ impl ZoneStore {
                     zones.push(Arc::clone(e));
                 }
                 None => {
-                    let e = Arc::new(ZoneEntry::new(cfg, zc, ring)?);
+                    let e = Arc::new(ZoneEntry::new(cfg, zc, ring, Arc::clone(&generation))?);
                     match e.kind {
                         ZoneKind::Primary => {
                             e.load_primary_file().map_err(|err| format!("zone {}: {err}", e.name))?;
@@ -783,7 +791,13 @@ impl ZoneStore {
                 }
             }
         }
-        Ok((Self { zones }, fresh, reload_errors))
+        Ok((Self { zones, generation }, fresh, reload_errors))
+    }
+
+    /// Generation counter of this server's zones, suitable for an encoded-answer cache.
+    /// Changes to zones owned by another server never invalidate this one.
+    pub fn generation_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.generation)
     }
 
     /// Longest-match zone for `qname` visible in `view`.

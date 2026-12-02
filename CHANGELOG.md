@@ -2,6 +2,7 @@
 
 ## [0.1.9] - DNS protection and managed query logging
 
+- Scope encoded-answer cache invalidation to each server's zones rather than the process-global zone counter. Concurrent servers and integration tests no longer flush each other's packet-cache entries; zone reload and expiration still invalidate their own entries.
 - Add independent authoritative-zone query logging (`logging.zone_query`) with separate category selection, JSONL/text file, API/CLI controls, pagination, status and logrotate reopen. Always route zone and resolver events to separate streams; the former `logging.query` field is now `logging.resolver_query`. Include zone responses from UDP fastpath, slow path and packet cache; reject identical live log paths.
 - QPS-focused no-op default (same version): `logging.resolver_query.enabled=false` and all `include` category defaults off. `enabled=true` with no categories now runs no writer/formatter threads, never opens a query log file and allocates no queue shards until explicitly selected. Fast-path authoritative/cache checks are specialized to bypass string classification and sampling for idle or excluded traffic. Live enable/disable and explicit per-stream categories are supported. `status.active` distinguishes a requested idle state from an actually running writer. The old `query` and `query_log` keys are not accepted in the 0.1.9 schema.
 

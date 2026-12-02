@@ -17,15 +17,16 @@
 //! * Only plain queries are cached: opcode QUERY, one question, no answer/authority
 //!   records and at most one additional record, which must be OPT - so TSIG-signed
 //!   requests always take the slow path. Only NOERROR/NXDOMAIN responses are stored.
-//! * Entries are invalidated by a generation number that changes whenever a zone
-//!   snapshot is published or a zone expires (`dns_authoritative::data_generation`) and
-//!   when the configuration is reloaded or the cache is flushed.
+//! * Entries are invalidated by a server-scoped generation that changes whenever one
+//!   of that server's zone snapshots is published or a zone expires, and when the
+//!   configuration is reloaded or the cache is flushed. Independent server instances
+//!   do not invalidate each other's packet caches.
 //! * Answers from local zones live at most `authoritative_max_age`; resolved and
 //!   forwarded answers at most their smallest TTL (capped at 60 s), with TTLs counted down.
 //! * Memory is bounded by `max_entries` (LRU per shard).
 use std::hash::{BuildHasher, RandomState};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed}};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -98,6 +99,8 @@ pub struct PacketCache {
     hasher: RandomState,
     /// Local part of the generation (reloads, flushes); combined with the zone generation.
     local_generation: AtomicU64,
+    /// Shared with the owning server's ZoneStore; not process-global.
+    zone_generation: Arc<AtomicU64>,
     authoritative_max_age: u32,
     pub stats: PacketCacheStats,
 }
@@ -200,6 +203,11 @@ fn ttl_layout(m: &[u8], question_end: usize) -> Option<(Vec<u16>, u32)> {
 impl PacketCache {
     /// `max_entries == 0` disables the cache.
     pub fn new(max_entries: usize, authoritative_max_age: Duration) -> Self {
+        Self::with_zone_generation(max_entries, authoritative_max_age, Arc::new(AtomicU64::new(1)))
+    }
+
+    /// Bind invalidation to the server's own zone generation (including future reloads).
+    pub fn with_zone_generation(max_entries: usize, authoritative_max_age: Duration, zone_generation: Arc<AtomicU64>) -> Self {
         let n = if max_entries == 0 { 0 } else { (max_entries / 64).clamp(1, SHARDS).next_power_of_two().min(SHARDS) };
         let shards = (0..n)
             .map(|i| {
@@ -211,6 +219,7 @@ impl PacketCache {
             shards,
             hasher: RandomState::new(),
             local_generation: AtomicU64::new(0),
+            zone_generation,
             authoritative_max_age: authoritative_max_age.as_secs().min(u64::from(u32::MAX)) as u32,
             stats: PacketCacheStats::default(),
         }
@@ -222,7 +231,7 @@ impl PacketCache {
 
     fn generation(&self) -> u64 {
         // the two counters only ever grow; any change of either invalidates
-        self.local_generation.load(Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ dns_authoritative::data_generation()
+        self.local_generation.load(Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ self.zone_generation.load(Acquire)
     }
 
     /// Drop everything (configuration reload, cache flush).

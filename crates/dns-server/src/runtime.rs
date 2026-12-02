@@ -172,7 +172,11 @@ impl Shared {
         let audit = AuditLog::new(Some(audit_path));
         let resolver_query_log = QueryLog::new(resolver_query_config(&rt.cfg), rt.cfg.data_dir())?;
         let zone_query_log = QueryLog::new(zone_query_config(&rt.cfg), rt.cfg.data_dir())?;
-        let packet_cache = crate::packet_cache::PacketCache::new(rt.cfg.cache.answer_entries, rt.cfg.cache.answer_max_age);
+        let packet_cache = crate::packet_cache::PacketCache::with_zone_generation(
+            rt.cfg.cache.answer_entries,
+            rt.cfg.cache.answer_max_age,
+            rt.zones.generation_counter(),
+        );
         Ok(Self {
             resolver_query_log,
             zone_query_log,

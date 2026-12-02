@@ -39,6 +39,7 @@ server: { mode: primary, listen: ["127.0.0.1:0"], data_dir: data }
 api: { enabled: false }
 metrics: { enabled: false }
 rate_limit: { enabled: false }
+cache: { answer_entries: 512, answer_max_age: 30s }
 logging:
   resolver_query:
     enabled: true
@@ -53,8 +54,13 @@ zones: [ { name: split.example, type: primary, file: zone.db } ]
     let dns = h.bound.dns[0];
     let a = q(dns, "www.split.example.", RecordType::A).await;
     assert_eq!(a.metadata.response_code, ResponseCode::NoError);
+    let hits_before = h.shared.packet_cache.stats.hits.load(Ordering::Relaxed);
     let b = q(dns, "www.split.example.", RecordType::A).await;
     assert_eq!(b.metadata.response_code, ResponseCode::NoError);
+    assert!(
+        h.shared.packet_cache.stats.hits.load(Ordering::Relaxed) > hits_before,
+        "second authoritative answer must come from packet cache"
+    );
     let _ = q(dns, "other.example.", RecordType::A).await;
     h.shared.zone_query_log.reopen().unwrap();
     h.shared.resolver_query_log.reopen().unwrap();
@@ -66,6 +72,42 @@ zones: [ { name: split.example, type: primary, file: zone.db } ]
     assert!(!resolver.contains("www.split.example."), "zones leaked into resolver log: {resolver}");
     assert!(resolver.contains("other.example."), "non-zone reply missing: {resolver}");
     h.shutdown().await;
+}
+
+/// Starting or updating zones on another Server must not invalidate our packet
+/// cache. This also protects parallel integration tests from each other's zones.
+#[tokio::test(flavor = "multi_thread")]
+async fn other_server_zone_changes_do_not_invalidate_packet_cache() {
+    let dir_a = tmpdir("cache-scope-a");
+    write(&dir_a, "z.zone", "$TTL 60\n@ IN SOA ns hm 1 3600 600 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\nwww IN A 192.0.2.42\n");
+    let cfg = r#"
+server: { mode: primary, listen: ["127.0.0.1:0"], data_dir: data }
+api: { enabled: false }
+metrics: { enabled: false }
+rate_limit: { enabled: false }
+zones: [ { name: scope.example, type: primary, file: z.zone } ]
+"#;
+    let a = start(&dir_a, cfg).await;
+    let addr = a.bound.dns[0];
+    assert_eq!(answers(&q(addr, "www.scope.example.", RecordType::A).await), vec!["A 192.0.2.42"]);
+    assert!(a.shared.packet_cache.len() > 0, "first answer was not cached");
+    let hits = || a.shared.packet_cache.stats.hits.load(Ordering::Relaxed);
+    let before = hits();
+
+    let dir_b = tmpdir("cache-scope-b");
+    write(&dir_b, "z.zone", "$TTL 60\n@ IN SOA ns hm 1 3600 600 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\nwww IN A 192.0.2.77\n");
+    let b = start(&dir_b, cfg).await;
+    assert_eq!(answers(&q(addr, "www.scope.example.", RecordType::A).await), vec!["A 192.0.2.42"]);
+    assert!(hits() > before, "another server's initial zone load flushed our cache");
+
+    write(&dir_b, "z.zone", "$TTL 60\n@ IN SOA ns hm 2 3600 600 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\nwww IN A 192.0.2.78\n");
+    b.reload().unwrap();
+    let before = hits();
+    assert_eq!(answers(&q(addr, "www.scope.example.", RecordType::A).await), vec!["A 192.0.2.42"]);
+    assert!(hits() > before, "another server's reload flushed our cache");
+
+    b.shutdown().await;
+    a.shutdown().await;
 }
 
 /// Authoritative answers are not written into the resolver file, even when
