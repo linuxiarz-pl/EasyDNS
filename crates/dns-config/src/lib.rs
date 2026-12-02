@@ -176,7 +176,7 @@ pub struct QueryLogInclude {
 }
 impl Default for QueryLogInclude {
     fn default() -> Self {
-        Self { allowed: true, blocked: true, cached: true, errors: true }
+        Self { allowed: false, blocked: true, cached: false, errors: true }
     }
 }
 
@@ -191,6 +191,8 @@ pub struct QueryLoggingConfig {
     pub include: QueryLogInclude,
     pub queue_capacity: usize,
     pub batch_size: usize,
+    /// Keep every Nth allowed/cache event (blocked/errors are never sampled out).
+    pub sample_every: u32,
     #[serde(with = "duration")]
     pub flush_interval: Duration,
 }
@@ -204,6 +206,7 @@ impl Default for QueryLoggingConfig {
             include: QueryLogInclude::default(),
             queue_capacity: 8192,
             batch_size: 256,
+            sample_every: 1,
             flush_interval: Duration::from_secs(1),
         }
     }

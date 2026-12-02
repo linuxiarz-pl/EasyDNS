@@ -2,6 +2,8 @@
 
 ## [0.1.9] - DNS protection and managed query logging
 
+- Optimize query logging on the DNS request path: sharded producer queues, background JSON/text serialization, one ordered file writer, configurable allowed/cache sampling (`sample_every` 1..10000); default event categories limited to blocked and errors. Apply sampling before QNAME parsing, use shard-local counters, retain cached block decisions, and drain formatter queues on reopen. Remain disabled by default and preserve existing explicitly configured categories.
+
 - Fix the blocklist scheduler integration regression: `format: auto` now accepts standalone domain lines alongside sinkhole hosts entries, without accepting non-sinkhole IP mappings. Cover parsing, scheduler activation and retention of the last good policy after a rejected download; include the stored download error in test failures.
 - Fix API overlay reload returning HTTP 422 when an unset optional policy update interval was serialized as YAML `null`. Preserve compatibility with previously written overlays; add YAML/JSON and REST regression coverage.
 - Add stable-ID blocklist source CRUD, per-source formats, category/tags and remote refresh jobs with validation and last-known-good retention.

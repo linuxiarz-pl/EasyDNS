@@ -99,6 +99,9 @@ pub(crate) fn validate(c: &Config) -> Vec<ValidationIssue> {
     if q.flush_interval < std::time::Duration::from_millis(100) || q.flush_interval > std::time::Duration::from_secs(60) {
         v.err("logging.query.flush_interval", "must be 100ms..60s");
     }
+    if !(1..=10_000).contains(&q.sample_every) {
+        v.err("logging.query.sample_every", "must be 1..10000");
+    }
     if q.path.as_os_str().is_empty() {
         v.err("logging.query.path", "query path is required");
     }

@@ -3,7 +3,7 @@
 # Application diagnostics go to the systemd journal (not a file).
 /var/log/easydns/query.log /var/log/easydns/audit.log {
     daily
-    rotate 7
+    rotate 14
     missingok
     notifempty
     compress

@@ -30,10 +30,11 @@ logging:
     format: jsonl                 # jsonl | text
     anonymize_clients: true      # IPv4 /24, IPv6 /48
     include:
-      allowed: true
+      allowed: false               # log only blocked/errors by default
       blocked: true
-      cached: true
+      cached: false
       errors: true
+    sample_every: 1               # enabled allowed/cache traffic: 1=all, 100=1 in 100
     queue_capacity: 8192
     batch_size: 256
     flush_interval: 1s

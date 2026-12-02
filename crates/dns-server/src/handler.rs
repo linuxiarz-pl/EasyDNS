@@ -129,9 +129,9 @@ impl Ctx<'_> {
         {
             let _ = self.slot.info.set((source, rcs));
         }
-        if self.shared.query_log.is_enabled() {
+        if self.shared.query_log.should_record(source.as_str(), rcs) {
             let (qn, qt) = req.queries.first().map(|q| (q.name.to_string(), q.query_type.to_string())).unwrap_or_default();
-            self.shared.query_log.record(self.client.ip(), &qn, &qt, rcs, source.as_str(),
+            self.shared.query_log.record_selected(self.client.ip(), &qn, &qt, rcs, source.as_str(),
                 self.transport.as_str(), self.start.elapsed().as_micros() as u64, note);
         }
         self.encode(req, resp)
@@ -151,10 +151,13 @@ fn cache_hit(shared: &Shared, raw: &[u8], profile: u64, transport: Transport, cl
     let qtype: &'static str = RecordType::from(hit.qtype).into();
     shared.metrics.query(transport.as_str(), qtype);
     shared.metrics.response(hit.rcode, hit.source, start.elapsed());
-    if shared.query_log.is_enabled() {
+    // A cached NXDOMAIN produced by a blocklist is still a blocked DNS request,
+    // not an ordinary cache hit; preserve its policy decision for category logging.
+    let log_source = if hit.source == "blocked" { "blocked" } else { "cache" };
+    if shared.query_log.should_record(log_source, hit.rcode) {
         if let Some(q) = crate::fastpath::parse(raw) {
-            shared.query_log.record(client.ip(), &q.qname.to_string(), qtype, hit.rcode, "cache",
-                transport.as_str(), start.elapsed().as_micros() as u64, None);
+            shared.query_log.record_packet_cache_selected(client.ip(), &q.qname.to_string(), qtype,
+                hit.rcode, log_source, transport.as_str(), start.elapsed().as_micros() as u64);
         }
     }
     Some(hit.bytes)
@@ -185,8 +188,8 @@ pub fn udp_fast_path(shared: &Shared, raw: &[u8], client: SocketAddr) -> FastPat
                 let qtype: &'static str = p.qtype.into();
                 shared.metrics.query(Transport::Udp.as_str(), qtype);
                 shared.metrics.response(rcode, Source::Authoritative.as_str(), start.elapsed());
-                if shared.query_log.is_enabled() {
-                    shared.query_log.record(client.ip(), &p.qname.to_string(), qtype, rcode,
+                if shared.query_log.should_record(Source::Authoritative.as_str(), rcode) {
+                    shared.query_log.record_selected(client.ip(), &p.qname.to_string(), qtype, rcode,
                         Source::Authoritative.as_str(), "udp", start.elapsed().as_micros() as u64, None);
                 }
                 let meta = crate::packet_cache::StoreMeta {
@@ -286,8 +289,8 @@ async fn handle_inner(
             let qtype: &'static str = p.qtype.into();
             shared.metrics.query(transport.as_str(), qtype);
             shared.metrics.response(rcode, Source::Authoritative.as_str(), start.elapsed());
-            if shared.query_log.is_enabled() {
-                shared.query_log.record(client.ip(), &p.qname.to_string(), qtype, rcode,
+            if shared.query_log.should_record(Source::Authoritative.as_str(), rcode) {
+                shared.query_log.record_selected(client.ip(), &p.qname.to_string(), qtype, rcode,
                     Source::Authoritative.as_str(), transport.as_str(), start.elapsed().as_micros() as u64, None);
             }
             let _ = slot.info.set((Source::Authoritative, rcode));
