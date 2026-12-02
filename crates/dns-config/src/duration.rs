@@ -58,7 +58,14 @@ pub mod option {
         }
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
-        Ok(Some(super::deserialize(d)?))
+        // Unlike a mandatory Duration, an optional duration must accept an
+        // explicit YAML/JSON null. API overlays persisted by earlier releases
+        // contain null for unset options, including policy_update_interval.
+        match Option::<Raw>::deserialize(d)? {
+            None => Ok(None),
+            Some(Raw::Num(n)) => Ok(Some(Duration::from_secs(n))),
+            Some(Raw::Str(s)) => parse(&s).map(Some).map_err(serde::de::Error::custom),
+        }
     }
 }
 
@@ -72,5 +79,29 @@ mod tests {
         assert_eq!(super::parse("10").unwrap().as_secs(), 10);
         assert!(super::parse("5y").is_err());
         assert!(super::parse("abc").is_err());
+    }
+
+    #[test]
+    fn optional_duration_roundtrips_null_missing_and_values() {
+        use std::time::Duration;
+
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct OptionalDuration {
+            #[serde(default, with = "super::option")]
+            interval: Option<Duration>,
+        }
+
+        let empty = OptionalDuration { interval: None };
+        let yaml = serde_norway::to_string(&empty).unwrap();
+        assert_eq!(serde_norway::from_str::<OptionalDuration>(&yaml).unwrap(), empty);
+        assert_eq!(serde_norway::from_str::<OptionalDuration>("interval: null\n").unwrap(), empty);
+        assert_eq!(serde_norway::from_str::<OptionalDuration>("{}\n").unwrap(), empty);
+        assert_eq!(serde_json::from_str::<OptionalDuration>(r#"{"interval":null}"#).unwrap(), empty);
+        let five = OptionalDuration { interval: Some(Duration::from_secs(5)) };
+        assert_eq!(serde_norway::from_str::<OptionalDuration>("interval: 5s\n").unwrap(), five);
+        assert_eq!(serde_norway::from_str::<OptionalDuration>("interval: 5\n").unwrap(), five);
+        assert_eq!(serde_json::from_str::<OptionalDuration>(r#"{"interval":"5s"}"#).unwrap(), five);
+        assert_eq!(serde_norway::from_str::<OptionalDuration>(&serde_norway::to_string(&five).unwrap()).unwrap(), five);
+        assert!(serde_norway::from_str::<OptionalDuration>("interval: never\n").is_err());
     }
 }

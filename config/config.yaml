@@ -21,8 +21,22 @@ server:
 logging:
   level: info                     # error | warn | info | debug | trace
   format: text                    # text | json
-  query_log: false                # per-query logs are off by default (privacy)
+  query_log: false                # legacy flag; use query.enabled below
   anonymize_clients: true
+  audit_path: /var/log/easydns/audit.log
+  query:
+    enabled: false                # disabled by default (privacy)
+    path: /var/log/easydns/query.log
+    format: jsonl                 # jsonl | text
+    anonymize_clients: true      # IPv4 /24, IPv6 /48
+    include:
+      allowed: true
+      blocked: true
+      cached: true
+      errors: true
+    queue_capacity: 8192
+    batch_size: 256
+    flush_interval: 1s
 
 acls:
   lan: ["192.168.0.0/16", "10.0.0.0/8", "127.0.0.1/32"]   # add 172.16.0.0/12 if you use it

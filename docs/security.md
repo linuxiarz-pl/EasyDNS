@@ -1,5 +1,10 @@
 # Security
 
+### 0.1.9 DNS query privacy
+
+Query logging is off by default, IPv4 clients are masked to `/24` and IPv6 to `/48` by default, and `/api/v1/logging/query` requires admin credentials. Treat qname history as sensitive personal telemetry even after masking; do not expose the control API publicly or send query logs to browsers without session/CSRF protections. Packaged files under `/var/log/easydns` are `easydns:easydns`, mode `0640`, in a `0750` directory, rotated daily. Administrative action history is kept separately. Source API responses redact HTTPS URL query credentials. Query files and any custom `logging.query.path` must be protected under a service-writable directory. See [query-logging.md](query-logging.md).
+
+
 ## Defaults (secure by default)
 
 | Area | Default |

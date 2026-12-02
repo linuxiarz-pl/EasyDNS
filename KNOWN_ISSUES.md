@@ -1,4 +1,4 @@
-# Known issues and limitations (0.1.8)
+# Known issues and limitations (0.1.9)
 
 Items that are **not** implemented are listed explicitly; none of them is faked by a stub.
 
@@ -47,7 +47,7 @@ Items that are **not** implemented are listed explicitly; none of them is faked 
 - Query coalescing covers whole client questions; the resolver's internal lookups (NS addresses, DNSKEY/DS) are not de-duplicated.
 - Multi-core throughput gains of SO_REUSEPORT, the sharded caches and the encoded-answer cache are estimated, not measured (only a 2-vCPU container was available); `scripts/bench-vs-bind.sh` was not run (no dnsperf/BIND in the development environment).
 - Batched `recvmmsg`/`sendmmsg` showed no measurable gain at the low batch sizes the test generator produces; its benefit under real heavy load is expected, not measured.
-- With `logging.query_log: true` the encoded-answer cache is bypassed (every query is logged), so query logging costs the full per-query path.
+- Query logging is asynchronous and retains the encoded-answer cache and authoritative fast path, but produces additional per-query CPU and storage load. Under overload its bounded queue drops events rather than delaying DNS replies.
 - Load figures in docs/testing.md come from a 2-vCPU container and are indicative only.
 - Packages are published for amd64 (repo.linuxiarz.pl); the Docker image, the CI workflow
   and musl builds are untested. `scripts/e2e.sh` (comparison with BIND tools)

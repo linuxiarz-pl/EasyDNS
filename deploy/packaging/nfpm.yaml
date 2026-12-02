@@ -1,6 +1,6 @@
 # Build .deb and .rpm with nfpm (https://nfpm.goreleaser.com):
-#   ARCH=amd64 VERSION=0.1.8 nfpm pkg -f deploy/packaging/nfpm.yaml -p deb
-#   ARCH=arm64 VERSION=0.1.8 nfpm pkg -f deploy/packaging/nfpm.yaml -p rpm
+#   ARCH=amd64 VERSION=0.1.9 nfpm pkg -f deploy/packaging/nfpm.yaml -p deb
+#   ARCH=arm64 VERSION=0.1.9 nfpm pkg -f deploy/packaging/nfpm.yaml -p rpm
 name: easydns
 arch: "${ARCH}"
 platform: linux
@@ -44,6 +44,8 @@ contents:
     dst: /usr/lib/systemd/system/easydns.service
   - src: deploy/systemd/easydns.sysusers
     dst: /usr/lib/sysusers.d/easydns.conf
+  - src: deploy/packaging/easydns.logrotate
+    dst: /etc/logrotate.d/easydns
   - src: config/config.yaml
     dst: /etc/easydns/config.yaml
     type: config|noreplace

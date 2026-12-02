@@ -214,13 +214,11 @@ zones: [ {{ name: example.test, type: primary, file: z.zone }} ]
             .0,
         403
     );
-    assert_eq!(
+    let (status, response, _) =
         a("PUT", "/api/v1/policies/acls/trusted".into(), Some("admin-secret"), Some(json!({"clients":["192.0.2.0/24"]})), "")
             .await
-            .unwrap()
-            .0,
-        201
-    );
+            .unwrap();
+    assert_eq!(status, 201, "ACL create failed: {response}");
     let (_, pol, _) = a("GET", "/api/v1/policies".into(), Some("reader-secret"), None, "").await.unwrap();
     assert!(pol["api_managed_acls"].to_string().contains("trusted"));
     assert_eq!(a("DELETE", "/api/v1/policies/acls/trusted".into(), Some("admin-secret"), None, "").await.unwrap().0, 204);

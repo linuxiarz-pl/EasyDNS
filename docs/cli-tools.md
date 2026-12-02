@@ -1,5 +1,10 @@
 # CLI: `easydns` and EasyDNS Tools
 
+### 0.1.9 filtering and query-log commands
+
+`easydns blocklists list|show <id>|stats [id]|validate <id>|enable <id>|disable <id>|remove <id>|refresh [id] [--all] [--force]|job <job-id>` operates through the API. Add with `easydns blocklists add --id ads --name Ads --url https://example.net/ads.txt --format auto --interval 12h`; edit with `blocklists set <id> --name ...`. Existing `blocklists update [--force]` is an offline downloader; `blocklists refresh` is the online job API. `easydns policy show|validate|test --name ... --client ... [--type A]|enable|disable|action <nxdomain|nodata|refused|null|address>|clients` manages policy. `easydns logging status|query enable|query disable|query stats|query tail [--limit N] [--qname DOMAIN]|query reopen|query set-path PATH|query set-format FORMAT|query set-anonymization BOOLEAN` manages the separate writer. All CLI operations target the daemon via control socket when present; see [blocklists.md](blocklists.md) and [query-logging.md](query-logging.md).
+
+
 ## easydns
 
 ```

@@ -146,11 +146,66 @@ pub struct LoggingConfig {
     pub query_log: bool,
     /// Mask client IPs in query logs (/24 and /48).
     pub anonymize_clients: bool,
+    /// Path to the audit trail (relative paths live under server.data_dir).
+    pub audit_path: PathBuf,
+    /// Dedicated, bounded query-log pipeline. Replaces tracing-based query log output.
+    pub query: QueryLoggingConfig,
 }
 
 impl Default for LoggingConfig {
     fn default() -> Self {
-        Self { level: "info".into(), format: LogFormat::Text, query_log: false, anonymize_clients: true }
+        Self { level: "info".into(), format: LogFormat::Text, query_log: false, anonymize_clients: true, audit_path: PathBuf::from("audit.log"), query: QueryLoggingConfig::default() }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum QueryLogFormat {
+    #[default]
+    Jsonl,
+    Text,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct QueryLogInclude {
+    pub allowed: bool,
+    pub blocked: bool,
+    pub cached: bool,
+    pub errors: bool,
+}
+impl Default for QueryLogInclude {
+    fn default() -> Self {
+        Self { allowed: true, blocked: true, cached: true, errors: true }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct QueryLoggingConfig {
+    pub enabled: bool,
+    /// Relative paths resolve under server.data_dir.
+    pub path: PathBuf,
+    pub format: QueryLogFormat,
+    pub anonymize_clients: bool,
+    pub include: QueryLogInclude,
+    pub queue_capacity: usize,
+    pub batch_size: usize,
+    #[serde(with = "duration")]
+    pub flush_interval: Duration,
+}
+impl Default for QueryLoggingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: PathBuf::from("query.log"),
+            format: QueryLogFormat::Jsonl,
+            anonymize_clients: true,
+            include: QueryLogInclude::default(),
+            queue_capacity: 8192,
+            batch_size: 256,
+            flush_interval: Duration::from_secs(1),
+        }
     }
 }
 
@@ -603,7 +658,7 @@ pub struct ClientPolicyConfig {
     pub name: String,
     /// Addresses, networks or `acl:` names.
     pub clients: Vec<String>,
-    /// Block lists that apply to these clients (names); empty = all lists.
+    /// Stable blocklist source IDs (or legacy names); empty = all lists.
     #[serde(default)]
     pub blocklists: Vec<String>,
     /// Query types answered with the block action for these clients (e.g. `ANY`, `AAAA`).
@@ -620,7 +675,20 @@ pub struct ClientPolicyConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlocklistConfig {
+    /// Stable source identifier (ASCII letters, digits, dash, underscore); empty for legacy YAML lists.
+    #[serde(default)]
+    pub id: String,
     pub name: String,
+    /// Input grammar, independent from blocking semantics.
+    #[serde(default)]
+    pub format: BlocklistFormat,
+    /// DNS blocking is the only supported source type. RPZ and hosts-map are separate subsystems.
+    #[serde(default, rename = "type")]
+    pub kind: BlocklistType,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
     /// Local file (hosts format or one domain per line, `*.` for wildcard, `/re/` regex).
     #[serde(default)]
     pub file: Option<PathBuf>,
@@ -636,7 +704,31 @@ pub struct BlocklistConfig {
     pub types: Vec<String>,
     /// Download interval of this list (overrides `policy.update_interval`).
     #[serde(default, with = "duration::option", skip_serializing_if = "Option::is_none")]
+    #[serde(alias = "refresh_interval")]
     pub update_interval: Option<Duration>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum BlocklistFormat {
+    #[default]
+    Auto,
+    DomainList,
+    Hosts,
+    AdguardFilter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum BlocklistType {
+    #[default]
+    DomainList,
+}
+
+impl BlocklistConfig {
+    pub fn key(&self) -> &str {
+        if self.id.is_empty() { &self.name } else { &self.id }
+    }
 }
 
 fn yes() -> bool {
@@ -683,6 +775,8 @@ impl HostsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct PolicyConfig {
+    #[serde(default = "yes")]
+    pub enabled: bool,
     pub blocklists: Vec<BlocklistConfig>,
     pub allowlist: Vec<String>,
     pub block_action: BlockAction,
@@ -738,6 +832,7 @@ pub enum RpzPolicy {
 impl Default for PolicyConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             blocklists: Vec::new(),
             allowlist: Vec::new(),
             block_action: BlockAction::Nxdomain,
@@ -923,6 +1018,14 @@ pub struct ApiOverlay {
     pub allowlist: Option<Vec<String>>,
     pub block_action: Option<BlockAction>,
     pub block_rules: Vec<String>,
+    /// API-owned feeds; YAML-owned sources are immutable via API.
+    pub blocklist_sources: Vec<BlocklistConfig>,
+    pub policy_enabled: Option<bool>,
+    pub client_policies: Option<Vec<ClientPolicyConfig>>,
+    #[serde(default, with = "duration::option", skip_serializing_if = "Option::is_none")]
+    pub policy_update_interval: Option<Duration>,
+    /// Runtime query logging configuration updated by API/CLI.
+    pub query_logging: Option<QueryLoggingConfig>,
     /// API-owned named ACLs. File-owned definitions cannot be overwritten by REST.
     pub acls: std::collections::BTreeMap<String, Vec<String>>,
     /// API-owned views, appended after file-defined views (ordering is significant).
@@ -1107,12 +1210,34 @@ impl Config {
         if let Some(a) = o.allowlist {
             self.policy.allowlist = a;
         }
+        if let Some(v) = o.policy_enabled {
+            self.policy.enabled = v;
+        }
+        if let Some(v) = o.client_policies {
+            self.policy.client_policies = v;
+        }
+        if let Some(v) = o.policy_update_interval {
+            self.policy.update_interval = v;
+        }
+        if let Some(v) = o.query_logging {
+            self.logging.query = v;
+        }
+        for source in o.blocklist_sources {
+            if !self.policy.blocklists.iter().any(|b| b.key() == source.key()) {
+                self.policy.blocklists.push(source);
+            }
+        }
         if let Some(a) = o.block_action {
             self.policy.block_action = a;
         }
         if !o.block_rules.is_empty() {
             self.policy.blocklists.push(BlocklistConfig {
                 name: "api".into(),
+                id: "api".into(),
+                format: BlocklistFormat::DomainList,
+                kind: BlocklistType::DomainList,
+                description: None,
+                tags: Vec::new(),
                 file: Some(self.data_dir().join("blocklists").join("api.txt")),
                 url: None,
                 category: Some("api".into()),
@@ -1330,6 +1455,23 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn acl_api_overlay_roundtrips_with_missing_or_null_optional_interval() {
+        let mut overlay = ApiOverlay::default();
+        overlay.acls.insert("trusted".into(), vec!["192.0.2.0/24".into()]);
+        let serialized = serde_norway::to_string(&overlay).unwrap();
+        assert!(!serialized.contains("policy_update_interval:"), "{serialized}");
+        let parsed: ApiOverlay = serde_norway::from_str(&serialized).unwrap();
+        assert_eq!(parsed.acls.get("trusted").unwrap(), &vec!["192.0.2.0/24".to_string()]);
+        assert!(parsed.policy_update_interval.is_none());
+
+        // Older overlay versions have already saved this field as null.
+        let legacy = format!("policy_update_interval: null\n{serialized}");
+        let restored: ApiOverlay = serde_norway::from_str(&legacy).unwrap();
+        assert_eq!(restored.acls.get("trusted"), parsed.acls.get("trusted"));
+        assert!(restored.policy_update_interval.is_none());
+    }
 
     #[test]
     fn overlay_io_errors_must_not_erase_api_resources() {

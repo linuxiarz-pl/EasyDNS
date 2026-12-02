@@ -25,6 +25,7 @@ pub mod listener;
 pub mod packet_cache;
 pub mod persist;
 pub mod quic;
+pub mod query_log;
 pub mod router;
 pub mod rpz;
 pub mod runtime;

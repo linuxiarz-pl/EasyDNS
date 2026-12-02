@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.9] - DNS protection and managed query logging
+
+- Fix the blocklist scheduler integration regression: `format: auto` now accepts standalone domain lines alongside sinkhole hosts entries, without accepting non-sinkhole IP mappings. Cover parsing, scheduler activation and retention of the last good policy after a rejected download; include the stored download error in test failures.
+- Fix API overlay reload returning HTTP 422 when an unset optional policy update interval was serialized as YAML `null`. Preserve compatibility with previously written overlays; add YAML/JSON and REST regression coverage.
+- Add stable-ID blocklist source CRUD, per-source formats, category/tags and remote refresh jobs with validation and last-known-good retention.
+- Support DNS domain-list, sink-address hosts, and a documented DNS-only AdGuard subset (exceptions, unsupported-rule counters, IDNA, duplicates).
+- Add runtime global filtering on/off and per-client profiles with stable source references; extend REST API and CLI control surface.
+- Add independent bounded query-log JSONL/text writer with privacy masking, filters and rotation-aware tail API, runtime enable/disable, queue counters and reopen. Preserve packet-cache/authoritative fast paths.
+- Route audit, query and application diagnostics separately; package `/var/log/easydns`, ownership, hardened systemd writes and `/etc/logrotate.d/easydns`.
+- Add new Rust parser/policy/logger unit tests and updated integration documentation.
+- **Release verification:** Rust toolchain is required to compile and run the new Rust tests in CI; packaging and production deployment require the target builder.
+
+
 ## [0.1.8] - Operational diagnostics and safe state handling
 
 ### Fixed

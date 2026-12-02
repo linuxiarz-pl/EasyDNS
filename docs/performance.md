@@ -1,5 +1,10 @@
 # Performance: EasyDNS vs BIND 9 (estimates and measurements)
 
+### 0.1.9 query-log overhead
+
+The query logger adds event creation and one bounded `try_send` to the DNS hot path. DNS threads never write files or wait for log rotation; under saturation events are dropped (counter exposed) rather than blocking queries. The logger preserves the UDP authoritative fast path and packet-cache handling. File reads for the API query tail run on a blocking worker, scan at most 4 MiB and return at most 200 matching events per call. Enabling logging still has CPU, memory, storage and privacy costs. Use `easydns logging query stats` to monitor pressure. See [query-logging.md](query-logging.md).
+
+
 > The first two sections have **measurements of both servers on the same machine**
 > (0.1.4 and 0.1.3, one server core). Everything after it is older material: single EasyDNS measurements
 > and estimates derived from ISC's published Perflab results. Measure on your own hardware

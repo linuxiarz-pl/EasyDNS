@@ -86,6 +86,48 @@ pub(crate) fn validate(c: &Config) -> Vec<ValidationIssue> {
         v.err("logging.level", format!("unknown level '{}'", c.logging.level));
     }
 
+    if c.logging.audit_path.as_os_str().is_empty() {
+        v.err("logging.audit_path", "audit path must not be empty");
+    }
+    let q = &c.logging.query;
+    if !(1..=65536).contains(&q.queue_capacity) {
+        v.err("logging.query.queue_capacity", "must be 1..65536");
+    }
+    if q.batch_size == 0 || q.batch_size > 8192 || q.batch_size > q.queue_capacity {
+        v.err("logging.query.batch_size", "must be 1..8192 and at most queue_capacity");
+    }
+    if q.flush_interval < std::time::Duration::from_millis(100) || q.flush_interval > std::time::Duration::from_secs(60) {
+        v.err("logging.query.flush_interval", "must be 100ms..60s");
+    }
+    if q.path.as_os_str().is_empty() {
+        v.err("logging.query.path", "query path is required");
+    }
+    let mut list_ids = HashSet::new();
+    for (i, b) in c.policy.blocklists.iter().enumerate() {
+        let key = b.key();
+        let path = format!("policy.blocklists[{i}]");
+        if key.is_empty() || key.len() > 63 || !key.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'-' || ch == b'_') {
+            v.err(&path, "id/name must be 1..63 ASCII letters, digits, - or _");
+        }
+        if !list_ids.insert(key.to_string()) {
+            v.err(&path, format!("duplicate blocklist id '{key}'"));
+        }
+        if b.name.trim().is_empty() || b.name.len() > 128 {
+            v.err(&path, "name must contain 1..128 characters");
+        }
+        if b.file.is_some() == b.url.is_some() {
+            v.err(&path, "specify exactly one source: file or url");
+        }
+        if let Some(url) = &b.url {
+            if !url.starts_with("https://") {
+                v.err(&path, "URL must use https:// (the downloader does not support plain HTTP)");
+            }
+            if url.len() > 2048 || url.contains('@') || url.contains('#') {
+                v.err(&path, "URL may not contain embedded credentials, a fragment or exceed 2048 characters");
+            }
+        }
+    }
+
     // keys
     let mut key_names = HashSet::new();
     for (i, k) in c.keys.iter().enumerate() {

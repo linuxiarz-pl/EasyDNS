@@ -31,6 +31,14 @@ pub struct ListState {
     pub bytes: u64,
     pub ok: bool,
     pub message: String,
+    #[serde(default)]
+    pub parsed: usize,
+    #[serde(default)]
+    pub rejected: usize,
+    #[serde(default)]
+    pub unsupported: usize,
+    #[serde(default)]
+    pub duplicates: usize,
 }
 
 /// Outcome of one list download.
@@ -112,9 +120,9 @@ pub async fn update_list(cfg: &Config, l: &BlocklistConfig, force: bool) -> Outc
     let Some(url) = &l.url else {
         return Outcome { name: l.name.clone(), changed: false, ok: true, message: "local file".into() };
     };
-    let mut st = load_state(cfg, &l.name);
+    let mut st = load_state(cfg, l.key());
     st.last_attempt = now();
-    let have_copy = list_path(cfg, &l.name).is_file();
+    let have_copy = list_path(cfg, l.key()).is_file();
     let mut hdrs: Vec<(&str, String)> = Vec::new();
     if !force && have_copy {
         if let Some(e) = &st.etag {
@@ -135,7 +143,7 @@ pub async fn update_list(cfg: &Config, l: &BlocklistConfig, force: bool) -> Outc
                     let message = format!("cannot read configured update CA file {}: {e}; previous copy kept", path.display());
                     st.ok = false;
                     st.message = message.clone();
-                    save_state(cfg, &l.name, &st);
+                    save_state(cfg, l.key(), &st);
                     return Outcome { name: l.name.clone(), changed: false, ok: false, message };
                 }
             }
@@ -147,14 +155,32 @@ pub async fn update_list(cfg: &Config, l: &BlocklistConfig, force: bool) -> Outc
         Ok(resp) if resp.status == 304 => (false, true, "not modified".to_string()),
         Ok(resp) if resp.status == 200 => match plausible(&resp.body) {
             Err(e) => (false, false, format!("{e}; previous copy kept")),
-            Ok(()) => match dns_core::zonefile::atomic_write(&list_path(cfg, &l.name), &resp.body) {
-                Ok(()) => {
-                    st.etag = resp.header("etag").map(str::to_string);
-                    st.last_modified = resp.header("last-modified").map(str::to_string);
-                    st.bytes = resp.body.len() as u64;
-                    (true, true, format!("updated, {} bytes", resp.body.len()))
+            Ok(()) => {
+                let content = match std::str::from_utf8(&resp.body) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        st.ok = false;
+                        st.message = "list is not UTF-8; previous copy kept".into();
+                        save_state(cfg, l.key(), &st);
+                        return Outcome { name: l.name.clone(), changed: false, ok: false, message: st.message };
+                    },
+                };
+                match dns_policy::parse_source(content, l.format) {
+                    Err(e) => (false, false, format!("{e}; previous copy kept")),
+                    Ok(parsed) => match dns_core::zonefile::atomic_write(&list_path(cfg, l.key()), &resp.body) {
+                        Ok(()) => {
+                            st.etag = resp.header("etag").map(str::to_string);
+                            st.last_modified = resp.header("last-modified").map(str::to_string);
+                            st.bytes = resp.body.len() as u64;
+                            st.parsed = parsed.parsed;
+                            st.rejected = parsed.rejected;
+                            st.unsupported = parsed.unsupported;
+                            st.duplicates = parsed.duplicates;
+                            (true, true, format!("updated, {} DNS rules ({} bytes)", parsed.parsed, resp.body.len()))
+                        }
+                        Err(e) => (false, false, format!("cannot write the list: {e}")),
+                    },
                 }
-                Err(e) => (false, false, format!("cannot write the list: {e}")),
             },
         },
         Ok(resp) => (false, false, format!("HTTP {}; previous copy kept", resp.status)),
@@ -165,7 +191,7 @@ pub async fn update_list(cfg: &Config, l: &BlocklistConfig, force: bool) -> Outc
     }
     st.ok = ok;
     st.message = message.clone();
-    save_state(cfg, &l.name, &st);
+    save_state(cfg, l.key(), &st);
     Outcome { name: l.name.clone(), changed, ok, message }
 }
 
@@ -182,13 +208,14 @@ pub fn rebuild(shared: &Shared) -> Result<(), String> {
 /// list was never downloaded, else after one interval). A small per-list offset spreads
 /// downloads.
 fn due(cfg: &Config, l: &BlocklistConfig, every: Duration, now: u64, dir: &Path) -> bool {
-    let st = load_state(cfg, &l.name);
+    let st = load_state(cfg, l.key());
     if st.last_attempt == 0 {
-        return !dir.join(format!("{}.txt", l.name)).is_file() || now >= file_age_base(dir, &l.name) + every.as_secs();
+        return !dir.join(format!("{}.txt", l.key())).is_file() || now >= file_age_base(dir, l.key()) + every.as_secs();
     }
     // after a failure retry sooner (1/4 of the interval, at least 5 min)
     let wait = if st.ok { every.as_secs() } else { (every.as_secs() / 4).max(300).min(every.as_secs()) };
-    now >= st.last_attempt + wait
+    let jitter = l.key().bytes().fold(0u64, |v, b| v.wrapping_mul(31).wrapping_add(b as u64)) % 31;
+    now >= st.last_attempt.saturating_add(wait).saturating_add(jitter)
 }
 
 fn file_age_base(dir: &Path, name: &str) -> u64 {

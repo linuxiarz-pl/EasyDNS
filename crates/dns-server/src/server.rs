@@ -100,7 +100,7 @@ impl Server {
         let metrics = Arc::new(Metrics::default());
         let (rt, fresh) = Runtime::build(cfg, Arc::clone(&cache), None)?;
         let cfg = rt.cfg.clone();
-        let shared = Arc::new(Shared::new(rt, cache, metrics, config_path, overrides));
+        let shared = Arc::new(Shared::new(rt, cache, metrics, config_path, overrides)?);
         let (tx, rx) = watch::channel(false);
         let mut tasks = Vec::new();
         let mut bound = Bound::default();
@@ -450,6 +450,7 @@ impl ServerHandle {
         report.zones = rt.zones.all().len();
         report.new_zones = fresh.iter().map(|e| e.name.to_string()).collect();
         report.zone_errors = rt.zone_reload_errors.clone();
+        self.shared.query_log.configure(crate::runtime::query_config(&rt.cfg))?;
         for e in fresh {
             spawn_secondary(e);
         }
@@ -495,6 +496,9 @@ impl ServerHandle {
         while self.shared.metrics.inflight.load(std::sync::atomic::Ordering::Relaxed) > 0 && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        let mut logging = self.shared.query_log.config();
+        logging.enabled = false;
+        if let Err(e) = self.shared.query_log.configure(logging) { tracing::warn!(error = %e, "query log shutdown failed"); }
     }
 
     /// Shutdown signal receiver (for auxiliary services such as the API).

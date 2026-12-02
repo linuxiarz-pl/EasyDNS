@@ -1,5 +1,10 @@
 # Operating EasyDNS: master (primary) and name resolution
 
+### 0.1.9 runtime DNS protection controls
+
+On a running server, use `easydns blocklists refresh --all` and poll `easydns blocklists job <id>`. `easydns policy disable` suspends blocklist evaluation without restarting DNS; `policy enable` resumes it. Query-log runtime control uses `easydns logging query enable|disable|stats|reopen`; configuration changes are saved in the API overlay. `journalctl -u easydns -f` shows application diagnostics; `/var/log/easydns/audit.log` holds audit events and `/var/log/easydns/query.log` holds DNS events only when enabled. The packaged logrotate policy reopens the query log automatically; audit opens on each event. See [query-logging.md](query-logging.md).
+
+
 Example names only (`example.com`, `example.net`, documentation IP ranges).
 
 ---

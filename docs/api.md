@@ -1,5 +1,9 @@
 # REST API (`/api/v1`)
 
+### 0.1.9 protection and query-log endpoints
+
+The new contract is additive under `/api/v1`; all mutations require an admin token or local control socket. Read-only credentials can inspect source definitions, policy and logging status, but **DNS query log contents require admin**. `GET /blocklists` lists source configuration, current rule counts and update state. `POST /blocklists` accepts either `{ "rule": "..." }` or a full source object with `id`, `name`, `file`/`url`, optional `type` and `format`. `/blocklists/{id}` supports GET, PUT, PATCH and DELETE; `/blocklists/{id}/enable|disable|refresh|validate` supports POST, `/blocklists/{id}/stats` GET. `/blocklists/refresh` POST returns `job_id`; GET `/blocklists/jobs/{job_id}` polls a job. `/policies` GET/PUT, `/policies/test` POST, `/policies/effective` GET, `/policies/validate` GET, `/policies/enable|disable` POST, `/policies/clients` GET/POST, `/policies/clients/{name}` GET/PUT/DELETE, `/policies/allowlist` GET/POST/DELETE. `/logging` GET and PUT (body = query config), `/logging/query` GET (admin tail), `/logging/query/status` or `/stats` GET; `/logging/query/enable|disable|reopen` POST. Tail pagination returns `items`, `next_cursor`, `has_more`, `rotated`, `generation`, and supports `limit` (1..200), `cursor`, `qname`, `qtype`, `client`, `rcode`, `decision`, `source`. See [blocklists.md](blocklists.md), [query-logging.md](query-logging.md). An old statement in this file that historical query logs were unavailable applies to versions <=0.1.8: 0.1.9 adds bounded file-tail access, not an indexed historical query database.
+
 Two ways in, the same endpoints:
 
 * **Control socket** `<data_dir>/control.sock` (`api.socket`, mode 0660). No token: whoever

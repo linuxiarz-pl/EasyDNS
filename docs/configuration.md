@@ -1,5 +1,10 @@
 # Configuration
 
+### 0.1.9: DNS filtering sources and query logging
+
+`policy.enabled` defaults to `true`; it disables the blocklist policy without changing unrelated DNS routing. Blocklist definitions support stable `id`, `name`, `type: domain-list`, `format: auto|domain-list|hosts|adguard-filter`, `file` or HTTPS `url`, `category`, `description`, `tags`, `enabled`, `types` and `update_interval` (alias `refresh_interval`). Client policies refer to source IDs. `logging.audit_path` defaults to `audit.log` under `server.data_dir`; `logging.query` controls the bounded writer and defaults to `enabled: false`, `path: query.log`, `format: jsonl`, `anonymize_clients: true`, queue 8192, batch 256 and 1s flush. See [blocklists.md](blocklists.md) and [query-logging.md](query-logging.md) for executable YAML and all options.
+
+
 `config.yaml` (JSON is accepted too). Unknown keys are rejected with file/line information.
 Precedence: **CLI > ENV > file > defaults**, then changes made through the API
 (`<data_dir>/api-overlay.yaml`) are merged.

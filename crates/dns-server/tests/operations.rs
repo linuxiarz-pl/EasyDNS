@@ -135,16 +135,26 @@ policy:
     );
     let h = start(&dir, &yaml).await;
     let dns = h.bound.dns[0];
-    // the first pass runs at start-up: the list is downloaded and enforced
-    eventually("list downloaded and active", || async {
-        q(dns, "ads.example.", RecordType::A).await.metadata.response_code == ResponseCode::NXDomain
-    })
-    .await;
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
     let cfg = h.shared.rt().cfg.clone();
     let list = cfg.policy.blocklists[0].clone();
+    // The first pass runs at start-up. Wait for a successful download first so
+    // failed parsing/TLS is visible in the assertion instead of a generic timeout.
+    let mut active = false;
+    for _ in 0..200 {
+        let st = dns_server::blocklists::load_state(&cfg, "ads");
+        if st.ok && q(dns, "ads.example.", RecordType::A).await.metadata.response_code == ResponseCode::NXDomain {
+            active = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     let st = dns_server::blocklists::load_state(&cfg, "ads");
+    assert!(active, "list not downloaded/active: state={st:?}, http_hits={}, active_rules={}",
+        hits.load(Ordering::SeqCst), h.shared.rt().policy.rule_count());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert!(st.ok && st.etag.is_some() && st.bytes > 0, "{st:?}");
+    assert_eq!(st.parsed, 2, "mixed hosts and domain entries should both be loaded: {st:?}");
+    assert_eq!(q(dns, "bad.example.", RecordType::A).await.metadata.response_code, ResponseCode::NXDomain);
 
     // unchanged: conditional request, 304, nothing rewritten
     let o = dns_server::blocklists::update_list(&cfg, &list, false).await;
@@ -159,6 +169,9 @@ policy:
     let on_disk = std::fs::read_to_string(dir.join("data/blocklists/ads.txt")).unwrap();
     assert!(on_disk.contains("ads.example"));
     assert!(!dns_server::blocklists::load_state(&cfg, "ads").ok);
+    assert_eq!(q(dns, "ads.example.", RecordType::A).await.metadata.response_code, ResponseCode::NXDomain,
+        "invalid update must not disable last known-good blocking rules");
+    assert_eq!(q(dns, "bad.example.", RecordType::A).await.metadata.response_code, ResponseCode::NXDomain);
 
     // a new version is picked up and the policy rebuilt
     *body.lock().unwrap() = b"ads.example\nbad.example\nnew.example\n".to_vec();

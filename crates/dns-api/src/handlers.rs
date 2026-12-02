@@ -1,6 +1,6 @@
 //! Endpoint implementations.
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -9,9 +9,10 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use dns_authoritative::{ZoneEntry, ZoneKind};
-use dns_config::{ApiOverlay, Config, ZoneConfig, ZoneType};
+use dns_config::{ApiOverlay, BlocklistConfig, ClientPolicyConfig, Config, QueryLoggingConfig, ZoneConfig, ZoneType};
 use dns_core::proto::rr::{Name, RData, Record, RecordType};
 use dns_server::Runtime;
+use dns_server::query_log::TailFilter;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -1017,6 +1018,10 @@ pub async fn policies_get(State(st): St) -> Response {
 pub struct PolicyPut {
     allowlist: Option<Vec<String>>,
     block_action: Option<dns_config::BlockAction>,
+    enabled: Option<bool>,
+    client_policies: Option<Vec<ClientPolicyConfig>>,
+    /// A duration such as `1h` or `24h`.
+    update_interval: Option<String>,
 }
 
 pub async fn policies_put(State(st): St, Extension(c): Extension<Caller>, Json(b): Json<PolicyPut>) -> Response {
@@ -1035,6 +1040,15 @@ pub async fn policies_put(State(st): St, Extension(c): Extension<Caller>, Json(b
         if b.block_action.is_some() {
             o.block_action = b.block_action;
         }
+        if b.enabled.is_some() { o.policy_enabled = b.enabled; }
+        if b.client_policies.is_some() { o.client_policies = b.client_policies; }
+        if let Some(duration) = &b.update_interval {
+            let parsed = match dns_config::duration::parse(duration) {
+                Ok(v) => v,
+                Err(e) => return error(StatusCode::BAD_REQUEST, &format!("invalid update_interval: {e}")),
+            };
+            o.policy_update_interval = Some(parsed);
+        }
         commit_overlay(&st, &rt.cfg, &old, &o)
     };
     match committed {
@@ -1043,6 +1057,193 @@ pub async fn policies_put(State(st): St, Extension(c): Extension<Caller>, Json(b
             policies_get(State(st)).await
         }
         Err(r) => r,
+    }
+}
+
+
+// Policy control-plane: all writes persist in the existing overlay and hot reload.
+#[derive(Deserialize)]
+pub struct PolicyTest {
+    pub name: String,
+    #[serde(rename = "type", default = "default_a")]
+    pub qtype: String,
+    pub client: IpAddr,
+}
+fn default_a() -> String { "A".into() }
+
+fn policy_decision(st: &ApiState, q: &PolicyTest) -> Response {
+    let name = match dns_core::names::parse_name(&q.name) {
+        Ok(n) => n,
+        Err(e) => return error(StatusCode::BAD_REQUEST, &format!("invalid qname: {e}")),
+    };
+    let typ = match q.qtype.parse::<RecordType>() {
+        Ok(t) => t,
+        Err(_) => return error(StatusCode::BAD_REQUEST, "invalid DNS record type"),
+    };
+    let rt = st.server.shared.rt();
+    let match_ = rt.policy.check(&name, typ, q.client);
+    let index = rt.policy.client_group(q.client);
+    let matched = index.and_then(|i| rt.cfg.policy.client_policies.get(i));
+    let mut result = json!({
+        "name": name.to_string(), "type": q.qtype, "client": q.client,
+        "protection_enabled": rt.cfg.policy.enabled,
+        "client_policy": matched,
+        "decision": if match_.is_some() { "blocked" } else { "allowed" },
+    });
+    if let Some(m) = match_ {
+        result["match"] = json!({"list":m.list,"rule":m.rule,"category":m.category,"action":m.action});
+    }
+    ok(result)
+}
+
+pub async fn policy_test(State(st): St, Json(q): Json<PolicyTest>) -> Response { policy_decision(&st, &q) }
+pub async fn policy_effective(State(st): St, Query(q): Query<PolicyTest>) -> Response { policy_decision(&st, &q) }
+pub async fn policy_validate(State(st): St) -> Response {
+    let cfg = st.server.shared.rt().cfg.clone();
+    let issues: Vec<_> = cfg.validate().into_iter().map(|i| i.to_string()).collect();
+    ok(json!({"valid": issues.is_empty(), "issues": issues, "source_count": cfg.policy.blocklists.len(),
+        "client_policy_count":cfg.policy.client_policies.len()}))
+}
+
+pub async fn policy_clients_list(State(st): St) -> Response {
+    ok(json!({"items": st.server.shared.rt().cfg.policy.client_policies}))
+}
+pub async fn policy_client_show(State(st): St, Path(name): Path<String>) -> Response {
+    match st.server.shared.rt().cfg.policy.client_policies.iter().find(|c| c.name == name) {
+        Some(v) => ok(json!(v)),
+        None => error(StatusCode::NOT_FOUND, "client policy not found"),
+    }
+}
+async fn save_client(st: Arc<ApiState>, caller: Caller, name: String, data: ClientPolicyConfig, create: bool) -> Response {
+    if !valid_resource_name(&name) || data.name != name || data.clients.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "client policy requires a matching valid name and client selectors");
+    }
+    let _guard = overlay_guard();
+    let rt = st.server.shared.rt();
+    let mut o = match rt.cfg.load_overlay() { Ok(v) => v, Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()) };
+    let old = o.clone();
+    let policies = o.client_policies.get_or_insert_with(|| rt.cfg.policy.client_policies.clone());
+    let existing = policies.iter().position(|v| v.name == name);
+    if create && existing.is_some() { return error(StatusCode::CONFLICT, "client policy already exists"); }
+    if !create && existing.is_none() { return error(StatusCode::NOT_FOUND, "client policy not found"); }
+    if let Some(i) = existing { policies[i] = data; } else { policies.push(data); }
+    match commit_overlay(&st, &rt.cfg, &old, &o) {
+        Ok(()) => { audit(&st, &caller, "client-policy-save", &name, "ok", "");
+            (if create {StatusCode::CREATED} else {StatusCode::OK}, Json(json!({"name":name}))).into_response() },
+        Err(e) => e,
+    }
+}
+pub async fn policy_client_add(State(st): St, Extension(c): Extension<Caller>, Json(data): Json<ClientPolicyConfig>) -> Response {
+    let name = data.name.clone(); save_client(st, c, name, data, true).await
+}
+pub async fn policy_client_update(State(st): St, Extension(c): Extension<Caller>, Path(name): Path<String>, Json(data): Json<ClientPolicyConfig>) -> Response {
+    save_client(st, c, name, data, false).await
+}
+pub async fn policy_client_delete(State(st): St, Extension(c): Extension<Caller>, Path(name): Path<String>) -> Response {
+    let _guard = overlay_guard();
+    let rt = st.server.shared.rt();
+    let mut o = match rt.cfg.load_overlay() { Ok(v) => v, Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()) };
+    let old = o.clone();
+    let policies = o.client_policies.get_or_insert_with(|| rt.cfg.policy.client_policies.clone());
+    let before = policies.len(); policies.retain(|v| v.name != name);
+    if policies.len() == before { return error(StatusCode::NOT_FOUND, "client policy not found"); }
+    match commit_overlay(&st, &rt.cfg, &old, &o) {
+        Ok(()) => { audit(&st, &c, "client-policy-delete", &name, "ok", ""); StatusCode::NO_CONTENT.into_response() },
+        Err(e) => e,
+    }
+}
+
+#[derive(Deserialize)]
+pub struct AllowlistBody { pub domain: String }
+pub async fn policy_allowlist(State(st): St) -> Response {
+    ok(json!({"items": st.server.shared.rt().cfg.policy.allowlist}))
+}
+async fn change_allowlist(st: Arc<ApiState>, c: Caller, domain: String, add: bool) -> Response {
+    if domain.len() > 253 || !(domain.starts_with("*.") || domain.starts_with('=') || domain.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())) {
+        return error(StatusCode::BAD_REQUEST, "invalid allowlist domain syntax");
+    }
+    let target = domain.trim_start_matches("*.").trim_start_matches('=').trim_end_matches('.');
+    if dns_core::names::parse_name(target).is_err() { return error(StatusCode::BAD_REQUEST, "invalid domain name"); }
+    let _guard = overlay_guard();
+    let rt = st.server.shared.rt();
+    let mut o = match rt.cfg.load_overlay() { Ok(v) => v, Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()) };
+    let old = o.clone();
+    let list = o.allowlist.get_or_insert_with(|| rt.cfg.policy.allowlist.clone());
+    if add { if list.iter().any(|s| s.eq_ignore_ascii_case(&domain)) { return error(StatusCode::CONFLICT, "already allowed"); } list.push(domain.clone()); }
+    else { let before = list.len(); list.retain(|s| !s.eq_ignore_ascii_case(&domain)); if list.len() == before { return error(StatusCode::NOT_FOUND, "allowlist rule not found"); } }
+    let items = list.clone();
+    match commit_overlay(&st, &rt.cfg, &old, &o) {
+        Ok(()) => { audit(&st, &c, if add {"allowlist-add"} else {"allowlist-delete"}, &domain, "ok", ""); ok(json!({"items":items})) },
+        Err(e) => e,
+    }
+}
+pub async fn policy_allowlist_add(State(st): St, Extension(c): Extension<Caller>, Json(b): Json<AllowlistBody>) -> Response {
+    change_allowlist(st, c, b.domain, true).await
+}
+pub async fn policy_allowlist_delete(State(st): St, Extension(c): Extension<Caller>, Json(b): Json<AllowlistBody>) -> Response {
+    change_allowlist(st, c, b.domain, false).await
+}
+async fn change_protection(st: Arc<ApiState>, c: Caller, enabled: bool) -> Response {
+    let _guard = overlay_guard();
+    let rt = st.server.shared.rt();
+    let mut o = match rt.cfg.load_overlay() { Ok(v) => v, Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()) };
+    let old = o.clone(); o.policy_enabled = Some(enabled);
+    match commit_overlay(&st, &rt.cfg, &old, &o) {
+        Ok(()) => { audit(&st, &c, if enabled {"protection-enable"} else {"protection-disable"}, "policy", "ok", ""); ok(json!({"enabled": enabled})) },
+        Err(e) => e,
+    }
+}
+pub async fn policy_enable(State(st): St, Extension(c): Extension<Caller>) -> Response { change_protection(st, c, true).await }
+pub async fn policy_disable(State(st): St, Extension(c): Extension<Caller>) -> Response { change_protection(st, c, false).await }
+
+// Query logging: config stored in the same API overlay, writer remains independent.
+pub async fn logging_get(State(st): St) -> Response {
+    let rt = st.server.shared.rt();
+    ok(json!({"query": st.server.shared.query_log.config(), "status": st.server.shared.query_log.status(),
+        "application": {"level":rt.cfg.logging.level, "format":rt.cfg.logging.format}}))
+}
+pub async fn logging_put(State(st): St, Extension(c): Extension<Caller>, Json(cfg): Json<QueryLoggingConfig>) -> Response {
+    let _guard = overlay_guard();
+    let rt = st.server.shared.rt();
+    let mut o = match rt.cfg.load_overlay() { Ok(v) => v, Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()) };
+    let old = o.clone(); o.query_logging = Some(cfg);
+    match commit_overlay(&st, &rt.cfg, &old, &o) {
+        Ok(()) => { audit(&st, &c, "query-log-configure", "logging.query", "ok", ""); ok(json!({"query":st.server.shared.query_log.config(),"status":st.server.shared.query_log.status()})) },
+        Err(e) => e,
+    }
+}
+pub async fn query_log_status(State(st): St) -> Response { ok(st.server.shared.query_log.status()) }
+async fn set_logging_enabled(st: Arc<ApiState>, c: Caller, enabled: bool) -> Response {
+    let mut q = st.server.shared.query_log.config(); q.enabled = enabled;
+    logging_put(State(st), Extension(c), Json(q)).await
+}
+pub async fn query_log_enable(State(st): St, Extension(c): Extension<Caller>) -> Response { set_logging_enabled(st, c, true).await }
+pub async fn query_log_disable(State(st): St, Extension(c): Extension<Caller>) -> Response { set_logging_enabled(st, c, false).await }
+pub async fn query_log_reopen(State(st): St, Extension(c): Extension<Caller>) -> Response {
+    let shared = st.server.shared.clone();
+    match tokio::task::spawn_blocking(move || shared.query_log.reopen()).await {
+        Ok(Ok(())) => { audit(&st, &c, "query-log-reopen", "logging.query", "ok", ""); ok(json!({"reopened":true})) },
+        Ok(Err(e)) => error(StatusCode::CONFLICT, &e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+#[derive(Deserialize, Default)]
+pub struct LogTailParams {
+    limit: Option<usize>, cursor: Option<String>, qname: Option<String>, qtype: Option<String>,
+    client: Option<String>, rcode: Option<String>, decision: Option<String>, source: Option<String>,
+}
+pub async fn query_log_tail(State(st): St, Extension(c): Extension<Caller>, Query(params): Query<LogTailParams>) -> Response {
+    if c.role != crate::Role::Admin { return error(StatusCode::FORBIDDEN, "query log requires administrator role"); }
+    let shared = st.server.shared.clone();
+    match tokio::task::spawn_blocking(move || {
+        let filter = TailFilter { qname:params.qname.as_deref(), qtype:params.qtype.as_deref(),
+            client:params.client.as_deref(), rcode:params.rcode.as_deref(),
+            decision:params.decision.as_deref(), source:params.source.as_deref() };
+        shared.query_log.tail(params.limit.unwrap_or(100), params.cursor.as_deref(), &filter)
+    }).await {
+        Ok(Ok(v)) => ok(v),
+        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, &e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
 
@@ -1204,15 +1405,291 @@ pub async fn rate_limit_delete(State(st): St, Extension(c): Extension<Caller>) -
 pub async fn blocklists_get(State(st): St) -> Response {
     let rt = st.server.shared.rt();
     let state: BTreeMap<String, dns_server::blocklists::ListState> = rt
-        .cfg
-        .policy
-        .blocklists
-        .iter()
-        .filter(|l| l.url.is_some())
-        .map(|l| (l.name.clone(), dns_server::blocklists::load_state(&rt.cfg, &l.name)))
-        .collect();
-    ok(json!({ "lists": rt.cfg.policy.blocklists, "loaded": rt.policy.list_names(), "rules": rt.policy.rule_count(),
-        "update_interval": dns_config::duration::format(&rt.cfg.policy.update_interval), "state": state }))
+        .cfg.policy.blocklists.iter().filter(|l| l.url.is_some())
+        .map(|l| (l.key().to_string(), dns_server::blocklists::load_state(&rt.cfg, l.key()))).collect();
+    let lists: Vec<_> = rt.cfg.policy.blocklists.iter().map(|b| {
+        let mut source = serde_json::to_value(safe_source(b)).unwrap_or(Value::Null);
+        source["api_managed"] = json!(rt.cfg.load_overlay().ok().is_some_and(|o| o.blocklist_sources.iter().any(|s| s.key() == b.key())));
+        source
+    }).collect();
+    ok(json!({ "lists": lists, "loaded": rt.policy.list_names(), "rules": rt.policy.rule_count(),
+        "update_interval": dns_config::duration::format(&rt.cfg.policy.update_interval), "state": state,
+        "protection_enabled": rt.cfg.policy.enabled }))
+}
+
+/// Avoid disclosing HTTP query tokens in status, audit messages and API responses.
+fn safe_source(source: &BlocklistConfig) -> BlocklistConfig {
+    let mut list = source.clone();
+    if let Some(url) = &mut list.url {
+        if let Some((base, _)) = url.split_once('?') {
+            *url = format!("{base}?REDACTED");
+        }
+    }
+    list
+}
+
+fn find_source<'a>(cfg: &'a Config, id: &str) -> Option<&'a BlocklistConfig> {
+    cfg.policy.blocklists.iter().find(|list| list.key() == id)
+}
+
+fn source_status(cfg: &Config, source: &BlocklistConfig) -> Value {
+    let state = dns_server::blocklists::load_state(cfg, source.key());
+    let interval = dns_server::blocklists::interval_of(cfg, source);
+    let next_refresh = interval.map(|d| state.last_attempt.saturating_add(d.as_secs()));
+    let mut out = json!({
+        "source": safe_source(source),
+        "id": source.key(),
+        "active": source.enabled,
+        "state": state,
+        "next_refresh": next_refresh,
+        "refresh_interval": interval.map(|d| dns_config::duration::format(&d)),
+    });
+    // Config-file feeds are read-only; API-overlay sources can be edited.
+    if let Ok(o) = cfg.load_overlay() {
+        out["api_managed"] = json!(o.blocklist_sources.iter().any(|b| b.key() == source.key()));
+    }
+    out
+}
+
+fn validate_source(cfg: &Config, list: &BlocklistConfig) -> Result<(), Response> {
+    let id = list.key();
+    if id.is_empty() || id.len() > 63 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return Err(error(StatusCode::BAD_REQUEST, "source id must be 1..63 ASCII letters, digits, - or _"));
+    }
+    if list.name.trim().is_empty() || list.name.len() > 128 {
+        return Err(error(StatusCode::BAD_REQUEST, "source name must contain 1..128 characters"));
+    }
+    if list.file.is_some() == list.url.is_some() {
+        return Err(error(StatusCode::BAD_REQUEST, "exactly one file or url is required"));
+    }
+    if let Some(url) = &list.url {
+        if !url.starts_with("https://") || url.contains('@') || url.contains('#') || url.len() > 2048 {
+            return Err(error(StatusCode::BAD_REQUEST, "URL must be HTTPS, without credentials or fragment, at most 2048 characters"));
+        }
+    }
+    if let Some(file) = &list.file {
+        if file.as_os_str().is_empty() {
+            return Err(error(StatusCode::BAD_REQUEST, "file must not be empty"));
+        }
+        // Missing local files are reported at runtime, never silently replaced.
+        if !cfg.resolve_path(file).is_file() {
+            return Err(error(StatusCode::BAD_REQUEST, "local blocklist file does not exist"));
+        }
+    }
+    if list.tags.len() > 32 || list.types.len() > 64 {
+        return Err(error(StatusCode::BAD_REQUEST, "too many tags or record types"));
+    }
+    Ok(())
+}
+
+pub async fn blocklist_show(State(st): St, Path(id): Path<String>) -> Response {
+    let rt = st.server.shared.rt();
+    match find_source(&rt.cfg, &id) {
+        Some(source) => ok(source_status(&rt.cfg, source)),
+        None => error(StatusCode::NOT_FOUND, "blocklist source not found"),
+    }
+}
+
+pub async fn blocklist_stats(State(st): St, Path(id): Path<String>) -> Response {
+    let rt = st.server.shared.rt();
+    match find_source(&rt.cfg, &id) {
+        Some(source) => ok(source_status(&rt.cfg, source)),
+        None => error(StatusCode::NOT_FOUND, "blocklist source not found"),
+    }
+}
+
+pub async fn blocklist_source_add(State(st): St, Extension(c): Extension<Caller>, Json(list): Json<BlocklistConfig>) -> Response {
+    let _guard = overlay_guard();
+    let rt = st.server.shared.rt();
+    if list.id.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "stable source id is required");
+    }
+    if let Err(e) = validate_source(&rt.cfg, &list) { return e; }
+    if find_source(&rt.cfg, list.key()).is_some() {
+        return error(StatusCode::CONFLICT, "source id already exists");
+    }
+    let mut o = match rt.cfg.load_overlay() {
+        Ok(o) => o,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let old = o.clone();
+    o.blocklist_sources.push(list.clone());
+    match commit_overlay(&st, &rt.cfg, &old, &o) {
+        Ok(()) => {
+            audit(&st, &c, "blocklist-source-add", list.key(), "ok", "");
+            (StatusCode::CREATED, Json(json!({"id": list.key(), "source": safe_source(&list)}))).into_response()
+        }
+        Err(e) => e,
+    }
+}
+
+pub async fn blocklist_update(State(st): St, Extension(c): Extension<Caller>, Path(id): Path<String>, Json(mut list): Json<BlocklistConfig>) -> Response {
+    let _guard = overlay_guard();
+    let rt = st.server.shared.rt();
+    list.id = id.clone();
+    if let Err(e) = validate_source(&rt.cfg, &list) { return e; }
+    let mut o = match rt.cfg.load_overlay() {
+        Ok(o) => o,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let Some(index) = o.blocklist_sources.iter().position(|b| b.key() == id) else {
+        return error(StatusCode::CONFLICT, "only API-managed blocklist sources can be changed");
+    };
+    let old = o.clone();
+    // Switching a source URL/file keeps its id; explicit refresh should be requested afterwards.
+    o.blocklist_sources[index] = list.clone();
+    match commit_overlay(&st, &rt.cfg, &old, &o) {
+        Ok(()) => { audit(&st, &c, "blocklist-source-update", &id, "ok", ""); ok(json!({"source": safe_source(&list)})) }
+        Err(e) => e,
+    }
+}
+
+/// Apply only supplied source fields, preserving private URL query values on the server.
+pub async fn blocklist_patch(State(st): St, Extension(c): Extension<Caller>, Path(id): Path<String>, Json(patch): Json<Value>) -> Response {
+    let Some(fields) = patch.as_object() else { return error(StatusCode::BAD_REQUEST, "patch must be an object"); };
+    if fields.keys().any(|key| !["name","description","tags","file","url","category","enabled","types","update_interval","format","type"].contains(&key.as_str())) {
+        return error(StatusCode::BAD_REQUEST, "unsupported source property");
+    }
+    let _guard = overlay_guard();
+    let rt = st.server.shared.rt();
+    let mut o = match rt.cfg.load_overlay() { Ok(o) => o, Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()) };
+    let Some(idx) = o.blocklist_sources.iter().position(|b| b.key() == id) else {
+        return error(StatusCode::CONFLICT, "only API-managed blocklist sources can be patched");
+    };
+    let old = o.clone();
+    let mut value = serde_json::to_value(&o.blocklist_sources[idx]).unwrap_or(Value::Null);
+    for (field, data) in fields { value[field.as_str()] = data.clone(); }
+    let new_source: BlocklistConfig = match serde_json::from_value(value) {
+        Ok(v) => v, Err(e) => return error(StatusCode::BAD_REQUEST, &format!("invalid source fields: {e}")),
+    };
+    if let Err(e) = validate_source(&rt.cfg, &new_source) { return e; }
+    o.blocklist_sources[idx] = new_source.clone();
+    match commit_overlay(&st, &rt.cfg, &old, &o) {
+        Ok(()) => { audit(&st, &c, "blocklist-source-patch", &id, "ok", ""); ok(json!({"source":safe_source(&new_source)})) },
+        Err(e) => e,
+    }
+}
+
+pub async fn blocklist_delete(State(st): St, Extension(c): Extension<Caller>, Path(id): Path<String>) -> Response {
+    let _guard = overlay_guard();
+    let rt = st.server.shared.rt();
+    let mut o = match rt.cfg.load_overlay() {
+        Ok(o) => o,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let old = o.clone();
+    o.blocklist_sources.retain(|b| b.key() != id);
+    if o.blocklist_sources.len() == old.blocklist_sources.len() {
+        return error(StatusCode::CONFLICT, "only API-managed blocklist sources can be removed");
+    }
+    match commit_overlay(&st, &rt.cfg, &old, &o) {
+        Ok(()) => { audit(&st, &c, "blocklist-source-remove", &id, "ok", ""); StatusCode::NO_CONTENT.into_response() }
+        Err(e) => e,
+    }
+}
+
+async fn set_source_enabled(st: Arc<ApiState>, c: Caller, id: String, enabled: bool) -> Response {
+    let _guard = overlay_guard();
+    let rt = st.server.shared.rt();
+    let mut o = match rt.cfg.load_overlay() {
+        Ok(o) => o,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let Some(index) = o.blocklist_sources.iter().position(|b| b.key() == id) else {
+        return error(StatusCode::CONFLICT, "only API-managed blocklist sources can be changed");
+    };
+    let old = o.clone();
+    o.blocklist_sources[index].enabled = enabled;
+    match commit_overlay(&st, &rt.cfg, &old, &o) {
+        Ok(()) => { audit(&st, &c, if enabled {"blocklist-enable"} else {"blocklist-disable"}, &id, "ok", ""); ok(json!({"id": id, "enabled": enabled})) }
+        Err(e) => e,
+    }
+}
+
+pub async fn blocklist_enable(State(st): St, Extension(c): Extension<Caller>, Path(id): Path<String>) -> Response {
+    set_source_enabled(st, c, id, true).await
+}
+pub async fn blocklist_disable(State(st): St, Extension(c): Extension<Caller>, Path(id): Path<String>) -> Response {
+    set_source_enabled(st, c, id, false).await
+}
+
+pub async fn blocklist_validate(State(st): St, Extension(c): Extension<Caller>, Path(id): Path<String>) -> Response {
+    let rt = st.server.shared.rt();
+    let Some(source) = find_source(&rt.cfg, &id) else { return error(StatusCode::NOT_FOUND, "source not found") };
+    let file = match &source.file {
+        Some(f) => rt.cfg.resolve_path(f),
+        None => dns_server::blocklists::list_path(&rt.cfg, source.key()),
+    };
+    let content = match tokio::fs::read_to_string(&file).await {
+        Ok(content) if content.len() <= dns_server::blocklists::MAX_LIST_BYTES => content,
+        Ok(_) => return error(StatusCode::BAD_REQUEST, "source larger than 64 MiB"),
+        Err(e) => return error(StatusCode::CONFLICT, &format!("source not downloaded/readable: {e}")),
+    };
+    match dns_policy::parse_source(&content, source.format) {
+        Ok(stats) => {
+            audit(&st, &c, "blocklist-validate", &id, "ok", "");
+            ok(json!({"valid": true, "stats": stats}))
+        }
+        Err(e) => error(StatusCode::UNPROCESSABLE_ENTITY, &e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct RefreshRequest {
+    #[serde(default)] force: bool,
+    #[serde(default)] ids: Vec<String>,
+}
+
+/// Download tasks are tracked independently from HTTP lifetime. Retain the newest 128 jobs.
+static REFRESH_JOBS: std::sync::LazyLock<Mutex<BTreeMap<String, Value>>> =
+    std::sync::LazyLock::new(|| Mutex::new(BTreeMap::new()));
+static REFRESH_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn refresh_start(st: &ApiState, c: &Caller, requested: Vec<String>, force: bool) -> Response {
+    let rt = st.server.shared.rt();
+    let lists: Vec<_> = rt.cfg.policy.blocklists.iter().filter(|l| l.enabled && l.url.is_some())
+        .filter(|l| requested.is_empty() || requested.iter().any(|id| id == l.key()))
+        .cloned().collect();
+    if lists.is_empty() { return error(StatusCode::NOT_FOUND, "no enabled remote sources matched"); }
+    if !requested.is_empty() && requested.iter().any(|id| !lists.iter().any(|b| b.key() == id)) {
+        return error(StatusCode::BAD_REQUEST, "unknown or disabled source id");
+    }
+    let job = REFRESH_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string();
+    {
+        let mut jobs = REFRESH_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        if jobs.len() >= 128 { let first = jobs.keys().next().cloned(); if let Some(k) = first { jobs.remove(&k); } }
+        jobs.insert(job.clone(), json!({"status":"running", "items":[], "job_id": job}));
+    }
+    let cfg = rt.cfg.clone();
+    let shared = st.server.shared.clone();
+    let job_copy = job.clone();
+    tokio::spawn(async move {
+        let mut outcomes = Vec::new();
+        for list in lists {
+            outcomes.push(dns_server::blocklists::update_list(&cfg, &list, force).await);
+        }
+        let updated = outcomes.iter().any(|r| r.changed);
+        let reloaded = if updated { dns_server::blocklists::rebuild(&shared).is_ok() } else { true };
+        let success = reloaded && outcomes.iter().all(|o| o.ok);
+        REFRESH_JOBS.lock().unwrap_or_else(|e| e.into_inner()).insert(job_copy.clone(),
+            json!({"status": if success {"completed"} else {"failed"}, "items": outcomes, "reloaded": reloaded, "job_id": job_copy}));
+    });
+    audit(st, c, "blocklist-refresh", &job, "accepted", &format!("{} sources", requested.len()));
+    (StatusCode::ACCEPTED, Json(json!({"job_id": job, "status":"running"}))).into_response()
+}
+
+pub async fn blocklist_refresh(State(st): St, Extension(c): Extension<Caller>, Path(id): Path<String>, body: Option<Json<RefreshRequest>>) -> Response {
+    refresh_start(&st, &c, vec![id], body.map_or(false, |Json(b)| b.force))
+}
+pub async fn blocklist_refresh_all(State(st): St, Extension(c): Extension<Caller>, body: Option<Json<RefreshRequest>>) -> Response {
+    let b = body.map_or_else(RefreshRequest::default, |Json(b)| b);
+    refresh_start(&st, &c, b.ids, b.force)
+}
+pub async fn blocklist_job(Path(job): Path<String>) -> Response {
+    match REFRESH_JOBS.lock().unwrap_or_else(|e| e.into_inner()).get(&job).cloned() {
+        Some(v) => ok(v),
+        None => error(StatusCode::NOT_FOUND, "refresh job no longer available"),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1220,7 +1697,21 @@ pub struct NewRule {
     rule: String,
 }
 
-pub async fn blocklists_add(State(st): St, Extension(c): Extension<Caller>, Json(b): Json<NewRule>) -> Response {
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum BlockCreate {
+    Rule(NewRule),
+    Source(BlocklistConfig),
+}
+
+pub async fn blocklists_add(State(st): St, Extension(c): Extension<Caller>, Json(b): Json<BlockCreate>) -> Response {
+    match b {
+        BlockCreate::Source(list) => blocklist_source_add(State(st), Extension(c), Json(list)).await,
+        BlockCreate::Rule(rule) => block_rule_add(State(st), Extension(c), Json(rule)).await,
+    }
+}
+
+pub async fn block_rule_add(State(st): St, Extension(c): Extension<Caller>, Json(b): Json<NewRule>) -> Response {
     let rule = b.rule.trim().to_string();
     if let Err(r) = valid_rule(&rule) {
         return r;

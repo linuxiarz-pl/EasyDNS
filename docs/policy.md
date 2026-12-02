@@ -1,5 +1,10 @@
 # Policies: block lists, per-subnet rules, RPZ, response rate limiting
 
+### 0.1.9 protection precedence
+
+Protection can be enabled or disabled with `policy.enabled`, `easydns policy enable|disable`, or `POST /api/v1/policies/enable|disable`. For a query reaching the blocklist stage, **global exempt client** wins, then **first matching client policy** (possibly exempt), record-type block rules, **global and AdGuard exceptions/allowlist**, client-selected blocklists, then the configured block action. Hosts and local authoritative zones are evaluated before this blocklist stage; RPZ is a separate earlier stage and is not disabled by `policy.enabled`. Supported block actions: `nxdomain`, `nodata`, `refused`, `null` and `address` (A/AAAA address answers, otherwise NODATA). Client `blocklists` entries are **stable source IDs**; empty means all. See [blocklists.md](blocklists.md) for supported syntax, and [query-logging.md](query-logging.md) for logging and privacy.
+
+
 Order of checks for a query that is resolved (forwarded or recursive; authoritative
 answers from local zones are not filtered):
 

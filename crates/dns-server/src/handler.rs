@@ -56,19 +56,6 @@ pub enum Reply {
 /// Max CNAME hops when a local answer continues into resolution.
 const MAX_CROSS_CNAME: usize = 8;
 
-fn anonymize(ip: IpAddr) -> String {
-    match dns_policy::canonical_ip(ip) {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            format!("{}.{}.{}.0/24", o[0], o[1], o[2])
-        }
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            format!("{:x}:{:x}:{:x}::/48", s[0], s[1], s[2])
-        }
-    }
-}
-
 /// What the slow path learnt about cacheability of its response.
 #[derive(Default)]
 struct CacheSlot {
@@ -142,11 +129,10 @@ impl Ctx<'_> {
         {
             let _ = self.slot.info.set((source, rcs));
         }
-        if self.rt.cfg.logging.query_log {
-            let client = if self.rt.cfg.logging.anonymize_clients { anonymize(self.client.ip()) } else { self.client.ip().to_string() };
+        if self.shared.query_log.is_enabled() {
             let (qn, qt) = req.queries.first().map(|q| (q.name.to_string(), q.query_type.to_string())).unwrap_or_default();
-            tracing::info!(target: "query", client, qname = %qn, qtype = %qt, rcode = rcs, source = source.as_str(),
-                transport = self.transport.as_str(), latency_us = self.start.elapsed().as_micros() as u64, note = note.unwrap_or(""), "query");
+            self.shared.query_log.record(self.client.ip(), &qn, &qt, rcs, source.as_str(),
+                self.transport.as_str(), self.start.elapsed().as_micros() as u64, note);
         }
         self.encode(req, resp)
     }
@@ -160,11 +146,17 @@ pub enum FastPath {
     Miss(Option<RateDecision>),
 }
 
-fn cache_hit(shared: &Shared, raw: &[u8], profile: u64, transport: Transport, start: Instant) -> Option<Vec<u8>> {
+fn cache_hit(shared: &Shared, raw: &[u8], profile: u64, transport: Transport, client: SocketAddr, start: Instant) -> Option<Vec<u8>> {
     let hit = shared.packet_cache.lookup(raw, profile)?;
     let qtype: &'static str = RecordType::from(hit.qtype).into();
     shared.metrics.query(transport.as_str(), qtype);
     shared.metrics.response(hit.rcode, hit.source, start.elapsed());
+    if shared.query_log.is_enabled() {
+        if let Some(q) = crate::fastpath::parse(raw) {
+            shared.query_log.record(client.ip(), &q.qname.to_string(), qtype, hit.rcode, "cache",
+                transport.as_str(), start.elapsed().as_micros() as u64, None);
+        }
+    }
     Some(hit.bytes)
 }
 
@@ -172,7 +164,7 @@ fn cache_hit(shared: &Shared, raw: &[u8], profile: u64, transport: Transport, st
 /// no parsing. Anything else goes to [`handle_with`].
 pub fn udp_fast_path(shared: &Shared, raw: &[u8], client: SocketAddr) -> FastPath {
     let rt = shared.rt();
-    if rt.cfg.logging.query_log || (!shared.packet_cache.enabled() && !rt.cfg.server.authoritative_fast_path) {
+    if !shared.packet_cache.enabled() && !rt.cfg.server.authoritative_fast_path {
         return FastPath::Miss(None);
     }
     let decision = rt.ratelimit.check(client.ip());
@@ -180,7 +172,7 @@ pub fn udp_fast_path(shared: &Shared, raw: &[u8], client: SocketAddr) -> FastPat
         let start = Instant::now();
         let profile = rt.client_profile(client.ip(), false);
         if shared.packet_cache.enabled()
-            && let Some(b) = cache_hit(shared, raw, profile, Transport::Udp, start)
+            && let Some(b) = cache_hit(shared, raw, profile, Transport::Udp, client, start)
         {
             return FastPath::Hit(b);
         }
@@ -193,6 +185,10 @@ pub fn udp_fast_path(shared: &Shared, raw: &[u8], client: SocketAddr) -> FastPat
                 let qtype: &'static str = p.qtype.into();
                 shared.metrics.query(Transport::Udp.as_str(), qtype);
                 shared.metrics.response(rcode, Source::Authoritative.as_str(), start.elapsed());
+                if shared.query_log.is_enabled() {
+                    shared.query_log.record(client.ip(), &p.qname.to_string(), qtype, rcode,
+                        Source::Authoritative.as_str(), "udp", start.elapsed().as_micros() as u64, None);
+                }
                 let meta = crate::packet_cache::StoreMeta {
                     kind: crate::packet_cache::Kind::Authoritative,
                     generation,
@@ -231,7 +227,7 @@ pub async fn handle_with(shared: &Shared, raw: &[u8], client: SocketAddr, transp
     let rt = shared.rt();
     let start = Instant::now();
     let pc = &shared.packet_cache;
-    let use_pc = pc.enabled() && !rt.cfg.logging.query_log;
+    let use_pc = pc.enabled();
     let mut rl = rl;
     let mut profile = 0;
     if use_pc {
@@ -239,7 +235,7 @@ pub async fn handle_with(shared: &Shared, raw: &[u8], client: SocketAddr, transp
         if rl.is_none() {
             let decision = if transport == Transport::Udp { rt.ratelimit.check(client.ip()) } else { RateDecision::Allow };
             if decision == RateDecision::Allow {
-                if let Some(b) = cache_hit(shared, raw, profile, transport, start) {
+                if let Some(b) = cache_hit(shared, raw, profile, transport, client, start) {
                     return Reply::One(b);
                 }
             }
@@ -290,6 +286,10 @@ async fn handle_inner(
             let qtype: &'static str = p.qtype.into();
             shared.metrics.query(transport.as_str(), qtype);
             shared.metrics.response(rcode, Source::Authoritative.as_str(), start.elapsed());
+            if shared.query_log.is_enabled() {
+                shared.query_log.record(client.ip(), &p.qname.to_string(), qtype, rcode,
+                    Source::Authoritative.as_str(), transport.as_str(), start.elapsed().as_micros() as u64, None);
+            }
             let _ = slot.info.set((Source::Authoritative, rcode));
             return Reply::One(bytes);
         }

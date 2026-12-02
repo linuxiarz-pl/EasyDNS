@@ -94,7 +94,7 @@ pub fn parse(raw: &[u8]) -> Option<Parsed> {
 /// Answer `p` from a local zone, or `None` to use the full path. Returns the response and
 /// its RCODE name (for metrics and the packet cache).
 pub fn answer(rt: &Runtime, p: &Parsed, client: IpAddr, udp_limit: Option<usize>) -> Option<(Vec<u8>, &'static str)> {
-    if !rt.cfg.server.authoritative_fast_path || rt.cfg.logging.query_log || (rt.hosts.enabled() && rt.recursion_acl.contains(client)) {
+    if !rt.cfg.server.authoritative_fast_path || (rt.hosts.enabled() && rt.recursion_acl.contains(client)) {
         return None;
     }
     let view = rt.views.classify(client);

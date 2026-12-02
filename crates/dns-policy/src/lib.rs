@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use dns_config::{BlockAction, Config};
+use dns_config::{BlockAction, BlocklistFormat, Config};
 use dns_core::proto::rr::{LowerName, Name, RecordType};
 use ipnet::IpNet;
 
@@ -409,6 +409,7 @@ pub struct BlockMatch {
 
 #[derive(Debug, Clone)]
 struct ListMeta {
+    id: String,
     name: String,
     category: Option<String>,
     /// Query types this list blocks (empty = all).
@@ -443,6 +444,7 @@ pub struct BlockPolicy {
     pub ttl: u32,
     pub exempt: Acl,
     pub log: bool,
+    pub enabled: bool,
 }
 
 impl BlockPolicy {
@@ -457,6 +459,7 @@ impl BlockPolicy {
             ttl: p.block_ttl,
             exempt: Acl(cfg.expand_acl(&p.exempt_clients)?),
             log: p.log_blocked,
+            enabled: p.enabled,
             block_types: parse_types(&p.block_types, "policy.block_types")?,
             ..Default::default()
         };
@@ -470,20 +473,21 @@ impl BlockPolicy {
         for list in enabled {
             let idx = bp.lists.len();
             bp.lists.push(ListMeta {
+                id: list.key().to_string(),
                 name: list.name.clone(),
                 category: list.category.clone(),
                 types: parse_types(&list.types, &format!("blocklist {}", list.name))?,
             });
             let path = match (&list.file, &list.url) {
                 (Some(f), _) => cfg.resolve_path(f),
-                (None, Some(_)) => cfg.data_dir().join("blocklists").join(format!("{}.txt", list.name)),
+                (None, Some(_)) => cfg.data_dir().join("blocklists").join(format!("{}.txt", list.key())),
                 (None, None) => continue,
             };
             if !path.is_file() && list.url.is_some() {
                 tracing::warn!(list = %list.name, "remote blocklist not downloaded yet; run `easydns blocklists update`");
                 continue;
             }
-            bp.load_file(&path, 1 << idx).map_err(|e| format!("blocklist {}: {e}", list.name))?;
+            bp.load_file(&path, 1 << idx, list.format).map_err(|e| format!("blocklist {}: {e}", list.name))?;
         }
         for c in &p.client_policies {
             let mut lists: ListMask = 0;
@@ -491,7 +495,7 @@ impl BlockPolicy {
                 let i = bp
                     .lists
                     .iter()
-                    .position(|l| &l.name == name)
+                    .position(|l| &l.id == name)
                     .ok_or_else(|| format!("client policy {}: unknown block list {name}", c.name))?;
                 lists |= 1 << i;
             }
@@ -507,16 +511,18 @@ impl BlockPolicy {
         Ok(bp)
     }
 
-    fn load_file(&mut self, path: &Path, mask: ListMask) -> Result<(), String> {
+    fn load_file(&mut self, path: &Path, mask: ListMask, format: BlocklistFormat) -> Result<(), String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut bad = 0usize;
-        for line in text.lines() {
-            if self.block.add(line, mask).is_err() {
-                bad += 1;
-            }
+        let parsed = parse_source(&text, format)?;
+        for rule in &parsed.blocked {
+            self.block.add(rule, mask)?;
         }
-        if bad > 0 {
-            tracing::warn!(file = %path.display(), skipped = bad, "ignored invalid blocklist lines");
+        for rule in &parsed.allowed {
+            self.allow.add(rule, mask)?;
+        }
+        if parsed.rejected > 0 || parsed.unsupported > 0 {
+            tracing::warn!(file = %path.display(), rejected = parsed.rejected, unsupported = parsed.unsupported,
+                "some list entries were skipped");
         }
         Ok(())
     }
@@ -526,7 +532,7 @@ impl BlockPolicy {
         let idx = match self.lists.iter().position(|l| l.name == list) {
             Some(i) => i,
             None if self.lists.len() < MAX_LISTS => {
-                self.lists.push(ListMeta { name: list.to_string(), category: None, types: Vec::new() });
+                self.lists.push(ListMeta { id: list.to_string(), name: list.to_string(), category: None, types: Vec::new() });
                 self.lists.len() - 1
             }
             None => return Err(format!("at most {MAX_LISTS} block lists")),
@@ -549,7 +555,7 @@ impl BlockPolicy {
 
     /// Check a query for `client`; `None` = not blocked.
     pub fn check(&self, name: &Name, qtype: RecordType, client: IpAddr) -> Option<BlockMatch> {
-        if self.exempt.contains(client) {
+        if !self.enabled || self.exempt.contains(client) {
             return None;
         }
         let group = self.client_group(client).map(|i| &self.clients[i]);
@@ -583,6 +589,114 @@ impl BlockPolicy {
             action,
         })
     }
+}
+
+/// A bounded, intentionally DNS-only source parser. Browser/cosmetic rules have no DNS meaning.
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct ParsedSource {
+    pub blocked: Vec<String>,
+    pub allowed: Vec<String>,
+    pub parsed: usize,
+    pub rejected: usize,
+    pub unsupported: usize,
+    pub duplicates: usize,
+}
+
+/// Refuse an update when over 10% of candidate lines are invalid. Unsupported browser rules
+/// do not count as candidates; they are reported separately.
+pub fn parse_source(text: &str, format: BlocklistFormat) -> Result<ParsedSource, String> {
+    let mut result = ParsedSource::default();
+    let mut seen = HashSet::new();
+    let detected = if format == BlocklistFormat::Auto {
+        if text.lines().any(|l| l.trim().starts_with("||") || l.trim().starts_with("@@||") || l.contains("##")) {
+            BlocklistFormat::AdguardFilter
+        } else if text.lines().any(|l| l.split_whitespace().next().is_some_and(|s| s.parse::<IpAddr>().is_ok())) {
+            BlocklistFormat::Hosts
+        } else {
+            BlocklistFormat::DomainList
+        }
+    } else { format };
+    if text.trim().is_empty() { return Err("empty list".into()); }
+    if text.trim_start().starts_with("<html") || text.trim_start().starts_with("<!DOCTYPE") || text.contains('\0') {
+        return Err("HTML or binary data is not a DNS list".into());
+    }
+    for line in text.lines() {
+        let original = line.trim();
+        if original.is_empty() || original.starts_with('#') || original.starts_with('!')
+            || (detected == BlocklistFormat::AdguardFilter && original.starts_with('[')) { continue; }
+        // AdGuard cosmetic filters are not DNS rules; detect before stripping # comments.
+        if detected == BlocklistFormat::AdguardFilter && (original.contains("##") || original.contains("#@#")) {
+            result.unsupported += 1;
+            continue;
+        }
+        let line = original.split('#').next().unwrap_or("").trim();
+        if line.is_empty() { continue; }
+        // Auto-detected hosts feeds sometimes contain plain domain names too.
+        // Interpret only single-token non-IP lines as domains; malformed hosts
+        // mappings and mappings to non-sinkhole IPs must still be rejected.
+        let line_format = if format == BlocklistFormat::Auto
+            && detected == BlocklistFormat::Hosts
+            && line.split_whitespace().count() == 1
+            && line.parse::<IpAddr>().is_err()
+        {
+            BlocklistFormat::DomainList
+        } else {
+            detected
+        };
+        let entries: Vec<(bool, String)> = match line_format {
+            BlocklistFormat::Hosts => {
+                let mut parts = line.split_whitespace();
+                let ip = parts.next().unwrap_or("");
+                match ip.parse::<IpAddr>() {
+                    Ok(addr) if matches!(addr, IpAddr::V4(v) if v.is_unspecified() || v.is_loopback()) || matches!(addr, IpAddr::V6(v) if v.is_unspecified() || v.is_loopback()) =>
+                        parts.filter(|x| *x != "localhost" && *x != "localhost.localdomain").map(|x| (false, x.to_string())).collect(),
+                    Ok(_) => { result.rejected += 1; continue; }
+                    Err(_) => { result.rejected += 1; continue; }
+                }
+            }
+            BlocklistFormat::AdguardFilter => {
+                if line.contains("##") || line.contains("#@#") || line.contains('$') || line.starts_with('/') || line.starts_with('|') && !line.starts_with("||") {
+                    result.unsupported += 1;
+                    continue;
+                }
+                let (exception, rule) = match line.strip_prefix("@@||") {
+                    Some(v) => (true, v),
+                    None => match line.strip_prefix("||") { Some(v) => (false, v), None => { result.unsupported += 1; continue; } },
+                };
+                let domain = rule.strip_suffix('^').unwrap_or(rule);
+                vec![(exception, domain.to_string())]
+            }
+            BlocklistFormat::DomainList | BlocklistFormat::Auto => vec![(false, line.to_string())],
+        };
+        for (exception, raw) in entries {
+            // Keep legacy DNS regex rules for explicit domain-list files, not browser filters.
+            if detected == BlocklistFormat::DomainList && raw.starts_with('/') && raw.ends_with('/') && raw.len() > 2 {
+                if !seen.insert((false, raw.clone())) { result.duplicates += 1; continue; }
+                result.parsed += 1;
+                result.blocked.push(raw);
+                continue;
+            }
+            if raw.starts_with('/') || (raw.contains('*') && !raw.starts_with("*.")) {
+                result.unsupported += 1;
+                continue;
+            }
+            let core = raw.strip_prefix("*.").or_else(|| raw.strip_prefix('=')).unwrap_or(&raw);
+            let Ok(ascii) = idna::domain_to_ascii(core.trim_end_matches('.')) else { result.rejected += 1; continue; };
+            if ascii.is_empty() || ascii.len() > 253 || dns_core::names::parse_name(&ascii).is_err() || !ascii.contains('.') {
+                result.rejected += 1;
+                continue;
+            }
+            let norm = format!("{}{}", if raw.starts_with("*.") { "*." } else if raw.starts_with('=') { "=" } else { "" }, ascii.to_ascii_lowercase());
+            if !seen.insert((exception, norm.clone())) { result.duplicates += 1; continue; }
+            result.parsed += 1;
+            if exception { result.allowed.push(norm); } else { result.blocked.push(norm); }
+        }
+    }
+    if result.parsed == 0 { return Err("list has no supported DNS rules".into()); }
+    if result.rejected > 0 && result.rejected * 10 > result.parsed + result.rejected {
+        return Err(format!("rejected {} of {} candidate entries (>10%)", result.rejected, result.parsed + result.rejected));
+    }
+    Ok(result)
 }
 
 /// Names that must never be sent to the Internet (RFC 6761, RFC 6303, RFC 8375, RFC 6762).
@@ -636,6 +750,71 @@ mod tests {
 
     fn n(s: &str) -> Name {
         Name::from_ascii(s).unwrap()
+    }
+
+    #[test]
+    fn domain_list_hosts_and_adguard_supported_subset() {
+        let plain = parse_source("# header\n example.org  # inline\n*.tracker.example\nexample.org\nbücher.example\n", BlocklistFormat::DomainList).unwrap();
+        assert_eq!(plain.parsed, 3);
+        assert_eq!(plain.duplicates, 1);
+        assert!(plain.blocked.contains(&"xn--bcher-kva.example".to_string()));
+        assert!(plain.blocked.contains(&"*.tracker.example".to_string()));
+        let hosts = parse_source("0.0.0.0 ads.example tracker.example\n::1 tracker2.example\n", BlocklistFormat::Hosts).unwrap();
+        assert_eq!(hosts.parsed, 3);
+        assert!(parse_source("192.0.2.4 live.example\n", BlocklistFormat::Hosts).is_err());
+        let ad = parse_source("! title\n||ads.example^\n@@||allowed.ads.example^\nexample.com##.banner\n||ads.example^$script\n", BlocklistFormat::AdguardFilter).unwrap();
+        assert_eq!(ad.parsed, 2);
+        assert_eq!(ad.unsupported, 2);
+        assert_eq!(ad.allowed, vec!["allowed.ads.example"]);
+        assert_eq!(ad.blocked, vec!["ads.example"]);
+        assert!(parse_source("<html>bad</html>", BlocklistFormat::Auto).is_err());
+        assert!(parse_source("garbage entry\nads.example\n", BlocklistFormat::DomainList).is_err());
+        let dup = parse_source("a.example\na.example\n", BlocklistFormat::Auto).unwrap();
+        assert_eq!(dup.duplicates, 1);
+    }
+
+    #[test]
+    fn auto_accepts_mixed_hosts_and_plain_domains_without_weakening_validation() {
+        let mixed = "0.0.0.0 ads.example\nbad.example\n::1 other.example\n0.0.0.0 ads.example\n";
+        let parsed = parse_source(mixed, BlocklistFormat::Auto).unwrap();
+        assert_eq!(parsed.parsed, 3);
+        assert_eq!(parsed.duplicates, 1);
+        assert_eq!(parsed.rejected, 0);
+        assert!(parsed.blocked.contains(&"ads.example".to_string()));
+        assert!(parsed.blocked.contains(&"bad.example".to_string()));
+        assert!(parsed.blocked.contains(&"other.example".to_string()));
+
+        // Explicit hosts format remains strict: a bare domain is not a hosts entry.
+        assert!(parse_source(mixed, BlocklistFormat::Hosts).is_err());
+        // Auto mode must not turn a non-sinkhole hosts mapping into a block rule.
+        assert!(parse_source("0.0.0.0 ads.example\n192.0.2.4 live.example\n", BlocklistFormat::Auto).is_err());
+        // Malformed multi-token lines cannot evade the rejected-entry threshold.
+        assert!(parse_source("0.0.0.0 ads.example\nnot-an-ip other.example\n", BlocklistFormat::Auto).is_err());
+    }
+
+    #[test]
+    fn protection_disable_and_stable_client_source_id() {
+        let dir = std::env::temp_dir().join(format!("edns-source-id-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ads.txt"), "block.example\n").unwrap();
+        let yaml = format!(r#"policy:
+  enabled: true
+  blocklists:
+    - {{ id: stable-ads, name: Renamed display label, file: "{}/ads.txt", format: domain-list }}
+  client_policies:
+    - {{ name: office, clients: ["192.0.2.0/24"], blocklists: [stable-ads] }}
+    - {{ name: exempt, clients: ["198.51.100.0/24"], exempt: true }}
+"#, dir.display());
+        let mut cfg = Config::from_str_any(&yaml, "test").unwrap();
+        let ip: IpAddr = "192.0.2.5".parse().unwrap();
+        let blocked = n("block.example.");
+        let p = BlockPolicy::from_config(&cfg).unwrap();
+        assert_eq!(p.check(&blocked, RecordType::A, ip).unwrap().list, "Renamed display label");
+        assert!(p.check(&blocked, RecordType::A, "198.51.100.1".parse().unwrap()).is_none());
+        cfg.policy.enabled = false;
+        let disabled = BlockPolicy::from_config(&cfg).unwrap();
+        assert!(disabled.check(&blocked, RecordType::A, ip).is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -707,6 +886,7 @@ policy:
     #[test]
     fn allow_overrides_block() {
         let mut p = BlockPolicy::default();
+        p.enabled = true;
         p.add_rule("ads", "ads.example").unwrap();
         p.allow.add("good.ads.example", 1).unwrap();
         let c: IpAddr = "192.0.2.1".parse().unwrap();

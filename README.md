@@ -8,10 +8,14 @@ resolver**, a **Forwarder** and any **Hybrid** combination of them - and comes w
 
 > Migration from BIND: [docs/migration-from-bind.md](docs/migration-from-bind.md) - Feature status and gaps: [docs/spec-gaps.md](docs/spec-gaps.md)
 
-## Project status: 0.1.8
+## Project status: 0.1.9
 
 All DNS roles listed below are implemented. The repository includes unit and loopback
 integration tests for DNS, transfers, DNSSEC and the REST API.
+
+Version **0.1.9** adds stable-ID blocklist source management and client policies, DNS-only domain/hosts/AdGuard-filter parsers, asynchronous refresh jobs, and a dedicated bounded JSONL/text DNS query logger with runtime control, privacy masking, and tail API. The REST API, CLI and EasyDNS Web panel use the same control plane. The DEB/RPM packaging includes logrotate and non-root log permissions. See [blocklists](docs/blocklists.md) and [query logging](docs/query-logging.md).
+
+### Previous release (0.1.8)
 
 Version **0.1.8** retains the 0.1.7 durability and API protections, adds
 reliable operational error reporting for API services, audit logs, blocklists,

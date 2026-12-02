@@ -11,6 +11,7 @@ use dns_metrics::Metrics;
 use dns_policy::{Acl, BlockPolicy, RateLimiter, SuffixSet, Views};
 
 use crate::audit::AuditLog;
+use crate::query_log::QueryLog;
 use crate::router::{RECURSION_NS, Router};
 
 /// Everything derived from one configuration version. Swapped atomically on reload;
@@ -151,6 +152,7 @@ pub struct Shared {
     pub overrides: Overrides,
     pub started: Instant,
     pub audit: AuditLog,
+    pub query_log: QueryLog,
     pub version: &'static str,
     /// Encoded answers for repeated queries (see `packet_cache`).
     pub packet_cache: crate::packet_cache::PacketCache,
@@ -160,10 +162,17 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new(rt: Runtime, cache: Arc<Cache>, metrics: Arc<Metrics>, config_path: Option<PathBuf>, overrides: Overrides) -> Self {
-        let audit = AuditLog::new(Some(rt.cfg.data_dir().join("audit.log")));
+    pub fn new(rt: Runtime, cache: Arc<Cache>, metrics: Arc<Metrics>, config_path: Option<PathBuf>, overrides: Overrides) -> Result<Self, String> {
+        let audit_path = if rt.cfg.logging.audit_path.is_absolute() {
+            rt.cfg.logging.audit_path.clone()
+        } else {
+            rt.cfg.data_dir().join(&rt.cfg.logging.audit_path)
+        };
+        let audit = AuditLog::new(Some(audit_path));
+        let query_log = QueryLog::new(query_config(&rt.cfg), rt.cfg.data_dir())?;
         let packet_cache = crate::packet_cache::PacketCache::new(rt.cfg.cache.answer_entries, rt.cfg.cache.answer_max_age);
-        Self {
+        Ok(Self {
+            query_log,
             alt_svc: std::sync::OnceLock::new(),
             packet_cache,
             metrics,
@@ -174,7 +183,7 @@ impl Shared {
             started: Instant::now(),
             audit,
             version: env!("CARGO_PKG_VERSION"),
-        }
+        })
     }
 
     /// Current runtime snapshot.
@@ -199,4 +208,14 @@ impl Shared {
         // policies, views, ACLs or forwarders may have changed
         self.packet_cache.invalidate();
     }
+}
+
+/// Translate the legacy boolean to the dedicated query logger.
+pub fn query_config(cfg: &Config) -> dns_config::QueryLoggingConfig {
+    let mut q = cfg.logging.query.clone();
+    if cfg.logging.query_log {
+        q.enabled = true;
+        q.anonymize_clients = cfg.logging.anonymize_clients;
+    }
+    q
 }

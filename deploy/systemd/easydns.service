@@ -44,7 +44,7 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
 UMask=0027
-ReadWritePaths=/etc/easydns/data
+ReadWritePaths=/etc/easydns/data /var/log/easydns
 
 [Install]
 WantedBy=multi-user.target

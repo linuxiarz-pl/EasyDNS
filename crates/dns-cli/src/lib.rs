@@ -94,6 +94,16 @@ enum Cmd {
         #[command(subcommand)]
         cmd: BlocklistCmd,
     },
+    /// Global and per-client DNS policy operations via the daemon API
+    Policy {
+        #[command(subcommand)]
+        cmd: PolicyCmd,
+    },
+    /// Query logging operations via the daemon API
+    Logging {
+        #[command(subcommand)]
+        cmd: LoggingCmd,
+    },
     /// Root hints maintenance
     RootHints {
         #[command(subcommand)]
@@ -200,6 +210,77 @@ enum BlocklistCmd {
     },
     /// Show the download state of every list
     Status,
+    /// List source definitions and stats from the running daemon
+    List,
+    /// Show one source
+    Show { id: String },
+    /// Register an HTTPS source or local file (via REST API)
+    Add {
+        #[arg(long)] id: String,
+        #[arg(long)] name: Option<String>,
+        #[arg(long, conflicts_with = "file")] url: Option<String>,
+        #[arg(long, conflicts_with = "url")] file: Option<PathBuf>,
+        #[arg(long, default_value="auto")] format: String,
+        #[arg(long)] interval: Option<String>,
+    },
+    /// Patch one source without exposing stored URL query tokens
+    Set {
+        id: String,
+        #[arg(long)] name: Option<String>,
+        #[arg(long)] url: Option<String>,
+        #[arg(long)] format: Option<String>,
+        #[arg(long)] interval: Option<String>,
+    },
+    Enable { id: String },
+    Disable { id: String },
+    Remove { id: String },
+    Validate { id: String },
+    Stats { id: Option<String> },
+    Refresh {
+        id: Option<String>,
+        #[arg(long, conflicts_with = "id")] all: bool,
+        #[arg(long)] force: bool,
+    },
+    Job { id: String },
+}
+
+#[derive(Subcommand)]
+enum PolicyCmd {
+    Show,
+    Validate,
+    Test {
+        #[arg(long)] name: String,
+        #[arg(long="type", default_value="A")] qtype: String,
+        #[arg(long)] client: std::net::IpAddr,
+    },
+    Enable,
+    Disable,
+    /// Update the global block action (nxdomain/refused/null/address/nodata)
+    Action { action: String },
+    Clients,
+}
+
+#[derive(Subcommand)]
+enum LoggingCmd {
+    Status,
+    Query {
+        #[command(subcommand)] cmd: QueryCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum QueryCmd {
+    Enable,
+    Disable,
+    Stats,
+    Reopen,
+    SetPath { path: PathBuf },
+    SetFormat { format: String },
+    SetAnonymization { enabled: bool },
+    Tail {
+        #[arg(long, default_value_t=50)] limit: usize,
+        #[arg(long)] qname: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1062,6 +1143,9 @@ async fn async_main(cli: Cli) -> ExitCode {
         },
         Cmd::Blocklists { cmd: BlocklistCmd::Update { force } } => download_blocklists(&cli, *force).await,
         Cmd::Blocklists { cmd: BlocklistCmd::Status } => blocklist_status(&cli),
+        Cmd::Blocklists { cmd } => blocklist_api_cmd(&cli, cmd),
+        Cmd::Policy { cmd } => policy_api_cmd(&cli, cmd),
+        Cmd::Logging { cmd } => logging_api_cmd(&cli, cmd),
         Cmd::Backup { cmd } => backup_cmd(&cli, cmd),
         Cmd::RootHints { cmd: RootHintsCmd::Update { url } } => update_root_hints(&cli, url).await,
         Cmd::Dnssec { cmd } => dnssec_cmd(cmd),
@@ -1084,6 +1168,105 @@ async fn async_main(cli: Cli) -> ExitCode {
             ExitCode::SUCCESS
         }
     }
+}
+
+
+fn api_print(cli: &Cli, method: &str, path: &str, body: Option<&Value>) -> ExitCode {
+    match api(cli, method, path, body) {
+        Ok(result) => { show(cli, &result, |v| println!("{}", serde_json::to_string_pretty(v).unwrap_or_default())); ExitCode::SUCCESS }
+        Err(e) => e,
+    }
+}
+
+fn source_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 63 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+fn blocklist_api_cmd(cli: &Cli, cmd: &BlocklistCmd) -> ExitCode {
+    let bad_id = |id: &str| { if source_id(id) { false } else { eprintln!("easydns: invalid source id"); true } };
+    match cmd {
+        BlocklistCmd::List => api_print(cli, "GET", "/blocklists", None),
+        BlocklistCmd::Show { id } if !bad_id(id) => api_print(cli, "GET", &format!("/blocklists/{id}"), None),
+        BlocklistCmd::Add { id, name, url, file, format, interval } => {
+            if bad_id(id) { return ExitCode::from(2); }
+            if url.is_some() == file.is_some() { eprintln!("easydns: use exactly one --url or --file"); return ExitCode::from(2); }
+            let mut payload = serde_json::json!({"id":id,"name":name.as_deref().unwrap_or(id),"format":format});
+            if let Some(url) = url { payload["url"] = serde_json::json!(url); }
+            if let Some(path) = file { payload["file"] = serde_json::json!(path); }
+            if let Some(v) = interval { payload["update_interval"] = serde_json::json!(v); }
+            api_print(cli, "POST", "/blocklists", Some(&payload))
+        }
+        BlocklistCmd::Set { id, name, url, format, interval } => {
+            if bad_id(id) { return ExitCode::from(2); }
+            let mut payload = serde_json::json!({});
+            if let Some(v) = name { payload["name"] = serde_json::json!(v); }
+            if let Some(v) = url { payload["url"] = serde_json::json!(v); payload["file"] = Value::Null; }
+            if let Some(v) = format { payload["format"] = serde_json::json!(v); }
+            if let Some(v) = interval { payload["update_interval"] = serde_json::json!(v); }
+            if payload.as_object().is_some_and(|o| o.is_empty()) { eprintln!("easydns: no fields to update"); return ExitCode::from(2); }
+            api_print(cli, "PATCH", &format!("/blocklists/{id}"), Some(&payload))
+        }
+        BlocklistCmd::Enable { id } if !bad_id(id) => api_print(cli, "POST", &format!("/blocklists/{id}/enable"), None),
+        BlocklistCmd::Disable { id } if !bad_id(id) => api_print(cli, "POST", &format!("/blocklists/{id}/disable"), None),
+        BlocklistCmd::Remove { id } if !bad_id(id) => api_print(cli, "DELETE", &format!("/blocklists/{id}"), None),
+        BlocklistCmd::Validate { id } if !bad_id(id) => api_print(cli, "POST", &format!("/blocklists/{id}/validate"), None),
+        BlocklistCmd::Stats { id: None } => api_print(cli, "GET", "/blocklists", None),
+        BlocklistCmd::Stats { id: Some(id) } if !bad_id(id) => api_print(cli, "GET", &format!("/blocklists/{id}/stats"), None),
+        BlocklistCmd::Refresh { id, all, force } => {
+            if id.as_ref().is_some_and(|id| bad_id(id)) { return ExitCode::from(2); }
+            if id.is_none() && !*all { eprintln!("easydns: specify an id or --all"); return ExitCode::from(2); }
+            let body = serde_json::json!({"force":force});
+            let path = id.as_ref().map(|id| format!("/blocklists/{id}/refresh")).unwrap_or("/blocklists/refresh".into());
+            api_print(cli, "POST", &path, Some(&body))
+        }
+        BlocklistCmd::Job { id } if id.parse::<u64>().is_ok() => api_print(cli, "GET", &format!("/blocklists/jobs/{id}"), None),
+        _ => ExitCode::from(2),
+    }
+}
+
+fn policy_api_cmd(cli: &Cli, cmd: &PolicyCmd) -> ExitCode {
+    match cmd {
+        PolicyCmd::Show => api_print(cli, "GET", "/policies", None),
+        PolicyCmd::Validate => api_print(cli, "GET", "/policies/validate", None),
+        PolicyCmd::Test { name, qtype, client } => api_print(cli, "POST", "/policies/test", Some(&serde_json::json!({"name":name,"type":qtype,"client":client}))),
+        PolicyCmd::Enable => api_print(cli, "POST", "/policies/enable", None),
+        PolicyCmd::Disable => api_print(cli, "POST", "/policies/disable", None),
+        PolicyCmd::Clients => api_print(cli, "GET", "/policies/clients", None),
+        PolicyCmd::Action { action } => api_print(cli, "PUT", "/policies", Some(&serde_json::json!({"block_action":action}))),
+    }
+}
+
+fn logging_api_cmd(cli: &Cli, cmd: &LoggingCmd) -> ExitCode {
+    match cmd {
+        LoggingCmd::Status => api_print(cli, "GET", "/logging", None),
+        LoggingCmd::Query {cmd} => match cmd {
+            QueryCmd::Enable => api_print(cli, "POST", "/logging/query/enable", None),
+            QueryCmd::Disable => api_print(cli, "POST", "/logging/query/disable", None),
+            QueryCmd::Stats => api_print(cli, "GET", "/logging/query/stats", None),
+            QueryCmd::Reopen => api_print(cli, "POST", "/logging/query/reopen", None),
+            QueryCmd::Tail {limit, qname} => {
+                let mut path = format!("/logging/query?limit={}", (*limit).clamp(1,200));
+                if let Some(name) = qname {
+                    // Escape query parameters, not path segments.
+                    let escaped = name.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-.~_".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+                    path.push_str(&format!("&qname={escaped}"));
+                }
+                api_print(cli, "GET", &path, None)
+            },
+            QueryCmd::SetPath {path} => modify_query_config(cli, "path", serde_json::json!(path)),
+            QueryCmd::SetFormat {format} => {
+                if !["jsonl","text"].contains(&format.as_str()) { eprintln!("easydns: format must be jsonl or text"); return ExitCode::from(2); }
+                modify_query_config(cli, "format", serde_json::json!(format))
+            }
+            QueryCmd::SetAnonymization {enabled} => modify_query_config(cli, "anonymize_clients", serde_json::json!(enabled)),
+        },
+    }
+}
+
+fn modify_query_config(cli: &Cli, key: &str, val: Value) -> ExitCode {
+    let config = match api(cli, "GET", "/logging", None) { Ok(v) => v, Err(e) => return e };
+    let Some(mut q) = config.get("query").cloned() else { eprintln!("easydns: logging config not returned by server"); return ExitCode::from(1) };
+    q[key] = val;
+    api_print(cli, "PUT", "/logging", Some(&q))
 }
 
 fn dnssec_cmd(cmd: &DnssecCmd) -> ExitCode {
