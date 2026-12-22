@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.10] - FreeBSD build fix
+
+### Fixed
+
+- Fix building `dns-server` on FreeBSD and other non-Linux targets: `quinn`, `h3`, `h3-quinn`,
+  `http` and `ring` were declared under the Linux-only dependency table in
+  `crates/dns-server/Cargo.toml`, although DoQ, DoH3 and shared code use them on every platform.
+  They are regular dependencies again; only `nix` (batched `recvmmsg`/`sendmmsg`) stays Linux-only.
+
 ## [0.1.9] - DNS protection and managed query logging
 
 - Scope encoded-answer cache invalidation to each server's zones rather than the process-global zone counter. Concurrent servers and integration tests no longer flush each other's packet-cache entries; zone reload and expiration still invalidate their own entries.
