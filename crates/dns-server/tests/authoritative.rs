@@ -513,16 +513,17 @@ async fn fast_path_matches_full_path() {
         "z.zone",
         "$TTL 300\n@ IN SOA ns hm 5 3600 600 86400 60\n@ IN NS ns\n@ IN MX 10 mail\nns IN A 192.0.2.1\nmail IN A 192.0.2.25\nmail IN AAAA 2001:db8::25\n\
          www IN A 192.0.2.80\nwww IN TXT \"hello world\"\n*.w IN A 192.0.2.7\nalias IN CNAME www\nout IN CNAME www.example.net.\n\
-         a.b.c IN A 192.0.2.9\nsub IN NS ns.sub\nns.sub IN A 192.0.2.53\n_sip._tcp IN SRV 0 5 5060 mail\nold IN DNAME www\n",
+         a.b.c IN A 192.0.2.9\nsub IN NS ns.sub\nns.sub IN A 192.0.2.53\n_sip._tcp IN SRV 0 5 5060 mail\nold IN DNAME www\n\
+         mx2 IN MX 5 mail\nmx2 IN MX 7 Mail\nmx2 IN MX 9 www\nmx2 IN MX 20 mail.example.net.\nhinfo IN CAA 0 issue \"ca.example.net\"\n*.w IN MX 1 mail\n",
     );
-    let mk = |fast: bool, signed: bool, tag: &str| {
+    let mk = |fast: bool, denial: &str, tag: &str| {
         format!(
             "server: {{ listen: [\"127.0.0.1:0\"], data_dir: data-{tag}, authoritative_fast_path: {fast} }}\napi: {{ enabled: false }}\nrate_limit: {{ enabled: false }}\ncache: {{ answer_entries: 0 }}\n\
              zones: [ {{ name: example.test, type: primary, file: z.zone{} }} ]\n",
-            if signed { ", dnssec: { keys_dir: keys, denial: nsec3 }" } else { "" }
+            if denial.is_empty() { String::new() } else { format!(", dnssec: {{ keys_dir: keys, denial: {denial} }}") }
         )
     };
-    for signed in [false, true] {
+    for signed in ["", "nsec3", "nsec"] {
         let fast = start(&dir, &mk(true, signed, &format!("f{signed}"))).await;
         let slow = start(&dir, &mk(false, signed, &format!("s{signed}"))).await;
         let names = [
@@ -536,6 +537,15 @@ async fn fast_path_matches_full_path() {
             "alias.example.test.",
             "out.example.test.",
             "host.sub.example.test.",
+            "sub.example.test.",
+            "ns.sub.example.test.",
+            "no.such.name.example.test.",
+            "x.b.c.example.test.",
+            "y.x.w.example.test.",
+            "*.w.example.test.",
+            "w.example.test.",
+            "hinfo.example.test.",
+            "mx2.example.test.",
             "_sip._tcp.example.test.",
             "q.old.example.test.",
         ];
@@ -549,6 +559,8 @@ async fn fast_path_matches_full_path() {
             RecordType::SRV,
             RecordType::DS,
             RecordType::CNAME,
+            RecordType::CAA,
+            RecordType::NSEC3PARAM,
         ];
         let mut compared = 0;
         for name in names {
@@ -578,7 +590,7 @@ async fn fast_path_matches_full_path() {
                 }
             }
         }
-        assert_eq!(compared, 12 * 9 * 3);
+        assert_eq!(compared, 21 * 11 * 3);
         // the fast path was really used
         fast.shutdown().await;
         slow.shutdown().await;

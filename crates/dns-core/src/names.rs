@@ -92,6 +92,42 @@ impl Suffixes {
         s
     }
 
+    /// Read the uncompressed name at the start of `b`; also returns its length there.
+    pub fn from_wire(b: &[u8]) -> Option<(Self, usize)> {
+        let mut s = Self { buf: [0; 256], starts: [0; 128], labels: 0, len: 0 };
+        loop {
+            let l = usize::from(*b.get(s.len)?);
+            if l == 0 {
+                break;
+            }
+            if l > 63 || s.len + 1 + l > 254 {
+                return None;
+            }
+            s.starts[s.labels] = s.len as u8;
+            s.labels += 1;
+            s.len += 1 + l;
+        }
+        s.buf[..s.len].copy_from_slice(&b[..s.len]);
+        s.buf[..s.len].make_ascii_lowercase(); // lengths are below 64 and stay as they are
+        let end = s.len + 1;
+        Some((s, end))
+    }
+
+    /// Number of labels without the root.
+    pub fn labels(&self) -> usize {
+        self.labels
+    }
+
+    /// The name without its first `i` labels; empty (the root) for all of them.
+    pub fn suffix(&self, i: usize) -> &[u8] {
+        &self.buf[self.start(i)..self.len]
+    }
+
+    /// Where label `i` starts; for the number of labels, where the root is.
+    pub fn start(&self, i: usize) -> usize {
+        if i < self.labels { usize::from(self.starts[i]) } else { self.len }
+    }
+
     /// The whole name (empty for the root).
     pub fn full(&self) -> &[u8] {
         &self.buf[..self.len]
@@ -101,6 +137,27 @@ impl Suffixes {
     pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
         self.starts[..self.labels].iter().map(|&i| &self.buf[usize::from(i)..self.len])
     }
+}
+
+impl Clone for Suffixes {
+    fn clone(&self) -> Self {
+        Self { ..*self }
+    }
+}
+
+impl std::fmt::Debug for Suffixes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.full().escape_ascii())
+    }
+}
+
+/// The name of a key made by [`Suffixes`].
+pub fn from_suffix(key: &[u8]) -> Name {
+    use crate::proto::serialize::binary::BinDecodable;
+    let mut b = Vec::with_capacity(key.len() + 1);
+    b.extend_from_slice(key);
+    b.push(0);
+    Name::from_bytes(&b).unwrap_or_else(|_| Name::root())
 }
 
 /// Build the reverse-lookup name for an IP address (in-addr.arpa / ip6.arpa).
@@ -123,6 +180,12 @@ mod tests {
         let long = Name::from_ascii("a.".repeat(127)).unwrap();
         assert_eq!(Suffixes::new(&long).iter().count(), 127);
         assert_eq!(Suffixes::new(&long).full().len(), 254);
+        let (w, n) = Suffixes::from_wire(b"\x01A\x02bC\x07Example\x00rest").unwrap();
+        assert_eq!((w.full(), w.labels(), n), (s.full(), 3, 14));
+        assert_eq!((w.suffix(1), w.suffix(3), w.start(2)), (s.iter().nth(1).unwrap(), &b""[..], 5));
+        assert_eq!(from_suffix(s.full()).to_string(), "a.bc.example.");
+        assert!(Suffixes::from_wire(b"\x01a\xc0\x0c").is_none(), "a pointer");
+        assert!(Suffixes::from_wire(b"\x05ab").is_none(), "cut off");
     }
 
     #[test]

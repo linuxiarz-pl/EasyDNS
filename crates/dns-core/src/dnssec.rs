@@ -408,6 +408,25 @@ pub fn nsec3_hash(name: &Name, salt: &[u8], iterations: u16) -> Option<String> {
     Some(BASE32_DNSSEC.encode(d.as_ref()).to_ascii_lowercase())
 }
 
+/// The same for a lower-cased wire name without its root label (see [`crate::names::Suffixes`]).
+pub fn nsec3_hash_wire(name: &[u8], salt: &[u8], iterations: u16) -> [u8; 20] {
+    let sha1 = &ring::digest::SHA1_FOR_LEGACY_USE_ONLY;
+    let mut c = ring::digest::Context::new(sha1);
+    c.update(name);
+    c.update(&[0]);
+    c.update(salt);
+    let mut d = c.finish();
+    for _ in 0..iterations {
+        let mut c = ring::digest::Context::new(sha1);
+        c.update(d.as_ref());
+        c.update(salt);
+        d = c.finish();
+    }
+    let mut out = [0; 20];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
 /// Check NSEC3 records (already signature-verified). Iterations above 150 are treated as
 /// insecure per RFC 9276.
 pub fn check_nsec3(records: &[Record], qname: &Name, qtype: RecordType, zone: &Name) -> Denial {

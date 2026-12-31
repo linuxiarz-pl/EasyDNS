@@ -16,6 +16,7 @@ thiserror.workspace = true
 ipnet.workspace = true
 data-encoding.workspace = true
 rand.workspace = true
+foldhash.workspace = true
 
 [lints]
 workspace = true

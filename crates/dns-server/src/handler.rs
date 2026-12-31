@@ -239,7 +239,7 @@ pub fn udp_fast_path(shared: &Shared, raw: &[u8], client: SocketAddr) -> FastPat
         if let Some(p) = crate::fastpath::parse(raw) {
             let generation = shared.packet_cache.current_generation();
             let limit = p.edns.map_or(512, |(payload, _)| payload.max(512)).min(rt.cfg.server.max_udp_payload.max(512)) as usize;
-            if let Some((bytes, rcode, zone_queries)) = crate::fastpath::answer(&rt, &p, dns_policy::canonical_ip(client.ip()), Some(limit)) {
+            if let Some((bytes, rcode, zone_queries)) = crate::fastpath::answer(&rt, raw, &p, dns_policy::canonical_ip(client.ip()), Some(limit)) {
                 let qtype: &'static str = p.qtype.into();
                 shared.metrics.query(Transport::Udp.as_str(), qtype);
                 shared.metrics.response(rcode, Source::Authoritative.as_str(), start.elapsed());
@@ -347,7 +347,7 @@ async fn handle_inner(
             let client_max = p.edns.map_or(512, |(payload, _)| payload.max(512));
             client_max.min(rt.cfg.server.max_udp_payload.max(512)) as usize
         });
-        if let Some((bytes, rcode, zone_queries)) = crate::fastpath::answer(&rt, &p, ip, limit) {
+        if let Some((bytes, rcode, zone_queries)) = crate::fastpath::answer(&rt, raw, &p, ip, limit) {
             let _ = slot.zone.set(zone_queries);
             let qtype: &'static str = p.qtype.into();
             shared.metrics.query(transport.as_str(), qtype);

@@ -1,8 +1,12 @@
 //! Immutable zone snapshot and the RFC 1034 section 4.3.2 / RFC 4592 lookup algorithm.
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use dns_core::names::{Suffixes, from_suffix};
 use dns_core::proto::rr::{DNSClass, LowerName, Name, RData, Record, RecordType};
+
+mod wire;
+pub use wire::Sections;
 
 /// A set of records with the same owner, class and type.
 #[derive(Debug, Clone)]
@@ -166,6 +170,53 @@ struct Node {
     rrsets: TypeMap,
 }
 
+impl Node {
+    /// Delegation (or the apex, which callers exclude).
+    fn is_cut(&self) -> bool {
+        self.rrsets.get(&RecordType::NS).is_some_and(Packed::has_records)
+    }
+}
+
+/// Keys of the maps of a zone: lower-cased wire names without the root label. They take less
+/// memory than `Name`s, and the parts of a query name can be looked up as they are.
+type Key = Box<[u8]>;
+type FastHash = foldhash::fast::RandomState;
+
+fn key(name: &LowerName) -> Key {
+    Suffixes::new(name).full().into()
+}
+
+/// The nodes of a zone by name.
+#[derive(Debug, Clone, Default)]
+struct NodeMap(HashMap<Key, Node, FastHash>);
+
+impl NodeMap {
+    fn get_wire(&self, name: &[u8]) -> Option<&Node> {
+        self.0.get(name)
+    }
+    fn get(&self, name: &LowerName) -> Option<&Node> {
+        self.0.get(Suffixes::new(name).full())
+    }
+    fn get_mut(&mut self, name: &LowerName) -> Option<&mut Node> {
+        self.0.get_mut(Suffixes::new(name).full())
+    }
+    fn contains_key(&self, name: &LowerName) -> bool {
+        self.get(name).is_some()
+    }
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn iter(&self) -> impl Iterator<Item = (LowerName, &Node)> {
+        self.0.iter().map(|(k, n)| (LowerName::new(&from_suffix(k)), n))
+    }
+    fn keys(&self) -> impl Iterator<Item = LowerName> {
+        self.0.keys().map(|k| LowerName::new(&from_suffix(k)))
+    }
+    fn values(&self) -> impl Iterator<Item = &Node> {
+        self.0.values()
+    }
+}
+
 /// Errors that make a zone unloadable.
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub enum ZoneError {
@@ -202,9 +253,10 @@ pub enum ZoneError {
 pub struct Zone {
     origin: Name,
     origin_lower: LowerName,
-    nodes: HashMap<LowerName, Node>,
+    origin_wire: Suffixes,
+    nodes: NodeMap,
     /// Empty non-terminals (names that exist only because something exists below them).
-    ents: HashSet<LowerName>,
+    ents: HashSet<Key, FastHash>,
     soa: Record,
     count: usize,
     /// Owners of NSEC records (canonical order) - non-empty for NSEC-signed zones.
@@ -217,12 +269,65 @@ pub struct Zone {
     has_aname: bool,
 }
 
-/// NSEC3 owners by hash label (base32hex sorts like the raw hash).
+/// The NSEC3 chain: the hashes of all owner names, sorted.
 #[derive(Debug, Clone)]
 struct Nsec3Index {
     salt: Vec<u8>,
     iterations: u16,
-    owners: BTreeMap<String, LowerName>,
+    owners: Box<[[u8; 20]]>,
+    /// Hashes of the zone name and of the wildcard below it, needed by most denials.
+    apex: [u8; 20],
+    apex_wildcard: [u8; 20],
+}
+
+/// Base32hex label of an NSEC3 owner.
+fn hash_label(hash: &[u8; 20], out: &mut [u8; 32]) {
+    data_encoding::BASE32_DNSSEC.encode_mut(hash, out);
+}
+
+impl Nsec3Index {
+    fn hash(&self, name: &[u8]) -> [u8; 20] {
+        dns_core::dnssec::nsec3_hash_wire(name, &self.salt, self.iterations)
+    }
+
+    /// Index of the first owner that is not below `h`. Hashes are spread evenly, so the search
+    /// starts where `h` should be and is done after a few steps also in a large zone.
+    fn lower_bound(&self, h: &[u8; 20]) -> usize {
+        let n = self.owners.len();
+        let top = u64::from_be_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]);
+        let guess = ((u128::from(top) * n as u128) >> 64) as usize;
+        let (mut lo, mut hi, mut step) = (guess, guess, 8);
+        while lo > 0 && self.owners[lo - 1] >= *h {
+            hi = lo;
+            lo = lo.saturating_sub(step);
+            step *= 4;
+        }
+        step = 8;
+        while hi < n && self.owners[hi] < *h {
+            lo = hi;
+            hi = (hi + step).min(n);
+            step *= 4;
+        }
+        lo + self.owners[lo..hi].partition_point(|o| o < h)
+    }
+
+    fn exact_hash(&self, h: &[u8; 20]) -> Option<usize> {
+        let i = self.lower_bound(h);
+        (self.owners.get(i) == Some(h)).then_some(i)
+    }
+
+    /// The owner before `h`; the last one when `h` comes before all.
+    fn before(&self, h: &[u8; 20]) -> usize {
+        self.lower_bound(h).checked_sub(1).unwrap_or(self.owners.len() - 1)
+    }
+
+    fn exact(&self, name: &[u8]) -> Option<usize> {
+        self.exact_hash(&self.hash(name))
+    }
+
+    fn covering(&self, name: &[u8]) -> Option<usize> {
+        Some(self.before(&self.hash(name)))
+    }
 }
 
 /// Result of a lookup within one zone.
@@ -282,7 +387,7 @@ impl Zone {
         b.finish().map_err(|e| e.to_string())
     }
 
-    fn nsec3_index(nodes: &HashMap<LowerName, Node>, origin: &LowerName) -> Option<Nsec3Index> {
+    fn nsec3_index(nodes: &NodeMap, origin: &LowerName) -> Option<Nsec3Index> {
         use dns_core::proto::dnssec::rdata::DNSSECRData;
         let param =
             nodes.get(origin)?.rrsets.get(&RecordType::NSEC3PARAM)?.records(&Name::from(origin)).into_iter().find_map(|r| {
@@ -291,19 +396,33 @@ impl Zone {
                     _ => None,
                 }
             })?;
-        let mut owners = BTreeMap::new();
-        for (k, n) in nodes {
+        let mut owners = Vec::new();
+        for (k, n) in &nodes.0 {
             let Some(set) = n.rrsets.get(&RecordType::NSEC3) else { continue };
             let ok = set.records(&Name::root()).iter().any(|r| match &r.data {
                 RData::DNSSEC(DNSSECRData::NSEC3(x)) => x.salt() == param.0.as_slice() && x.iterations() == param.1,
                 _ => false,
             });
             if ok {
-                let label = Name::from(k).iter().next().map(|l| String::from_utf8_lossy(l).to_ascii_lowercase()).unwrap_or_default();
-                owners.insert(label, k.clone());
+                // owners are `<hash>.<zone>`; anything else is no part of the chain
+                let hash = k.get(1..33).filter(|_| k[0] == 32 && k.len() == 33 + Suffixes::new(origin).full().len());
+                let mut h = [0; 24];
+                if let Some(20) = hash.and_then(|l| data_encoding::BASE32_DNSSEC.decode_mut(l, &mut h[..20]).ok()) {
+                    let mut o = [0; 20];
+                    o.copy_from_slice(&h[..20]);
+                    owners.push(o);
+                }
             }
         }
-        (!owners.is_empty()).then_some(Nsec3Index { salt: param.0, iterations: param.1, owners })
+        owners.sort_unstable();
+        if owners.is_empty() {
+            return None;
+        }
+        let mut idx = Nsec3Index { salt: param.0, iterations: param.1, owners: owners.into(), apex: [0; 20], apex_wildcard: [0; 20] };
+        let origin = key(origin);
+        idx.apex = idx.hash(&origin);
+        idx.apex_wildcard = idx.hash(&[b"\x01*", &origin[..]].concat());
+        Some(idx)
     }
 
     pub fn origin(&self) -> &Name {
@@ -345,9 +464,9 @@ impl Zone {
     pub fn all_records(&self) -> Vec<Record> {
         let mut out = Vec::with_capacity(self.count);
         out.push(self.soa.clone());
-        let mut keys: Vec<&LowerName> = self.nodes.keys().collect();
+        let mut keys: Vec<LowerName> = self.nodes.keys().collect();
         keys.sort();
-        for k in keys {
+        for k in &keys {
             if let Some(node) = self.nodes.get(k) {
                 let mut types: Vec<&RecordType> = node.rrsets.keys().collect();
                 types.sort_by_key(|t| u16::from(**t));
@@ -366,7 +485,7 @@ impl Zone {
     /// Visit every record (RRSIGs included, SOA once), one RRset decoded at a time - for
     /// scans of large zones that must not build a list of all records.
     pub fn for_each_record(&self, mut f: impl FnMut(Record)) {
-        for (k, node) in &self.nodes {
+        for (k, node) in self.nodes.iter() {
             let owner = Name::from(k);
             for set in node.rrsets.values() {
                 set.records(&owner).into_iter().for_each(&mut f);
@@ -408,22 +527,24 @@ impl Zone {
         self.nsec3.is_some()
     }
 
-    fn n3_hash(idx: &Nsec3Index, name: &Name) -> String {
-        dns_core::dnssec::nsec3_hash(name, &idx.salt, idx.iterations).unwrap_or_default()
+    /// NSEC3 (+RRSIG) at position `i` of the chain.
+    fn n3_at(&self, idx: &Nsec3Index, i: usize) -> Vec<Record> {
+        let mut label = [0; 32];
+        hash_label(&idx.owners[i], &mut label);
+        let owner = Name::from_labels([&label[..]]).and_then(|l| l.append_domain(&self.origin));
+        owner.map(|o| self.with_sigs(&LowerName::new(&o), RecordType::NSEC3)).unwrap_or_default()
     }
 
     /// NSEC3 (+RRSIG) whose owner hash equals the hash of `name`.
     fn n3_match(&self, name: &Name) -> Vec<Record> {
         let Some(idx) = &self.nsec3 else { return Vec::new() };
-        idx.owners.get(&Self::n3_hash(idx, name)).map(|o| self.with_sigs(o, RecordType::NSEC3)).unwrap_or_default()
+        idx.exact(Suffixes::new(name).full()).map(|i| self.n3_at(idx, i)).unwrap_or_default()
     }
 
     /// NSEC3 (+RRSIG) covering the hash of `name` (strict predecessor, wrapping).
     fn n3_cover(&self, name: &Name) -> Vec<Record> {
         let Some(idx) = &self.nsec3 else { return Vec::new() };
-        let h = Self::n3_hash(idx, name);
-        let owner = idx.owners.range(..h).next_back().or_else(|| idx.owners.iter().next_back());
-        owner.map(|(_, o)| self.with_sigs(o, RecordType::NSEC3)).unwrap_or_default()
+        idx.covering(Suffixes::new(name).full()).map(|i| self.n3_at(idx, i)).unwrap_or_default()
     }
 
     /// Closest (provable) encloser proof for `name`: NSEC3 matching the closest ancestor
@@ -569,7 +690,7 @@ impl Zone {
     pub fn records_of_type(&self, rtype: RecordType) -> Vec<Record> {
         self.nodes
             .iter()
-            .filter_map(|(k, n)| n.rrsets.get(&rtype).map(|s| s.records(&Name::from(k))))
+            .filter_map(|(k, n)| n.rrsets.get(&rtype).map(|s| s.records(&Name::from(&k))))
             .flatten()
             .collect()
     }
@@ -585,7 +706,7 @@ impl Zone {
 
     /// Does the name exist (including empty non-terminals)?
     pub fn name_exists(&self, name: &LowerName) -> bool {
-        self.nodes.contains_key(name) || self.ents.contains(name)
+        self.nodes.contains_key(name) || self.ents.contains(Suffixes::new(name).full())
     }
 
     /// Actual RR types at a name; used by RFC 2136 ANY/ANY deletes so that
@@ -712,7 +833,7 @@ impl Zone {
             }
             let (node, synth_owner) = if let Some(n) = self.nodes.get(&lq) {
                 (Some(n), None)
-            } else if self.ents.contains(&lq) {
+            } else if self.ents.contains(Suffixes::new(&lq).full()) {
                 // empty non-terminal
                 if proofs {
                     authority.extend(self.deny_ent(&current));
@@ -812,14 +933,14 @@ impl Zone {
             p.records(owner).into_iter().chain(p.rrsigs(owner)).filter(|r| r.record_type() != RecordType::SOA).collect()
         };
         let (mut removed, mut added) = (Vec::new(), Vec::new());
-        for (name, node) in &self.nodes {
-            let other = new.nodes.get(name);
+        for (name, node) in &self.nodes.0 {
+            let other = new.nodes.get_wire(name);
             for p in node.rrsets.values() {
                 let q = other.and_then(|n| n.rrsets.get(&p.rtype));
                 if q.is_some_and(|q| q.data == p.data && q.sigs == p.sigs) {
                     continue;
                 }
-                let owner = Name::from(name);
+                let owner = from_suffix(name);
                 let old = all(p, &owner);
                 let cur = q.map(|q| all(q, &owner)).unwrap_or_default();
                 let (ok, nk): (HashSet<_>, HashSet<_>) = (old.iter().map(key).collect(), cur.iter().map(key).collect());
@@ -827,11 +948,11 @@ impl Zone {
                 added.extend(cur.into_iter().filter(|r| !ok.contains(&key(r))));
             }
         }
-        for (name, node) in &new.nodes {
-            let other = self.nodes.get(name);
+        for (name, node) in &new.nodes.0 {
+            let other = self.nodes.get_wire(name);
             for q in node.rrsets.values() {
                 if other.and_then(|n| n.rrsets.get(&q.rtype)).is_none() {
-                    added.extend(all(q, &Name::from(name)));
+                    added.extend(all(q, &from_suffix(name)));
                 }
             }
         }
@@ -841,8 +962,8 @@ impl Zone {
     /// Do both zones hold the same data (SOA serial and signatures included)?
     pub fn same_data(&self, other: &Zone) -> bool {
         self.nodes.len() == other.nodes.len()
-            && self.nodes.iter().all(|(k, n)| {
-                other.nodes.get(k).is_some_and(|m| {
+            && self.nodes.0.iter().all(|(k, n)| {
+                other.nodes.get_wire(k).is_some_and(|m| {
                     n.rrsets.0.len() == m.rrsets.0.len()
                         && n.rrsets.values().all(|p| m.rrsets.get(&p.rtype).is_some_and(|q| q.data == p.data && q.sigs == p.sigs))
                 })
@@ -898,7 +1019,7 @@ pub struct ZoneBuilder {
     origin: Name,
     origin_lower: LowerName,
     limit: usize,
-    build: HashMap<LowerName, Vec<(RecordType, BuildSet)>>,
+    build: HashMap<Key, Vec<(RecordType, BuildSet)>, FastHash>,
     soa: Option<Record>,
     count: usize,
     /// RDATA of large RRsets only (duplicate check without quadratic scans)
@@ -915,7 +1036,7 @@ impl ZoneBuilder {
             origin,
             origin_lower,
             limit,
-            build: HashMap::new(),
+            build: HashMap::default(),
             soa: None,
             count: 0,
             big: HashMap::new(),
@@ -960,7 +1081,7 @@ impl ZoneBuilder {
             return Err(ZoneError::BadClass("RDATA".into(), r.name.to_string()));
         }
         let is_sig = rtype == RecordType::RRSIG;
-        let node = self.build.entry(lname.clone()).or_default();
+        let node = self.build.entry(key(&lname)).or_default();
         let set = match node.iter().position(|(t, _)| *t == set_type) {
             Some(i) => &mut node[i].1,
             None => {
@@ -993,58 +1114,60 @@ impl ZoneBuilder {
     pub fn finish(self) -> Result<Zone, ZoneError> {
         let soa = self.soa.ok_or(ZoneError::NoSoa)?;
         let (origin, origin_lower, count) = (self.origin, self.origin_lower, self.count);
-        let mut nodes: HashMap<LowerName, Node> = HashMap::with_capacity(self.build.len());
+        let mut nodes = NodeMap(HashMap::with_capacity_and_hasher(self.build.len(), FastHash::default()));
         for (name, sets) in self.build {
             let mut v: Vec<Packed> = sets.into_iter().map(|(t, b)| b.finish(t)).collect();
             v.shrink_to_fit();
-            nodes.insert(name, Node { rrsets: TypeMap(v.into_boxed_slice()) });
+            nodes.0.insert(name, Node { rrsets: TypeMap(v.into_boxed_slice()) });
         }
         let apex = nodes.get(&origin_lower);
         if apex.and_then(|n| n.rrsets.get(&RecordType::NS)).is_none_or(|s| !s.has_records()) {
             return Err(ZoneError::NoApexNs);
         }
-        for (name, node) in &nodes {
+        let apex = key(&origin_lower);
+        for (name, node) in &nodes.0 {
             if let Some(c) = node.rrsets.get(&RecordType::CNAME).filter(|c| c.has_records()) {
                 if c.len() > 1 {
-                    return Err(ZoneError::MultipleCname(name.to_string()));
+                    return Err(ZoneError::MultipleCname(from_suffix(name).to_string()));
                 }
-                if *name == origin_lower {
+                if *name == apex {
                     return Err(ZoneError::CnameAtApex);
                 }
                 if node.rrsets.iter().any(|(t, s)| *t != RecordType::CNAME && !is_meta(*t) && s.has_records()) {
-                    return Err(ZoneError::CnameConflict(name.to_string()));
+                    return Err(ZoneError::CnameConflict(from_suffix(name).to_string()));
                 }
             }
         }
-        nodes.shrink_to_fit();
-        let mut ents = HashSet::new();
-        for n in nodes.keys() {
-            let mut cur: Name = Name::from(n).base_name();
-            while cur.num_labels() > origin.num_labels() {
-                let l = LowerName::new(&cur);
-                if nodes.contains_key(&l) || !ents.insert(l) {
-                    break; // the rest of the chain is known
+        nodes.0.shrink_to_fit();
+        let mut ents: HashSet<Key, FastHash> = HashSet::default();
+        for name in nodes.0.keys() {
+            let mut rest = &name[..];
+            while let Some(&l) = rest.first() {
+                rest = &rest[1 + usize::from(l)..];
+                // the zone name itself exists; once a parent is known, those above it are too
+                if rest.len() <= apex.len() || nodes.0.contains_key(rest) || !ents.insert(rest.into()) {
+                    break;
                 }
-                cur = cur.base_name();
             }
         }
         let nsec_names = nodes
             .iter()
             .filter(|(_, n)| n.rrsets.get(&RecordType::NSEC).is_some_and(|s| s.has_records()))
-            .map(|(k, _)| Name::from(k).to_lowercase())
+            .map(|(k, _)| Name::from(&k).to_lowercase())
             .collect();
         let nsec3 = Zone::nsec3_index(&nodes, &origin_lower);
         let (mut has_dname, mut has_aname) = (false, false);
-        for (name, node) in &nodes {
+        for (name, node) in &nodes.0 {
             has_aname |= node.rrsets.get(&RecordType::ANAME).is_some_and(|s| s.has_records());
             if let Some(d) = node.rrsets.get(&RecordType::DNAME).filter(|s| s.has_records()) {
                 if d.len() > 1 || node.rrsets.get(&RecordType::CNAME).is_some_and(|c| c.has_records()) {
-                    return Err(ZoneError::BadDname(name.to_string()));
+                    return Err(ZoneError::BadDname(from_suffix(name).to_string()));
                 }
                 has_dname = true;
             }
         }
-        Ok(Zone { origin, origin_lower, nodes, ents, soa, count, nsec_names, nsec3, has_dname, has_aname })
+        let origin_wire = Suffixes::new(&origin_lower);
+        Ok(Zone { origin, origin_lower, origin_wire, nodes, ents, soa, count, nsec_names, nsec3, has_dname, has_aname })
     }
 }
 
@@ -1054,9 +1177,9 @@ pub type ZoneRef = Arc<Zone>;
 /// Non-fatal zone quality findings (named-checkzone style).
 pub fn lint(zone: &Zone) -> Vec<String> {
     let mut w = Vec::new();
-    for (name, node) in &zone.nodes {
+    for (name, node) in zone.nodes.iter() {
         for set in node.rrsets.values() {
-            for r in &set.records(&Name::from(name)) {
+            for r in &set.records(&Name::from(&name)) {
                 if r.ttl == 0 && r.record_type() != RecordType::SOA {
                     w.push(format!("{} {}: TTL is 0", r.name, r.record_type()));
                 }

@@ -1,5 +1,5 @@
 //! The set of zones served by this node, with atomic snapshot swaps.
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use dns_config::{Config, ZoneConfig, ZoneType};
+use dns_core::names::Suffixes;
 use dns_core::proto::rr::{LowerName, Name, RData, Record};
 use dns_core::tsig::{KeyRing, TsigKey, now};
 use ipnet::IpNet;
@@ -975,6 +976,8 @@ impl ZoneEntry {
 #[derive(Debug, Default)]
 pub struct ZoneStore {
     zones: Vec<Arc<ZoneEntry>>,
+    /// Positions in `zones` by name (one name can have a zone per view).
+    by_name: HashMap<Box<[u8]>, Vec<usize>, foldhash::fast::RandomState>,
     /// One generation per running server, preserved across configuration reloads.
     generation: Arc<AtomicU64>,
 }
@@ -1032,7 +1035,11 @@ impl ZoneStore {
                 }
             }
         }
-        Ok((Self { zones, generation }, fresh, reload_errors))
+        let mut by_name: HashMap<Box<[u8]>, Vec<usize>, _> = HashMap::default();
+        for (i, z) in zones.iter().enumerate() {
+            by_name.entry(Suffixes::new(&z.lname).full().into()).or_default().push(i);
+        }
+        Ok((Self { zones, by_name, generation }, fresh, reload_errors))
     }
 
     /// Generation counter of this server's zones, suitable for an encoded-answer cache.
@@ -1043,7 +1050,21 @@ impl ZoneStore {
 
     /// Longest-match zone for `qname` visible in `view`.
     pub fn find(&self, qname: &LowerName, view: Option<&str>) -> Option<Arc<ZoneEntry>> {
-        self.zones.iter().filter(|z| z.visible_in(view) && z.lname.zone_of(qname)).max_by_key(|z| z.lname.num_labels()).cloned()
+        self.find_wire(&Suffixes::new(qname), 0, view).cloned()
+    }
+
+    /// The same for `qname` without its first `skip` labels.
+    fn find_wire(&self, qname: &Suffixes, skip: usize, view: Option<&str>) -> Option<&Arc<ZoneEntry>> {
+        (skip..=qname.labels()).find_map(|i| self.by_name.get(qname.suffix(i))?.iter().rev().map(|&z| &self.zones[z]).find(|z| z.visible_in(view)))
+    }
+
+    /// [`ZoneStore::find_for`] without copies of names and handles.
+    pub fn find_for_wire(&self, qname: &Suffixes, qtype: dns_core::proto::rr::RecordType, view: Option<&str>) -> Option<&Arc<ZoneEntry>> {
+        let z = self.find_wire(qname, 0, view)?;
+        if qtype == dns_core::proto::rr::RecordType::DS && qname.labels() > 0 && usize::from(z.lname.num_labels()) == qname.labels() {
+            return self.find_wire(qname, 1, view).or(Some(z));
+        }
+        Some(z)
     }
 
     /// The zone that answers `qname`/`qtype`: DS records belong to the parent side of a
