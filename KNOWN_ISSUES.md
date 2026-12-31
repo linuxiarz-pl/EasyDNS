@@ -19,7 +19,8 @@ Items that are **not** implemented are listed explicitly; none of them is faked 
 
 ## Limitations
 
-- A forwarded question that is not in the cache costs about 11 % more CPU time than in Unbound (18 % less than in BIND); see
+- A forwarded question that is not in the cache costs up to 11 % more CPU time than in Unbound without PGO and
+  about the same with it; see
   [docs/performance.md](docs/performance.md#measured-easydns-0116-vs-eight-other-dns-servers).
 - ANAME targets are looked up by the server, so a CDN that answers by location sees the server and
   not the visitor. Targets with addresses that change at every query make a new zone version each time.

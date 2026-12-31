@@ -2,16 +2,48 @@
 
 ## Measured: EasyDNS 0.1.16 vs eight other DNS servers
 
-`scripts/bench-typical.py`, 2026-12-31. EasyDNS is `cargo build --release` **without** profile-guided optimization (PGO);
-the packages have it. The others are the packages of Arch Linux / CachyOS: BIND 9.20.31, NSD 4.15.4, Knot DNS 3.6.3,
+`scripts/bench-typical.py`, 2026-12-31. EasyDNS is `cargo build --release`, with and
+without profile-guided optimization (PGO). The others are the packages of Arch Linux / CachyOS: BIND 9.20.31, NSD 4.15.4, Knot DNS 3.6.3,
 PowerDNS Authoritative 5.1.8, PowerDNS Recursor 5.4.9, Unbound 1.26.3, dnsmasq 2.93 and AdGuard Home 1.0.3.
 Desktop with an Intel Core Ultra 5 225U; every server had the same single performance core, five query
-generators ran on other cores, all over loopback. Medians of three runs of 3 seconds, servers taking turns.
+generators ran on other cores, all over loopback. The servers took turns.
 The response codes were the same for all servers; the sizes of the answers differ by a few bytes.
 
-Thousands of queries per second, more is better. The best result of a line, and those within 3 % of it, are bold.
+### Build with PGO
+
+The packages are built with profile-guided optimization. This is a local build of the same source with it (rustc 1.100.1),
+measured together with the closest servers. Medians of six runs of 3 seconds, thousands of queries per
+second; the CPU time per query is in brackets. The best result of a line, and those within 3 % of it, are bold.
+
+| Work | EasyDNS, PGO | EasyDNS, no PGO | NSD | Knot DNS | BIND |
+|---|---:|---:|---:|---:|---:|
+| 10 000 names | **555** (1.29 us) | **555** (1.35 us) | 537 (1.36 us) | 488 (1.58 us) | 289 (2.97 us) |
+| The same signed | **505** (1.52 us) | 488 (1.58 us) | **494** (1.51 us) | 420 (1.87 us) | 222 (3.97 us) |
+| 1 000 000 names | **480** (1.64 us) | **479** (1.64 us) | 428 (1.89 us) | 369 (2.21 us) | 229 (3.83 us) |
+| 300 000 names signed | **417** (1.89 us) | **422** (1.94 us) | 368 (2.22 us) | 322 (2.56 us) | 194 (4.71 us) |
+| 1000 small zones | **566** (1.32 us) | 526 (1.37 us) | **561** (1.32 us) | 451 (1.59 us) | 239 (3.30 us) |
+| Names that do not exist | **535** (1.34 us) | **529** (1.43 us) | 507 (1.47 us) | 462 (1.69 us) | 271 (3.23 us) |
+
+| Work | EasyDNS, PGO | EasyDNS, no PGO | Unbound | BIND | PowerDNS Recursor | dnsmasq |
+|---|---:|---:|---:|---:|---:|---:|
+| Warm cache | **524** (1.44 us) | 487 (1.48 us) | 439 (1.77 us) | 270 (3.21 us) | 341 (2.03 us) | 248 (2.97 us) |
+| Block list, 20 % blocked | **506** (1.53 us) | 485 (1.60 us) | 393 (2.03 us) | 230 (3.85 us) | 371 (2.17 us) | 257 (3.31 us) |
+| Cache miss | **66** (12.6 us) | 63 (13.3 us) | **65** (12.5 us) | 59 (15.4 us) | 31 (29.8 us) | 50 (16.9 us) |
+
+* With PGO no server was ahead of EasyDNS by more than the spread of the runs in any of the nine kinds of work. Equal
+  within that spread: NSD with small zones, signed or not, and with names that do not exist, and Unbound at cache misses.
+* PGO saves up to 7 % of the CPU time per query and nothing that can be measured with a million names.
+* The profile came from the same kinds of work as the measurement, only shorter, which favours this build a little.
+  The profile of the packages is made elsewhere, so their results can differ.
+* PowerDNS Recursor and dnsmasq had three runs. Other programs on the desktop disturbed several of the first three rounds
+  for all servers; no run was left out.
+
+The tables below are an earlier session of three runs with all nine servers and EasyDNS without PGO. Compare
+results only within one session.
 
 ### Own zones (authoritative)
+
+Thousands of queries per second; the best result of a line, and those within 3 % of it, are bold.
 
 | Work | EasyDNS | NSD | Knot DNS | PowerDNS | BIND |
 |---|---:|---:|---:|---:|---:|
@@ -68,6 +100,8 @@ PowerDNS Recursor lost no query; the others dropped 0.1-0.9 % (AdGuard Home up t
 kept a shorter queue.
 
 ### How to read it
+
+These points are about the session with all nine servers, without PGO.
 
 * **Against BIND**, EasyDNS answers 1.8 to 2.2 times as many queries from own zones and from the cache, and 1.2 times as
   many at cache misses.

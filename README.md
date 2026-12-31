@@ -15,9 +15,9 @@ resolver**, a **Forwarder** and any **Hybrid** combination of them - and comes w
 All DNS roles listed below are implemented. The repository includes unit and loopback
 integration tests for DNS, transfers, DNSSEC and the REST API.
 
-Version **0.1.16** makes zones, the resolver and block lists faster. On one core it answers 558 000 queries/s from
-an own zone (NSD 564 000, Knot DNS 471 000, PowerDNS 361 000, BIND 289 000) and 498 000 from the resolver cache (Unbound 443 000,
-BIND 269 000, AdGuard Home 44 000). All results, also those where others are ahead, are in
+Version **0.1.16** makes zones, the resolver and block lists faster. On one core it answers 555 000 queries/s from
+an own zone (NSD 537 000, Knot DNS 488 000, BIND 289 000) and 524 000 from the resolver cache (Unbound 439 000,
+BIND 270 000), built with PGO. All results, also those where others are ahead, are in
 [docs/performance.md](docs/performance.md#measured-easydns-0116-vs-eight-other-dns-servers).
 
 Version **0.1.15** adds an automatic change of the DNSSEC algorithm, exceptions from DNSSEC validation
