@@ -35,12 +35,12 @@ pub(crate) fn audit(st: &ApiState, c: &Caller, action: &str, target: &str, resul
 }
 
 pub(crate) fn record_id(r: &Record) -> String {
-    let s = format!("{}|{}|{}", r.name.to_lowercase(), r.record_type(), r.data);
+    let s = format!("{}|{}|{}", r.name.to_lowercase(), r.record_type(), dns_core::zonefile::rdata_text(r));
     crate::hash_token(&s)[..16].to_string()
 }
 
 pub(crate) fn record_json(r: &Record) -> Value {
-    json!({ "id": record_id(r), "name": r.name.to_string(), "type": r.record_type().to_string(), "ttl": r.ttl, "data": r.data.to_string() })
+    json!({ "id": record_id(r), "name": r.name.to_string(), "type": r.record_type().to_string(), "ttl": r.ttl, "data": dns_core::zonefile::rdata_text(r) })
 }
 
 pub(crate) fn etag(serial: u32) -> String {
@@ -694,6 +694,33 @@ fn default_ttl() -> u32 {
     3600
 }
 
+/// TXT data as in a zone file. Text without any quotes is one string, spaces included:
+/// `v=spf1 mx -all` must not become `v=spf1mx-all`, which is how three strings are read.
+fn txt_data(text: &str) -> Result<RData, String> {
+    if text.contains(['\n', '\r']) {
+        return Err("invalid TXT data: write a line break as \\010".into());
+    }
+    if !text.contains('"') {
+        let mut strings = vec![String::new()];
+        for c in text.trim().chars() {
+            if strings.last().is_some_and(|s| s.len() + c.len_utf8() > 255) {
+                strings.push(String::new());
+            }
+            if let Some(s) = strings.last_mut() {
+                s.push(c);
+            }
+        }
+        return Ok(RData::TXT(dns_core::proto::rr::rdata::TXT::new(strings)));
+    }
+    let origin = Name::root();
+    let parsed =
+        dns_core::zonefile::parse_str(&format!("x. 0 IN TXT {text}\n"), &origin, None).map_err(|e| format!("invalid TXT data: {e}"))?;
+    match &parsed[..] {
+        [r] if r.record_type() == RecordType::TXT => Ok(r.data.clone()),
+        _ => Err("invalid TXT data".into()),
+    }
+}
+
 pub(crate) fn build_record(zone: &Name, b: &RecordBody) -> Result<Record, String> {
     let name = if b.name == "@" {
         zone.clone()
@@ -709,7 +736,10 @@ pub(crate) fn build_record(zone: &Name, b: &RecordBody) -> Result<Record, String
     if matches!(rtype, RecordType::SOA) {
         return Err("SOA is managed automatically; use PUT /zones/{zone}".into());
     }
-    let mut data = RData::try_from_str(rtype, &b.data).map_err(|e| format!("invalid {rtype} data: {e}"))?;
+    let mut data = match rtype {
+        RecordType::TXT => txt_data(&b.data)?,
+        _ => RData::try_from_str(rtype, &b.data).map_err(|e| format!("invalid {rtype} data: {e}"))?,
+    };
     // Relative names in RDATA belong to the zone, as in a zone file. Left relative they
     // would be served as they are and change their meaning at the next restart.
     let target = match &mut data {

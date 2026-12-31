@@ -1,10 +1,10 @@
 //! Changing several records at once, and looking back at (or returning to) earlier versions.
 use std::collections::HashMap;
 
+use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use dns_core::proto::rr::{RData, Record, RecordType};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -172,7 +172,8 @@ pub async fn zone_restore(
     let removed: Vec<Record> = now.values().filter(|r| !same(r, &then)).cloned().collect();
     let added: Vec<Record> = then.values().filter(|r| !same(r, &now)).cloned().collect();
     if removed.is_empty() && added.is_empty() {
-        return ([(header::ETAG, etag(cur.serial()))], Json(json!({ "serial": cur.serial(), "records": [], "unchanged": true }))).into_response();
+        return ([(header::ETAG, etag(cur.serial()))], Json(json!({ "serial": cur.serial(), "records": [], "unchanged": true })))
+            .into_response();
     }
     change(&st, &c, &e, &cur, &h, removed, added, "zone-restore")
 }

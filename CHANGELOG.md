@@ -23,9 +23,14 @@
 
 - Names in MX, NS, SRV, PTR, NAPTR, SVCB and HTTPS data given to the API without a final dot belong
   to the zone. They were served as they were and changed their meaning at the next restart.
+- TXT data in the API is written as in a zone file, in quotes. It was returned without them, and text
+  without quotes was split at spaces, so reading and saving `v=spf1 mx -all` published
+  `v=spf1mx-all`. Text without quotes is now one string. HTTPS and SVCB data lost a trailing comma.
 - DS queries are answered from the parent zone when the server hosts parent and child.
 - Empty non-terminals, wildcards without the requested type and wildcard CNAMEs leaving the zone
   validate, and carry the proofs other validators need.
+- With a configuration given as a bare file name (`-c config.yaml`), changes to zones in the same
+  directory could not be saved.
 - An up-to-date IXFR client asking over UDP gets its answer.
 - Reloads from the API, SIGHUP and catalog zones run one at a time; list refresh jobs too.
 - `GET /audit` reads the end of the log instead of the whole file; `GET /query` refuses an unknown

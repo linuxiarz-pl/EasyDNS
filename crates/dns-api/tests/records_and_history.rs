@@ -80,7 +80,8 @@ async fn zone_text_from_the_api_cannot_read_server_files() {
     let secret = a.dir.join("secret.txt");
     std::fs::write(&secret, "leak IN TXT \"top-secret\"\n").unwrap();
     for directive in ["$INCLUDE", "$include", "  $INCLUDE"] {
-        let text = format!("$TTL 60\n@ IN SOA ns hm 9 3600 600 86400 60\n@ IN NS ns\nns IN A 127.0.0.1\n{directive} {}\n", secret.display());
+        let text =
+            format!("$TTL 60\n@ IN SOA ns hm 9 3600 600 86400 60\n@ IN NS ns\nns IN A 127.0.0.1\n{directive} {}\n", secret.display());
         let (s, v) = a.call("PUT", "/zones/example.test", Some(json!({ "zone_file": text })), None).await;
         assert_eq!(s, 422, "{directive}: {v}");
         assert!(!v.to_string().contains("top-secret"), "{v}");
@@ -102,7 +103,8 @@ async fn relative_names_in_record_data_belong_to_the_zone() {
         ("ext", "CNAME", "www.other.test.", "www.other.test."),
         ("svc", "HTTPS", "1 web alpn=h2", "web.example.test."),
     ] {
-        let (s, v) = a.call("POST", "/zones/example.test/records", Some(json!({ "name": name, "type": t, "ttl": 60, "data": data })), None).await;
+        let (s, v) =
+            a.call("POST", "/zones/example.test/records", Some(json!({ "name": name, "type": t, "ttl": 60, "data": data })), None).await;
         assert_eq!(s, 201, "{name} {t}: {v}");
         assert!(v["records"][0]["data"].as_str().unwrap().contains(want), "{name} {t}: {v}");
     }
@@ -113,10 +115,39 @@ async fn relative_names_in_record_data_belong_to_the_zone() {
     let mut disk: Vec<_> = dns_core::zonefile::parse_str(&text, &origin, None)
         .unwrap()
         .iter()
-        .map(|r| (r.name.to_string(), r.record_type().to_string(), r.data.to_string()))
+        .map(|r| (r.name.to_string(), r.record_type().to_string(), dns_core::zonefile::rdata_text(r)))
         .collect();
     disk.sort();
     assert_eq!(before, disk);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_records_survive_being_read_and_saved() {
+    let a = Api::start("txt", "").await;
+    let long = "k".repeat(300);
+    for (name, data, want) in [
+        ("spf", "v=spf1 mx -all".to_string(), "\"v=spf1 mx -all\"".to_string()),
+        ("two", "\"a b\" \"c d\"".into(), "\"a b\" \"c d\"".into()),
+        ("esc", r#""say \"hi\" \\ ;""#.into(), r#""say \"hi\" \\ ;""#.into()),
+        ("semi", "v=DKIM1; p=abc".into(), "\"v=DKIM1; p=abc\"".into()),
+        ("back", r"a\b".into(), r#""a\\b""#.into()),
+        ("long", long.clone(), format!("\"{}\" \"{}\"", &long[..255], &long[255..])),
+    ] {
+        let body = |d: &str| Some(json!({ "name": name, "type": "TXT", "ttl": 60, "data": d }));
+        let (s, v) = a.call("POST", "/zones/example.test/records", body(&data), None).await;
+        assert_eq!((s, v["records"][0]["data"].as_str()), (201, Some(&want[..])), "{name}: {v}");
+        // what an editor does: read, change the TTL, save
+        let id = v["records"][0]["id"].as_str().unwrap().to_string();
+        let edited = json!({ "name": name, "type": "TXT", "ttl": 90, "data": want });
+        let (s, v) = a.call("PUT", &format!("/zones/example.test/records/{id}"), Some(edited), None).await;
+        assert_eq!((s, v["records"][0]["data"].as_str()), (200, Some(&want[..])), "{name}: {v}");
+    }
+    for bad in ["\"a\"\n$INCLUDE /etc/passwd", "\"a\"\nx IN A 192.0.2.1", "\"unfinished"] {
+        let (s, v) = a
+            .call("POST", "/zones/example.test/records", Some(json!({ "name": "bad", "type": "TXT", "ttl": 60, "data": bad })), None)
+            .await;
+        assert_eq!(s, 400, "{bad}: {v}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -224,7 +255,11 @@ async fn statistics_name_types_transports_and_zones() {
         dns_core::client::query(dns, &name, dns_core::proto::rr::RecordType::A, &Default::default()).await.unwrap();
     }
     let (_, v) = a.call("GET", "/stats", None, None).await;
-    assert_eq!((v["types"]["A"].as_u64(), v["transports"]["udp"].as_u64(), v["responses"]["noerror"].as_u64()), (Some(3), Some(3), Some(3)), "{v}");
+    assert_eq!(
+        (v["types"]["A"].as_u64(), v["transports"]["udp"].as_u64(), v["responses"]["noerror"].as_u64()),
+        (Some(3), Some(3), Some(3)),
+        "{v}"
+    );
     for k in ["answer_cache", "response_rate_limit", "dnssec", "upstream", "transfers", "notify", "updates"] {
         assert!(v[k].is_object(), "{k}: {v}");
     }

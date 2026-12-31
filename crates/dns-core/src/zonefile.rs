@@ -125,23 +125,7 @@ pub fn emit(origin: &Name, records: &[Record]) -> String {
     });
     let mut s = format!("; zone {origin} written by EasyDNS\n$ORIGIN {origin}\n");
     for r in recs {
-        let data = match &r.data {
-            RData::Unknown { .. } if r.record_type() == RecordType::DNAME => match crate::dname::target(r) {
-                Some(t) => t.to_string(),
-                None => crate::zonefile_ext::generic_rdata(&r.data).unwrap_or_default(),
-            },
-            RData::Unknown { .. } => crate::zonefile_ext::generic_rdata(&r.data).unwrap_or_default(),
-            // hickory's Display joins TXT strings without quotes, which does not parse back
-            RData::TXT(t) => t.txt_data.iter().map(|s| quote_character_string(s)).collect::<Vec<_>>().join(" "),
-            RData::HINFO(h) => format!("{} {}", quote_character_string(&h.cpu), quote_character_string(&h.os)),
-            // hickory prints SvcParam lists with a trailing comma (`alpn=h3,h2,`), which
-            // other software (e.g. BIND reading a file written here) rejects
-            RData::SVCB(_) | RData::HTTPS(_) => {
-                let d = r.data.to_string();
-                d.split(' ').map(|p| p.strip_suffix(',').unwrap_or(p)).collect::<Vec<_>>().join(" ")
-            }
-            d => d.to_string(),
-        };
+        let data = rdata_text(r);
         let t = match r.record_type() {
             RecordType::Unknown(c) => format!("TYPE{c}"),
             t => t.to_string(),
@@ -149,6 +133,28 @@ pub fn emit(origin: &Name, records: &[Record]) -> String {
         s.push_str(&format!("{} {} {} {} {}\n", r.name, r.ttl, r.dns_class, t, data));
     }
     s
+}
+
+/// Record data as written in a zone file; reading it back gives the same data. hickory's
+/// `Display` does not promise that.
+pub fn rdata_text(r: &Record) -> String {
+    match &r.data {
+        RData::Unknown { .. } if r.record_type() == RecordType::DNAME => match crate::dname::target(r) {
+            Some(t) => t.to_string(),
+            None => crate::zonefile_ext::generic_rdata(&r.data).unwrap_or_default(),
+        },
+        RData::Unknown { .. } => crate::zonefile_ext::generic_rdata(&r.data).unwrap_or_default(),
+        // hickory's Display joins TXT strings without quotes, which does not parse back
+        RData::TXT(t) => t.txt_data.iter().map(|s| quote_character_string(s)).collect::<Vec<_>>().join(" "),
+        RData::HINFO(h) => format!("{} {}", quote_character_string(&h.cpu), quote_character_string(&h.os)),
+        // hickory prints SvcParam lists with a trailing comma (`alpn=h3,h2,`), which
+        // other software (e.g. BIND reading a file written here) rejects
+        RData::SVCB(_) | RData::HTTPS(_) => {
+            let d = r.data.to_string();
+            d.split(' ').map(|p| p.strip_suffix(',').unwrap_or(p)).collect::<Vec<_>>().join(" ")
+        }
+        d => d.to_string(),
+    }
 }
 
 /// RFC 1035 section 5.1 <character-string> in quotes: `"` and `\\` escaped, control bytes as
@@ -190,7 +196,8 @@ fn quote_character_string(s: &[u8]) -> String {
 /// Atomically write `contents` to `path` (temp file + fsync + rename + dir fsync).
 pub fn atomic_write(path: &Path, contents: &[u8]) -> CoreResult<()> {
     use std::io::Write;
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    // a bare file name has the parent ""
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
     let file_name = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| "zone".into());
     let tmp = dir.join(format!(".{file_name}.tmp.{}", std::process::id()));
@@ -208,6 +215,16 @@ pub fn atomic_write(path: &Path, contents: &[u8]) -> CoreResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bare_file_name_is_written_to_the_current_directory() {
+        let p = std::path::PathBuf::from(format!("atomic-write-test-{}", std::process::id()));
+        let r = atomic_write(&p, b"x");
+        let text = std::fs::read(&p);
+        let _ = std::fs::remove_file(&p);
+        r.unwrap();
+        assert_eq!(text.unwrap(), b"x");
+    }
 
     const ZONE: &str = r#"
 $TTL 3600
