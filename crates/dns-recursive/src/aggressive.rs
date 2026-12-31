@@ -217,6 +217,7 @@ impl AggressiveCache {
             })
             .collect();
         a.security = Security::Secure;
+        a.ede = Some(dns_core::ede::Ede::new(dns_core::ede::SYNTHESIZED, ""));
         a.note = Some("synthesised from cached NSEC/NSEC3 (RFC 8198)".into());
         self.answers.fetch_add(1, Ordering::Relaxed);
         Some(a)

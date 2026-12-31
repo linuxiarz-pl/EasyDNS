@@ -12,6 +12,8 @@
 pub use hickory_proto as proto;
 
 pub mod client;
+pub mod cookie;
+pub mod ede;
 pub mod error;
 pub mod generate;
 pub mod names;

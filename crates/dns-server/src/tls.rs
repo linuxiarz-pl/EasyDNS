@@ -165,7 +165,11 @@ pub async fn serve_dot(shared: Arc<Shared>, listener: TcpListener, tls: Arc<Serv
         let shared = Arc::clone(&shared);
         tokio::spawn(async move {
             match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
-                Ok(Ok(tls)) => serve_stream(shared, tls, peer, Transport::Dot, idle).await,
+                Ok(Ok(tls)) => {
+                    // RFC 9103 section 7: zone transfers only over TLS 1.3 (or later)
+                    let old = tls.get_ref().1.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_2);
+                    serve_stream(shared, tls, peer, if old { Transport::Dot12 } else { Transport::Dot }, idle).await
+                },
                 Ok(Err(e)) => tracing::debug!(%peer, error = %e, "DoT handshake failed"),
                 Err(_) => tracing::debug!(%peer, "DoT handshake timeout"),
             }

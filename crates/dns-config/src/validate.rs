@@ -101,6 +101,19 @@ pub(crate) fn validate(c: &Config) -> Vec<ValidationIssue> {
     if c.server.max_udp_payload > 4096 {
         v.warn("server.max_udp_payload", "values above 1232 risk IP fragmentation");
     }
+    match c.cookie_secrets() {
+        Err(e) => v.err("server.cookies", e),
+        Ok(_) if c.server.cookies.secret.is_none() && !c.server.cookies.previous_secrets.is_empty() => {
+            v.err("server.cookies.previous_secrets", "needs a current secret")
+        }
+        Ok(_) => {}
+    }
+    if let Err(e) = c.alias.resolver_addrs() {
+        v.err("alias.resolvers", e);
+    }
+    if c.alias.min_interval < std::time::Duration::from_secs(5) || c.alias.max_interval < c.alias.min_interval {
+        v.err("alias", "min_interval must be at least 5s and at most max_interval");
+    }
     if c.server.max_tcp_connections == 0 || c.server.max_inflight == 0 {
         v.err("server", "max_tcp_connections and max_inflight must be > 0");
     }
@@ -176,12 +189,25 @@ pub(crate) fn validate(c: &Config) -> Vec<ValidationIssue> {
         if !key_names.insert(k.name.to_ascii_lowercase().trim_end_matches('.').to_string()) {
             v.err(&p, format!("duplicate key name '{}'", k.name));
         }
-        if let Err(e) = dns_core::tsig::parse_algorithm(&k.algorithm) {
+        if dns_core::tsig::is_md5(&k.algorithm) {
+            if k.allow_md5 {
+                v.warn(format!("{p}.algorithm"), "HMAC-MD5 is outdated; limit what this key may change (update_policy) and where from (update_acl)");
+            } else {
+                v.err(
+                    format!("{p}.algorithm"),
+                    "HMAC-MD5 is off; for a client that knows nothing else, define the key under `keys` in YAML with `allow_md5: true`",
+                );
+            }
+        } else if let Err(e) = dns_core::tsig::parse_algorithm(&k.algorithm) {
             v.err(format!("{p}.algorithm"), e.to_string());
+        } else if k.allow_md5 {
+            v.warn(format!("{p}.allow_md5"), "has no effect: the key is not for HMAC-MD5");
         }
         match c.resolve_secret(&k.secret) {
             Ok(s) => {
-                if let Err(e) = dns_core::tsig::TsigKey::new(&k.name, &k.algorithm, &s) {
+                if dns_core::tsig::is_md5(&k.algorithm) && !k.allow_md5 {
+                    // said above
+                } else if let Err(e) = k.build(&s) {
                     v.err(format!("{p}.secret"), e.to_string());
                 }
             }
@@ -331,6 +357,28 @@ pub(crate) fn validate(c: &Config) -> Vec<ValidationIssue> {
             }
             if d.signature_validity.as_secs() < 3600 {
                 v.err(format!("{p}.dnssec.signature_validity"), "must be at least 1h");
+            }
+        }
+        if z.transfer_require_tls && c.tls.dot_listen.is_empty() && c.tls.doq_listen.is_empty() {
+            v.err(format!("{p}.transfer_require_tls"), "needs tls.dot_listen or tls.doq_listen: nobody could transfer the zone");
+        }
+        if let Some(t) = &z.transfer.tls {
+            if z.zone_type != ZoneType::Secondary {
+                v.err(format!("{p}.transfer.tls"), "only valid for secondary zones; a primary uses transfer_require_tls");
+            }
+            if t.name.parse::<std::net::IpAddr>().is_err() && dns_core::names::parse_name(&t.name).is_err() {
+                v.err(format!("{p}.transfer.tls.name"), format!("invalid name '{}'", t.name));
+            }
+            if let Some(f) = t.ca_file.as_ref().map(|f| c.resolve_path(f)).filter(|f| !f.is_file()) {
+                v.err(format!("{p}.transfer.tls.ca_file"), format!("file not found: {}", f.display()));
+            }
+            for x in &t.pin_sha256 {
+                if let Err(e) = dns_core::pin::parse_pin(x) {
+                    v.err(format!("{p}.transfer.tls.pin_sha256"), e);
+                }
+            }
+            if z.primaries.iter().any(|a| a.port() == 53) {
+                v.warn(format!("{p}.primaries"), "port 53 with transfer.tls: TLS listeners use port 853");
             }
         }
         match (z.catalog, z.zone_type) {

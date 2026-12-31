@@ -52,6 +52,8 @@ pub struct Config {
     pub resolution: ResolutionConfig,
     pub cache: CacheConfig,
     pub policy: PolicyConfig,
+    /// ANAME (ALIAS) records of primary zones.
+    pub alias: AliasConfig,
     /// Names answered from hosts files (`/etc/hosts` format) before anything else, like dnsmasq.
     pub hosts: HostsConfig,
     pub rate_limit: RateLimitConfig,
@@ -106,6 +108,71 @@ pub struct ServerConfig {
     pub base_dir: Option<PathBuf>,
     /// NSID / version.bind answers are disabled unless set.
     pub identity: Option<String>,
+    /// DNS Cookies (RFC 7873, RFC 9018).
+    pub cookies: CookiesConfig,
+    /// Tell clients why a query was refused, blocked or failed (RFC 8914).
+    pub extended_errors: bool,
+}
+
+/// DNS Cookies: proof that a UDP client receives what is sent to its address.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CookiesConfig {
+    /// Answer queries that carry a cookie with a server cookie.
+    pub enabled: bool,
+    /// Secret shared by servers that answer on one address or one name: a reference to 32
+    /// hex digits (as BIND's `cookie-secret`) or base64 of 16 bytes. Unset: a random one
+    /// per start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    /// Former secrets, still accepted during a change.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub previous_secrets: Vec<String>,
+    /// Answer a UDP client that knows cookies only once it shows a valid one (BADCOOKIE).
+    pub require: bool,
+    /// Send cookies to upstream and authoritative servers.
+    pub upstream: bool,
+}
+
+impl Default for CookiesConfig {
+    fn default() -> Self {
+        Self { enabled: true, secret: None, previous_secrets: Vec::new(), require: false, upstream: true }
+    }
+}
+
+/// How the targets of ANAME (ALIAS) records in primary zones are looked up.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AliasConfig {
+    /// Resolvers asked for the targets, `IP` or `IP:port`. Empty: this server's own
+    /// resolution (recursion or upstreams).
+    pub resolvers: Vec<String>,
+    /// Targets are looked up again when their TTL runs out, but not more often than this...
+    #[serde(with = "duration")]
+    pub min_interval: Duration,
+    /// ...and at least this often.
+    #[serde(with = "duration")]
+    pub max_interval: Duration,
+}
+
+impl Default for AliasConfig {
+    fn default() -> Self {
+        Self { resolvers: Vec::new(), min_interval: Duration::from_secs(60), max_interval: Duration::from_secs(3600) }
+    }
+}
+
+impl AliasConfig {
+    /// The resolvers with port 53 filled in.
+    pub fn resolver_addrs(&self) -> Result<Vec<SocketAddr>, String> {
+        self.resolvers
+            .iter()
+            .map(|s| {
+                s.parse::<SocketAddr>()
+                    .or_else(|_| s.parse::<std::net::IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
+                    .map_err(|_| format!("'{s}' is not an address"))
+            })
+            .collect()
+    }
 }
 
 impl Default for ServerConfig {
@@ -125,6 +192,8 @@ impl Default for ServerConfig {
             udp_sockets: 0,
             base_dir: None,
             identity: None,
+            cookies: CookiesConfig::default(),
+            extended_errors: true,
         }
     }
 }
@@ -257,9 +326,24 @@ pub struct KeyConfig {
     #[serde(default = "default_tsig_alg")]
     pub algorithm: String,
     pub secret: String,
+    /// Accept HMAC-MD5 for this key: only for clients that cannot do better, such as
+    /// RouterOS `/tool dns-update`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_md5: bool,
     /// Set when the key was read from a BIND-format key file (`include: [keys.conf]`).
     #[serde(skip)]
     pub imported_from: Option<String>,
+}
+
+impl KeyConfig {
+    /// The key with its secret (base64) looked up.
+    pub fn build(&self, secret: &str) -> dns_core::CoreResult<dns_core::tsig::TsigKey> {
+        if self.allow_md5 {
+            dns_core::tsig::TsigKey::new_allowing_md5(&self.name, &self.algorithm, secret)
+        } else {
+            dns_core::tsig::TsigKey::new(&self.name, &self.algorithm, secret)
+        }
+    }
 }
 
 fn default_tsig_alg() -> String {
@@ -373,6 +457,24 @@ pub struct TransferClientConfig {
     #[serde(with = "duration")]
     pub timeout: Duration,
     pub max_records: usize,
+    /// Ask the primaries and transfer over TLS (RFC 9103). `primaries` then need the port
+    /// of their TLS listener, normally 853.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls: Option<TransferTlsConfig>,
+}
+
+/// How a secondary checks the certificate of its primaries.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TransferTlsConfig {
+    /// Name in the certificate of the primary.
+    pub name: String,
+    /// Private CA, or the self-signed certificate itself (PEM). Public CAs are built in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<PathBuf>,
+    /// Keys accepted, `sha256` of the SPKI in base64 (as `pin-sha256` of upstreams).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pin_sha256: Vec<String>,
 }
 
 impl Default for TransferClientConfig {
@@ -383,6 +485,7 @@ impl Default for TransferClientConfig {
             tsig_key: None,
             timeout: Duration::from_secs(120),
             max_records: 2_000_000,
+            tls: None,
         }
     }
 }
@@ -407,6 +510,9 @@ pub struct ZoneConfig {
     /// Require this TSIG key for transfers (in addition to `transfer_acl`).
     #[serde(default)]
     pub transfer_tsig_key: Option<String>,
+    /// Give this zone away only over TLS or QUIC (RFC 9103), never over plain TCP.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transfer_require_tls: bool,
     /// Secondaries to NOTIFY after a change (primary only).
     #[serde(default)]
     pub notify: Vec<SocketAddr>,
@@ -1457,10 +1563,16 @@ impl Config {
         let mut ring = dns_core::tsig::KeyRing::default();
         for k in &self.keys {
             let secret = self.resolve_secret(&k.secret).map_err(|e| format!("key {}: {e}", k.name))?;
-            let key = dns_core::tsig::TsigKey::new(&k.name, &k.algorithm, &secret).map_err(|e| e.to_string())?;
+            let key = k.build(&secret).map_err(|e| e.to_string())?;
             ring.insert(key);
         }
         Ok(ring)
+    }
+
+    /// Secrets of server cookies, the signing one first; empty = none configured.
+    pub fn cookie_secrets(&self) -> Result<Vec<dns_core::cookie::Secret>, String> {
+        let c = &self.server.cookies;
+        c.secret.iter().chain(&c.previous_secrets).map(|r| dns_core::cookie::Secret::parse(&self.resolve_secret(r)?)).collect()
     }
 
     /// Validate; returns all issues found (errors and warnings).

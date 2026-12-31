@@ -8,6 +8,7 @@
 //! * [`update`] - RFC 2136 dynamic updates.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod alias;
 pub mod journal;
 pub mod keymgr;
 pub mod secondary;

@@ -35,6 +35,9 @@ pub fn check_zone_file(path: &std::path::Path, origin: &str) -> Vec<Finding> {
     };
     match dns_authoritative::Zone::from_records(&name, records) {
         Ok(z) => {
+            if let Err(e) = dns_authoritative::alias::records(&z) {
+                out.push(Finding { severity: "error", location: loc.clone(), message: e.to_string() });
+            }
             for w in dns_authoritative::zone::lint(&z) {
                 out.push(Finding { severity: "warning", location: loc.clone(), message: w });
             }

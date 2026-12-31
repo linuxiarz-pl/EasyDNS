@@ -134,6 +134,71 @@ impl ServerCertVerifier for PinnedVerifier {
     }
 }
 
+/// Accepts a server by its key alone, whatever its certificate says (RFC 7858 section 4.2,
+/// out-of-band key-pinned profile): for servers with a self-signed certificate.
+#[derive(Debug)]
+struct KeyOnlyVerifier {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    pins: Vec<SpkiPin>,
+}
+
+impl ServerCertVerifier for KeyOnlyVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if spki_sha256(end_entity).is_some_and(|h| self.pins.contains(&h)) {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General("server key does not match any configured pin".into()))
+        }
+    }
+    fn verify_tls12_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(m, c, d, &self.provider.signature_verification_algorithms)
+    }
+    fn verify_tls13_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(m, c, d, &self.provider.signature_verification_algorithms)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// Client config for zone transfers over TLS (RFC 9103): TLS 1.3 only, ALPN `dot`. The
+/// server is checked against the CAs (public ones and `ca_pem`) and its name; with pins as
+/// well, both must match; with pins and no `ca_pem`, the key alone decides.
+pub fn transfer_client_config(ca_pem: Option<&[u8]>, pins: &[SpkiPin]) -> CoreResult<Arc<ClientConfig>> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| CoreError::Invalid(e.to_string()))?;
+    let verifier: Arc<dyn ServerCertVerifier> = if !pins.is_empty() && ca_pem.is_none() {
+        Arc::new(KeyOnlyVerifier { provider, pins: pins.to_vec() })
+    } else {
+        let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(root_store(ca_pem)?), provider)
+            .build()
+            .map_err(|e| CoreError::Invalid(e.to_string()))?;
+        if pins.is_empty() { inner } else { Arc::new(PinnedVerifier { inner, pins: pins.to_vec() }) }
+    };
+    let mut cfg = builder.dangerous().with_custom_certificate_verifier(verifier).with_no_client_auth();
+    cfg.alpn_protocols = vec![b"dot".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
 /// Root store: Mozilla roots plus optional extra PEM roots.
 pub fn root_store(extra_roots_pem: Option<&[u8]>) -> CoreResult<RootCertStore> {
     let mut roots = RootCertStore::empty();

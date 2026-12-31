@@ -7,6 +7,7 @@ use std::time::Duration;
 use dns_cache::{Cache, Key};
 use dns_config::{Config, DefaultResolution};
 use dns_core::answer::{Answer, Source};
+use dns_core::ede::Ede;
 use dns_core::proto::op::ResponseCode;
 use dns_core::proto::rr::{LowerName, Name, RecordType};
 use dns_forwarder::Pool;
@@ -188,12 +189,20 @@ async fn forward_fetch(
                 if m.metadata.authentic_data {
                     a.security = dns_core::answer::Security::Secure;
                 }
+                a.ede = f.ede;
                 a.note = Some(format!("upstream {} ({}, {} ms)", f.upstream, f.reason, f.elapsed.as_millis()));
                 cache.insert_answer(key, &a);
                 a
             }
-            Err(e) if stale_on_error => cache.get_stale(&key).unwrap_or_else(|| Answer::servfail(Source::Forward, e)),
-            Err(e) => Answer::servfail(Source::Forward, e),
+            Err(e) => match if stale_on_error { cache.get_stale(&key) } else { None } {
+                Some(a) => a,
+                None => {
+                    let mut a = Answer::servfail(Source::Forward, e.message);
+                    // the address of the upstream is not for clients
+                    a.ede = Some(e.ede.unwrap_or_else(|| Ede::new(dns_core::ede::NETWORK_ERROR, "no upstream resolver gave an answer")));
+                    a
+                }
+            },
         }
     }
 }

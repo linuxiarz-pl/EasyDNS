@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use dns_config::Strategy;
 use dns_config::upstream::{UpstreamAddr, UpstreamProto};
 use dns_core::client::{QueryOptions, build_query, exchange};
+use dns_core::ede::{self, Ede};
 use dns_core::proto::op::{Message, ResponseCode};
 use dns_core::proto::rr::{Name, RecordType};
 use dns_core::wire::response_matches;
@@ -139,6 +140,23 @@ pub struct Forwarded {
     pub upstream: String,
     pub elapsed: Duration,
     pub reason: &'static str,
+    /// Extended DNS Error the upstream gave with its answer.
+    pub ede: Option<Ede>,
+}
+
+/// No upstream gave a usable answer.
+#[derive(Debug)]
+pub struct Failed {
+    /// Every attempt, for the log.
+    pub message: String,
+    /// Why, when an upstream said so (RFC 8914).
+    pub ede: Option<Ede>,
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
 }
 
 /// A group of upstreams with a selection strategy.
@@ -239,17 +257,19 @@ impl Pool {
     }
 
     /// Forward a query; tries upstreams in strategy order until one gives a usable answer.
-    pub async fn query(&self, name: &Name, qtype: RecordType, dnssec_ok: bool, cd: bool) -> Result<Forwarded, String> {
+    pub async fn query(&self, name: &Name, qtype: RecordType, dnssec_ok: bool, cd: bool) -> Result<Forwarded, Failed> {
         let opts = QueryOptions {
             timeout: self.timeout,
             retries: 0,
             dnssec_ok,
             checking_disabled: cd,
             recursion_desired: true,
+            cookies: true,
             ..Default::default()
         };
         let (order, reason) = self.order();
         let mut errors = Vec::new();
+        let mut why = None;
         for u in order.iter().take(3) {
             let msg = build_query(name, qtype, &opts);
             let start = Instant::now();
@@ -260,6 +280,7 @@ impl Pool {
                         ResponseCode::ServFail | ResponseCode::Refused | ResponseCode::NotImp | ResponseCode::FormErr
                     ) =>
                 {
+                    why = why.or_else(|| ede::of(&m));
                     let e = format!("{} answered {}", u.addr.original, m.metadata.response_code);
                     u.failure(&e);
                     errors.push(e);
@@ -267,7 +288,8 @@ impl Pool {
                 Ok(m) => {
                     let el = start.elapsed();
                     u.success(el);
-                    return Ok(Forwarded { message: m, upstream: u.addr.original.clone(), elapsed: el, reason });
+                    let ede = ede::of(&m);
+                    return Ok(Forwarded { message: m, upstream: u.addr.original.clone(), elapsed: el, reason, ede });
                 }
                 Err(e) => {
                     u.failure(&e);
@@ -275,7 +297,7 @@ impl Pool {
                 }
             }
         }
-        Err(errors.join("; "))
+        Err(Failed { message: errors.join("; "), ede: why })
     }
 
     /// Probe every upstream once (root NS query); used by the periodic health checker.
@@ -336,6 +358,6 @@ mod tests {
         let p = Pool::new("t", &s, Strategy::Failover, Duration::from_millis(200)).unwrap();
         let r = p.query(&Name::from_ascii("example.com.").unwrap(), RecordType::A, false, false).await;
         let e = r.unwrap_err();
-        assert!(e.contains("127.0.0.1:9") && e.contains("127.0.0.1:19"), "{e}");
+        assert!(e.message.contains("127.0.0.1:9") && e.message.contains("127.0.0.1:19"), "{e}");
     }
 }

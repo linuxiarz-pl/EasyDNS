@@ -227,6 +227,7 @@ pub(crate) fn parse(text: &str, path: &Path, warnings: &mut Vec<String>) -> Resu
                     name: name.clone(),
                     algorithm,
                     secret: format!("base64:{secret}"),
+                    allow_md5: false,
                     imported_from: Some(path.display().to_string()),
                 });
             }

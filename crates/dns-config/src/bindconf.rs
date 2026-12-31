@@ -154,7 +154,7 @@ pub(crate) fn parse_keys(text: &str, file: &str) -> Result<Vec<KeyConfig>, (usiz
         }
         let algorithm = algorithm.ok_or((line, format!("key \"{name}\": missing algorithm")))?;
         let secret = secret.ok_or((line, format!("key \"{name}\": missing secret")))?;
-        keys.push(KeyConfig { name, algorithm, secret: format!("base64:{secret}"), imported_from: Some(file.to_string()) });
+        keys.push(KeyConfig { name, algorithm, secret: format!("base64:{secret}"), allow_md5: false, imported_from: Some(file.to_string()) });
     }
     Ok(keys)
 }

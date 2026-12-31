@@ -27,6 +27,7 @@ h3.workspace = true
 h3-quinn.workspace = true
 http.workspace = true
 ring.workspace = true
+md-5.workspace = true
 ed448-goldilocks-plus.workspace = true
 
 [dev-dependencies]

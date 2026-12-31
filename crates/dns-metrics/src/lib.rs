@@ -91,6 +91,10 @@ pub struct Metrics {
     pub updates_ok: AtomicU64,
     pub updates_refused: AtomicU64,
     pub tsig_failures: AtomicU64,
+    /// Queries with a DNS Cookie: a valid server cookie, none or an unknown one, malformed.
+    pub cookies_valid: AtomicU64,
+    pub cookies_unverified: AtomicU64,
+    pub cookies_malformed: AtomicU64,
     pub dnssec_secure: AtomicU64,
     pub dnssec_insecure: AtomicU64,
     pub dnssec_bogus: AtomicU64,
@@ -120,6 +124,9 @@ impl Default for Metrics {
             updates_ok: AtomicU64::new(0),
             updates_refused: AtomicU64::new(0),
             tsig_failures: AtomicU64::new(0),
+            cookies_valid: AtomicU64::new(0),
+            cookies_unverified: AtomicU64::new(0),
+            cookies_malformed: AtomicU64::new(0),
             dnssec_secure: AtomicU64::new(0),
             dnssec_insecure: AtomicU64::new(0),
             dnssec_bogus: AtomicU64::new(0),
@@ -187,7 +194,7 @@ impl Metrics {
         }
         self.latency.render(&mut o, "dns_query_duration_seconds", "Query processing latency");
         self.upstream_latency.render(&mut o, "dns_upstream_latency_seconds", "Upstream/authority query latency");
-        let counters: [(&str, &str, &AtomicU64); 15] = [
+        let counters: [(&str, &str, &AtomicU64); 18] = [
             ("dns_upstream_errors_total", "Upstream query failures", &self.upstream_errors),
             ("dns_blocked_total", "Queries blocked by policy", &self.blocked),
             ("dns_rate_limited_total", "Queries dropped or slipped by rate limiting", &self.rate_limited),
@@ -199,6 +206,9 @@ impl Metrics {
             ("dns_updates_total", "Accepted dynamic updates", &self.updates_ok),
             ("dns_updates_refused_total", "Refused dynamic updates", &self.updates_refused),
             ("dns_tsig_failures_total", "TSIG verification failures", &self.tsig_failures),
+            ("dns_cookies_valid_total", "Queries with a valid server cookie", &self.cookies_valid),
+            ("dns_cookies_unverified_total", "Queries with a client cookie only, or an unknown server cookie", &self.cookies_unverified),
+            ("dns_cookies_malformed_total", "Queries with a malformed COOKIE option", &self.cookies_malformed),
             ("dns_dnssec_secure_total", "Answers validated as secure", &self.dnssec_secure),
             ("dns_dnssec_insecure_total", "Answers proven insecure", &self.dnssec_insecure),
             ("dns_dnssec_bogus_total", "Answers failing DNSSEC validation", &self.dnssec_bogus),

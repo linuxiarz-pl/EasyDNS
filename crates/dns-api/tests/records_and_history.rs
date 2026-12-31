@@ -387,3 +387,42 @@ async fn blocking_can_be_paused_and_top_lists_are_kept() {
     a.server.shared.pause_blocking(1); // already over
     assert!(a.server.shared.blocking_paused_until().is_none());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn aname_records() {
+    let api = Api::start("aname", "").await;
+    // added with its address at once, so the name never exists without one
+    let (st, r) = api.call("POST", "/zones/example.test/records", Some(json!({ "name": "@", "type": "ALIAS", "ttl": 120, "data": "www" })), None).await;
+    assert_eq!(st, 201, "{r}");
+    assert_eq!((r["records"][0]["type"].as_str(), r["records"][0]["data"].as_str()), (Some("ANAME"), Some("www.example.test.")));
+    let (_, q) = api.call("GET", "/query?name=example.test&type=A", None, None).await;
+    assert_eq!(q["answers"][0]["data"], "192.0.2.1", "{q}");
+    let (_, z) = api.call("GET", "/zones/example.test", None, None).await;
+    assert_eq!((z["aliases"][0]["target"].as_str(), z["aliases"][0]["addresses"][0].as_str()), (Some("www.example.test."), Some("192.0.2.1")));
+    // the editor lists the ANAME record and not the address that stands for it
+    let (_, l) = api.call("GET", "/zones/example.test/records", None, None).await;
+    let at_apex: Vec<&str> = l["items"].as_array().unwrap().iter().filter(|r| r["name"] == "example.test.").filter_map(|r| r["type"].as_str()).collect();
+    assert!(at_apex.contains(&"ANAME") && !at_apex.contains(&"A"), "{at_apex:?}");
+    let id = l["items"].as_array().unwrap().iter().find(|r| r["type"] == "ANAME").unwrap()["id"].as_str().unwrap().to_string();
+    let serial = l["serial"].as_u64().unwrap();
+    // conflicts are refused in plain words
+    let (st, e) = api.call("POST", "/zones/example.test/records", Some(json!({ "name": "@", "type": "A", "data": "192.0.2.9" })), None).await;
+    assert_eq!(st, 422);
+    assert!(e.to_string().contains("ANAME"), "{e}");
+    // history shows the edit as it was made, and undoing it works
+    let (_, h) = api.call("GET", "/zones/example.test/history", None, None).await;
+    assert_eq!((h["items"][0]["added"][0]["type"].as_str(), h["items"][0]["alias_refresh"].as_bool()), (Some("ANAME"), Some(false)), "{h}");
+    let (st, r) = api.call("PUT", &format!("/zones/example.test/records/{id}"), Some(json!({ "name": "@", "type": "ANAME", "data": "old" })), Some(serial)).await;
+    assert_eq!(st, 200, "{r}");
+    let (_, q) = api.call("GET", "/query?name=example.test&type=A", None, None).await;
+    assert_eq!(q["answers"][0]["data"], "192.0.2.2");
+    let (st, r) = api.call("POST", "/zones/example.test/restore", Some(json!({ "serial": serial })), None).await;
+    assert_eq!(st, 200, "{r}");
+    let (_, q) = api.call("GET", "/query?name=example.test&type=A", None, None).await;
+    assert_eq!(q["answers"][0]["data"], "192.0.2.1");
+    // search finds it, and the full-zone editor keeps it
+    let (_, f) = api.call("GET", "/records/search?q=www&type=ALIAS", None, None).await;
+    assert_eq!(f["total"], 1, "{f}");
+    let (_, f) = api.call("GET", "/zones/example.test/file", None, None).await;
+    assert!(f["zone_file"].as_str().unwrap().contains("ANAME www.example.test."));
+}

@@ -115,6 +115,7 @@ pub fn rcode_str(r: ResponseCode) -> String {
         ResponseCode::NotAuth => "NOTAUTH".into(),
         ResponseCode::NotZone => "NOTZONE".into(),
         ResponseCode::BADVERS => "BADVERS".into(),
+        ResponseCode::BADCOOKIE => "BADCOOKIE".into(),
         other => format!("RCODE{}", u16::from(other)),
     }
 }
@@ -167,6 +168,8 @@ pub fn exchange_json(ex: &Exchange) -> Value {
             "flags": flags_str(m).split(' ').filter(|s| !s.is_empty()).collect::<Vec<_>>(),
         },
         "edns": m.edns.as_ref().map(|e| json!({ "version": e.version(), "udp_size": e.max_payload(), "do": e.flags().dnssec_ok })),
+        "ede": dns_core::ede::of(m).map(|e| json!({ "code": e.code, "name": dns_core::ede::name(e.code), "text": e.text })),
+        "cookie": dns_core::cookie::option_of(m).map(|c| data_encoding::HEXLOWER.encode(c)),
         "question": m.queries.iter().map(|q| json!({ "name": q.name.to_string(), "class": q.query_class.to_string(), "type": q.query_type.to_string() })).collect::<Vec<_>>(),
         "answer": m.answers.iter().map(rr_json).collect::<Vec<_>>(),
         "authority": m.authorities.iter().map(rr_json).collect::<Vec<_>>(),

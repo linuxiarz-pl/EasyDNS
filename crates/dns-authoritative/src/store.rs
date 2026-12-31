@@ -12,6 +12,7 @@ use dns_core::tsig::{KeyRing, TsigKey, now};
 use ipnet::IpNet;
 use serde::Serialize;
 
+use crate::alias::{AliasStatus, Found, Table};
 use crate::journal::{Diff, Journal};
 use crate::zone::{Zone, ZoneRef};
 
@@ -104,6 +105,8 @@ pub struct ZoneEntry {
     pub transfer_key: Option<TsigKey>,
     pub notify_key: Option<TsigKey>,
     pub client_key: Option<TsigKey>,
+    /// Transfers over TLS (secondary).
+    pub transfer_tls: Option<TransferTls>,
     pub update_keys: Vec<TsigKey>,
     pub update_policy: Vec<crate::update::PolicyRule>,
     /// Primary: zone file. Secondary: snapshot file.
@@ -114,8 +117,15 @@ pub struct ZoneEntry {
     pub max_records: usize,
     /// DNSSEC signer (primary zones with `dnssec:`).
     signer: Mutex<Option<crate::signing::ZoneSigner>>,
-    /// Unsigned source of a signed zone.
-    source: Mutex<Option<Zone>>,
+    /// The zone as it is edited, when what is published differs from it: signed zones and
+    /// zones with ANAME. Its serial is always the published one.
+    source: Mutex<Option<ZoneRef>>,
+    /// Addresses of ANAME targets. Changed only while `write_lock` is held.
+    aliases: Mutex<Table>,
+    alias_table_file: PathBuf,
+    /// Published version of an unsigned zone with ANAME, so that a restart continues with
+    /// the same serial.
+    alias_file: PathBuf,
     signed_file: PathBuf,
     keys_dir: Option<PathBuf>,
 }
@@ -202,6 +212,26 @@ fn default_signed_file(data_dir: &Path, zone_ascii: &str) -> PathBuf {
     )
 }
 
+/// TLS settings of a secondary's transfers, with the CA file resolved.
+#[derive(Debug, Clone)]
+pub struct TransferTls {
+    name: String,
+    ca_file: Option<PathBuf>,
+    pins: Vec<dns_core::pin::SpkiPin>,
+}
+
+impl TransferTls {
+    /// Read the CA file (again at every refresh, so a renewed one is picked up).
+    pub fn target(&self) -> Result<dns_core::client::TlsTarget, String> {
+        let ca = match &self.ca_file {
+            Some(p) => Some(std::fs::read(p).map_err(|e| format!("transfer.tls.ca_file {}: {e}", p.display()))?),
+            None => None,
+        };
+        let config = dns_core::pin::transfer_client_config(ca.as_deref(), &self.pins).map_err(|e| e.to_string())?;
+        Ok(dns_core::client::TlsTarget { name: self.name.clone(), config })
+    }
+}
+
 impl ZoneEntry {
     fn new(cfg: &Config, zc: &ZoneConfig, ring: &KeyRing, generation: Arc<AtomicU64>) -> Result<Self, String> {
         let name = dns_core::names::parse_name(&zc.name).map_err(|e| e.to_string())?;
@@ -236,7 +266,12 @@ impl ZoneEntry {
             _ => None,
         };
         let signed_file = default_signed_file(&cfg.data_dir(), &name.to_ascii());
+        let alias_dir = cfg.data_dir().join("zones").join("alias");
+        let alias_table_file = alias_dir.join(format!("{}json", name.to_ascii()));
         Ok(Self {
+            aliases: Mutex::new(if kind == ZoneKind::Primary { Table::load(&alias_table_file) } else { Table::default() }),
+            alias_table_file,
+            alias_file: alias_dir.join(format!("{}zone", name.to_ascii())),
             signer: Mutex::new(signer),
             source: Mutex::new(None),
             signed_file,
@@ -263,6 +298,14 @@ impl ZoneEntry {
             transfer_key: key(&zc.transfer_tsig_key)?,
             notify_key: key(&zc.notify_tsig_key)?,
             client_key: key(&zc.transfer.tsig_key)?,
+            transfer_tls: match &zc.transfer.tls {
+                None => None,
+                Some(t) => Some(TransferTls {
+                    name: t.name.trim_end_matches('.').to_string(),
+                    ca_file: t.ca_file.as_ref().map(|p| cfg.resolve_path(p)),
+                    pins: t.pin_sha256.iter().map(|p| dns_core::pin::parse_pin(p)).collect::<Result<_, _>>()?,
+                }),
+            },
             update_keys,
             update_policy: crate::update::compile_policy(&zc.update_policy).map_err(|e| format!("zone {}: update_policy: {e}", zc.name))?,
             file,
@@ -372,7 +415,163 @@ impl ZoneEntry {
         // Keep the content and its ETag consistent under concurrent updates.
         let _g = lock(&self.write_lock);
         let cur = self.current()?;
-        if self.is_signed() { lock(&self.source).clone().map(|z| (z, cur.serial())) } else { Some(((*cur).clone(), cur.serial())) }
+        let src = lock(&self.source).clone();
+        Some(((*src.unwrap_or_else(|| Arc::clone(&cur))).clone(), cur.serial()))
+    }
+
+    /// The zone as record editors see it: what is published, but with ANAME records instead
+    /// of the addresses that stand for them. Its serial is the published one.
+    pub fn editing_view(&self) -> Option<ZoneRef> {
+        let _g = (self.kind == ZoneKind::Primary).then(|| lock(&self.write_lock));
+        let cur = self.current()?;
+        let Some(src) = lock(&self.source).clone().filter(|s| s.has_aname()) else { return Some(cur) };
+        if !self.is_signed() {
+            return Some(src);
+        }
+        let mut recs = src.all_records();
+        cur.for_each_record(|r| {
+            if dns_core::dnssec::is_dnssec_type(r.record_type()) {
+                recs.push(r);
+            }
+        });
+        Zone::from_records(&self.name, recs).ok().map(Arc::new)
+    }
+
+    // ---------------- ANAME ----------------
+
+    fn alias_names(src: &Zone) -> Vec<Name> {
+        crate::alias::records(src).unwrap_or_default().into_iter().map(|(_, _, t)| t).collect()
+    }
+
+    /// ANAME targets to look up at `now`.
+    pub fn aliases_due(&self, now: u64) -> Vec<Name> {
+        let Some(src) = lock(&self.source).clone().filter(|s| s.has_aname()) else { return Vec::new() };
+        let table = lock(&self.aliases);
+        let mut names = Self::alias_names(&src);
+        names.sort();
+        names.dedup();
+        names.retain(|n| table.get(n).is_none_or(|t| t.next_unix <= now));
+        names
+    }
+
+    /// ANAME records with the state of their targets.
+    pub fn alias_status(&self) -> Vec<AliasStatus> {
+        let Some(src) = lock(&self.source).clone().filter(|s| s.has_aname()) else { return Vec::new() };
+        let table = lock(&self.aliases);
+        crate::alias::records(&src)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, ttl, target)| {
+                let t = table.get(&target).cloned().unwrap_or_default();
+                AliasStatus {
+                    name: name.to_string(),
+                    target: target.to_string(),
+                    ttl,
+                    addresses: t.addresses,
+                    checked_unix: t.checked_unix,
+                    changed_unix: t.changed_unix,
+                    next_unix: (t.next_unix != 0).then_some(t.next_unix),
+                    error: t.error,
+                }
+            })
+            .collect()
+    }
+
+    /// Is the target of a record about to be added unknown so far?
+    pub fn alias_unknown(&self, target: &Name) -> bool {
+        self.kind == ZoneKind::Primary && !lock(&self.aliases).contains(target)
+    }
+
+    /// Remember addresses for a record about to be added, so that its first version is
+    /// published with them. Targets in use are left to [`Self::apply_aliases`].
+    pub fn learn_aliases(&self, found: Vec<(Name, Found)>) {
+        let _g = lock(&self.write_lock);
+        let used = lock(&self.source).clone().map(|s| Self::alias_names(&s)).unwrap_or_default();
+        let mut table = lock(&self.aliases);
+        for (target, f) in found {
+            if !table.contains(&target) && !used.iter().any(|u| crate::alias::key(u) == crate::alias::key(&target)) {
+                table.update(&target, f, now());
+            }
+        }
+    }
+
+    /// Take over looked-up addresses. Publishes a new version of the zone when some of them
+    /// changed, and returns whether it did.
+    pub fn apply_aliases(&self, found: Vec<(Name, Found)>) -> Result<bool, String> {
+        let _g = lock(&self.write_lock);
+        let Some(src) = lock(&self.source).clone().filter(|s| s.has_aname()) else { return Ok(false) };
+        let before = {
+            let mut table = lock(&self.aliases);
+            let before = table.clone();
+            let mut changed = false;
+            for (target, f) in found {
+                changed |= table.update(&target, f, now());
+            }
+            if !changed {
+                return Ok(false);
+            }
+            before
+        };
+        let signer = lock(&self.signer);
+        let Some(cur) = self.snapshot_any() else { return Ok(false) };
+        let serial = dns_core::serial::next_serial(cur.serial(), self.config.serial_strategy, now());
+        if let Err(e) = self.publish_derived(signer.as_ref(), (*src).clone(), serial) {
+            // the next lookup must see the difference again
+            *lock(&self.aliases) = before;
+            return Err(e);
+        }
+        tracing::info!(zone = %self.name, serial, "addresses of ANAME targets changed");
+        Ok(true)
+    }
+
+    /// What is published for `src`, if that is something else than `src` itself.
+    fn render(&self, signer: Option<&crate::signing::ZoneSigner>, src: &Zone) -> Result<Option<Zone>, String> {
+        let expanded =
+            if src.has_aname() { Some(crate::alias::expand(src, &lock(&self.aliases)).map_err(|e| e.to_string())?) } else { None };
+        match signer {
+            Some(s) => s.sign(expanded.as_ref().unwrap_or(src), now() as u32).map(Some),
+            None => Ok(expanded),
+        }
+    }
+
+    /// Write what a restart needs to continue with `served`.
+    fn persist_derived(&self, signed: bool, src: &Zone, served: &Zone) -> Result<(), String> {
+        if signed {
+            self.persist_signed(served)?;
+        } else {
+            let text = dns_core::zonefile::emit(&self.name, &served.all_records());
+            dns_core::zonefile::atomic_write(&self.alias_file, text.as_bytes())
+                .map_err(|e| format!("cannot save {}: {e}", self.alias_file.display()))?;
+        }
+        if src.has_aname() {
+            let mut table = lock(&self.aliases);
+            table.retain(&Self::alias_names(src));
+            table.save(&self.alias_table_file)?;
+        }
+        Ok(())
+    }
+
+    /// The zone file alone describes the zone again.
+    fn drop_alias_files(&self) {
+        for f in [&self.alias_file, &self.alias_table_file] {
+            match std::fs::remove_file(f) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    tracing::warn!(path = %f.display(), error = %e, "cannot remove a file that is not needed any more");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Journal entry for `old` -> `new`, with the edited form for zones with ANAME.
+    fn diff_for(old: &Zone, new: &Zone, old_src: Option<&Zone>, new_src: &Zone) -> Diff {
+        let (rm, add) = old.diff(new);
+        let mut d = Diff::new(old.soa().clone(), new.soa().clone(), rm, add);
+        let old_src = old_src.unwrap_or(old);
+        if old_src.has_aname() || new_src.has_aname() {
+            d.edited = Some(old_src.diff(new_src));
+        }
+        d
     }
 
     /// Replace the *entire* primary source. Unlike `modify`, this preserves
@@ -393,11 +592,11 @@ impl ZoneEntry {
         if self.is_signed() && desired.all_records().iter().any(|r| dns_core::dnssec::is_dnssec_type(r.record_type())) {
             return Err(ReplaceError::Invalid("signed-zone replacement must contain only editable source records; export the zone again to remove generated DNSSEC records".into()));
         }
-        let base = if self.is_signed() {
-            lock(&self.source).clone().ok_or_else(|| ReplaceError::Invalid("signed zone source not loaded".into()))?
-        } else {
-            (*cur).clone()
-        };
+        let old_src = lock(&self.source).clone();
+        if self.is_signed() && old_src.is_none() {
+            return Err(ReplaceError::Invalid("signed zone source not loaded".into()));
+        }
+        let base = old_src.clone().unwrap_or_else(|| Arc::clone(&cur));
         let (rm, add) = base.diff(&desired);
         let mut proposed_soa = desired.soa().clone();
         let requested_serial = desired.serial();
@@ -423,33 +622,40 @@ impl ZoneEntry {
         }
         let new_src = desired.with_soa(soa).map_err(|e| ReplaceError::Invalid(e.to_string()))?;
 
-        // Validate that the DNSSEC signer can produce the new snapshot *before*
-        // changing the authoritative source file. On a signer failure the live
-        // zone and its source file must both remain unchanged.
-        let signed = {
-            let guard = lock(&self.signer);
-            guard.as_ref().map(|s| s.sign(&new_src, now() as u32)).transpose().map_err(ReplaceError::Invalid)?
-        };
-        // The signed cache is written first: it is expendable if the subsequent
+        // Validate that the published form (signatures, ANAME addresses) can be produced
+        // *before* changing the authoritative source file. On a failure the live zone and
+        // its source file must both remain unchanged.
+        let served = self.render(lock(&self.signer).as_ref(), &new_src).map_err(ReplaceError::Invalid)?;
+        self.commit(&cur, old_src.as_deref(), new_src, served).map_err(ReplaceError::Storage)?;
+        Ok(Some(ReplaceOutcome { serial: new_serial, removed: rm.len(), added: add.len(), unchanged: false }))
+    }
+
+    /// Save an edited zone and publish it.
+    fn commit(&self, cur: &Zone, old_src: Option<&Zone>, new_src: Zone, served: Option<Zone>) -> Result<(), String> {
+        // The published copy is written first: it is expendable if the subsequent
         // source-file write fails, whereas the source must never be published
-        // without a durably written signed snapshot.
-        if let Some(z) = signed.as_ref() {
-            self.persist_signed(z).map_err(ReplaceError::Storage)?;
+        // without a durably written published copy.
+        if let Some(z) = &served {
+            self.persist_derived(self.is_signed(), &new_src, z)?;
         }
         let text = dns_core::zonefile::emit(&self.name, &new_src.all_records());
         dns_core::zonefile::atomic_write(&self.file, text.as_bytes())
-            .map_err(|e| ReplaceError::Storage(format!("could not save zone file {}: {e}", self.file.display())))?;
-
-        if let Some(signed) = signed {
-            let (removed, added) = cur.diff(&signed);
-            let diff = Diff::new(cur.soa().clone(), signed.soa().clone(), removed, added);
-            self.install(signed, vec![diff]);
-            *lock(&self.source) = Some(new_src);
-        } else {
-            let diff = Diff::new(cur.soa().clone(), new_src.soa().clone(), rm.clone(), add.clone());
-            self.install(new_src, vec![diff]);
+            .map_err(|e| format!("could not save zone file {}: {e}", self.file.display()))?;
+        if old_src.is_some_and(Zone::has_aname) && !new_src.has_aname() {
+            self.drop_alias_files();
         }
-        Ok(Some(ReplaceOutcome { serial: new_serial, removed: rm.len(), added: add.len(), unchanged: false }))
+        let diff = Self::diff_for(cur, served.as_ref().unwrap_or(&new_src), old_src, &new_src);
+        match served {
+            Some(z) => {
+                self.install(z, vec![diff]);
+                *lock(&self.source) = Some(Arc::new(new_src));
+            }
+            None => {
+                *lock(&self.source) = None;
+                self.install(new_src, vec![diff]);
+            }
+        }
+        Ok(())
     }
 
     /// DS records to publish in the parent (signed zones).
@@ -511,20 +717,21 @@ impl ZoneEntry {
         std::io::BufReader::new(file).read_line(&mut line).is_ok() && line.trim_end() == SIGNED_CACHE_FORMAT
     }
 
-    /// Sign `src` with `serial` and publish it (signed zones only).
-    fn publish_signed(&self, signer: &crate::signing::ZoneSigner, src: Zone, serial: u32) -> Result<(), String> {
+    /// Publish `src` with `serial`: signed, and with addresses in place of ANAME records.
+    fn publish_derived(&self, signer: Option<&crate::signing::ZoneSigner>, src: Zone, serial: u32) -> Result<(), String> {
         let src = Self::with_serial(&src, serial)?;
-        let signed = signer.sign(&src, now() as u32)?;
+        let served = match self.render(signer, &src)? {
+            Some(z) => z,
+            None => src.clone(),
+        };
+        let old_src = lock(&self.source).clone();
         let diffs = match self.snapshot_any() {
-            Some(old) => {
-                let (rm, add) = old.diff(&signed);
-                vec![Diff::new(old.soa().clone(), signed.soa().clone(), rm, add)]
-            }
+            Some(old) => vec![Self::diff_for(&old, &served, old_src.as_deref(), &src)],
             None => Vec::new(),
         };
-        self.persist_signed(&signed)?;
-        self.install(signed, diffs);
-        *lock(&self.source) = Some(src);
+        self.persist_derived(signer.is_some(), &src, &served)?;
+        self.install(served, diffs);
+        *lock(&self.source) = Some(Arc::new(src));
         Ok(())
     }
 
@@ -534,8 +741,11 @@ impl ZoneEntry {
         let signed = self.is_signed();
         let keep = |r: &Record| !(signed && dns_core::dnssec::is_dnssec_type(r.record_type()));
         let new = Zone::from_file(&self.file, &self.name, usize::MAX, &keep).map_err(|e| format!("{}: {e}", self.file.display()))?;
-        if self.is_signed() {
-            return self.load_signed(new);
+        // Without ANAME left, the serial in the file may still be behind the published one.
+        if signed || new.has_aname() || self.alias_file.is_file() {
+            let changed = self.load_derived(new)?;
+            self.loaded_from_file();
+            return Ok(changed);
         }
         let cur = self.snapshot_any();
         let changed = match &cur {
@@ -562,68 +772,80 @@ impl ZoneEntry {
                 }
             }
         };
+        self.loaded_from_file();
+        Ok(changed)
+    }
+
+    fn loaded_from_file(&self) {
         self.update_status(|s| {
             s.source = Some(self.file.display().to_string());
             s.last_success_unix = Some(now());
             s.last_error = None;
         });
-        Ok(changed)
     }
 
-    fn load_signed(&self, src: Zone) -> Result<bool, String> {
+    /// Load a zone whose published form is made from the file: signed, with ANAME, or both.
+    /// The published serial moves on by itself, so a serial in the file that is behind it
+    /// is no error.
+    fn load_derived(&self, src: Zone) -> Result<bool, String> {
         // refresh keys from disk (rollover: keys added/removed)
         if let (Some(dir), Some(d)) = (&self.keys_dir, &self.config.dnssec) {
             let fresh = crate::signing::ZoneSigner::load(d, dir, &self.name)?;
             *lock(&self.signer) = Some(fresh);
         }
         let signer_guard = lock(&self.signer);
-        let Some(signer) = signer_guard.as_ref() else { return Err("signer missing".into()) };
+        let signer = signer_guard.as_ref();
         let t = now() as u32;
-        let same_source = |a: &Zone| {
-            let (rm, add) = a.diff(&src);
-            rm.is_empty() && add.is_empty()
+        let same = |a: &Zone, b: &Zone| {
+            let (rm, add) = a.diff(b);
+            rm.is_empty() && add.is_empty() && a.same_soa_fields(b)
         };
-        let cur = self.snapshot_any();
-        // Startup: reuse the persisted signed zone if it matches the source and keys.
-        if cur.is_none()
-            && self.signed_file.is_file()
-            && let Ok(signed) = Zone::from_file(&self.signed_file, &self.name, usize::MAX, &|_| true)
-        {
-            let unsigned = signed.without_dnssec().ok();
-            let reusable = self.signed_cache_current()
-                && unsigned.as_ref().is_some_and(&same_source)
-                && signer.keys_match(&signed, t)
-                && !signer.needs_resign(&signed, t)
-                && !dns_core::serial::is_newer(src.serial(), signed.serial());
-            let prev_serial = signed.serial();
-            if reusable {
-                let serial = signed.serial();
-                self.install(signed, Vec::new());
-                *lock(&self.source) = Some(Self::with_serial(&src, serial)?);
-                tracing::info!(zone = %self.name, serial, "loaded persisted signed zone");
-                return Ok(true);
-            }
-            let serial = if dns_core::serial::is_newer(src.serial(), prev_serial) { src.serial() } else { prev_serial.wrapping_add(1) };
-            self.publish_signed(signer, src, serial)?;
-            return Ok(true);
-        }
-        match cur {
-            None => {
-                let serial = src.serial();
-                self.publish_signed(signer, src, serial)?;
-                Ok(true)
-            }
-            Some(signed) => {
-                let unchanged = lock(&self.source).as_ref().is_some_and(&same_source);
-                if unchanged && signer.keys_match(&signed, t) && !signer.needs_resign(&signed, t) {
+        let signatures_ok = |z: &Zone| signer.is_none_or(|s| s.keys_match(z, t) && !s.needs_resign(z, t));
+        let previous = match self.snapshot_any() {
+            Some(cur) => {
+                let unchanged = lock(&self.source).as_ref().is_some_and(|s| same(s, &src));
+                if unchanged && signatures_ok(&cur) && !dns_core::serial::is_newer(src.serial(), cur.serial()) {
                     return Ok(false);
                 }
-                let serial =
-                    if dns_core::serial::is_newer(src.serial(), signed.serial()) { src.serial() } else { signed.serial().wrapping_add(1) };
-                self.publish_signed(signer, src, serial)?;
-                Ok(true)
+                Some(cur.serial())
             }
+            // Startup: reuse the saved published zone if it matches the source and keys.
+            None => {
+                let file = if signer.is_some() { &self.signed_file } else { &self.alias_file };
+                let saved = if file.is_file() { Zone::from_file(file, &self.name, usize::MAX, &|_| true).ok() } else { None };
+                if let Some(saved) = saved {
+                    let serial = saved.serial();
+                    let expected =
+                        if src.has_aname() { Some(crate::alias::expand(&src, &lock(&self.aliases)).map_err(|e| e.to_string())?) } else { None };
+                    let expected = expected.as_ref().unwrap_or(&src);
+                    let matches = match signer {
+                        Some(_) => self.signed_cache_current() && saved.without_dnssec().is_ok_and(|z| same(&z, expected)),
+                        None => same(&saved, expected),
+                    };
+                    if matches && signatures_ok(&saved) && !dns_core::serial::is_newer(src.serial(), serial) {
+                        self.install(saved, Vec::new());
+                        *lock(&self.source) = Some(Arc::new(Self::with_serial(&src, serial)?));
+                        tracing::info!(zone = %self.name, serial, "loaded the saved published zone");
+                        return Ok(true);
+                    }
+                    Some(serial)
+                } else {
+                    None
+                }
+            }
+        };
+        let serial = match previous {
+            Some(p) if !dns_core::serial::is_newer(src.serial(), p) => p.wrapping_add(1),
+            _ => src.serial(),
+        };
+        self.publish_derived(signer, src, serial)?;
+        // An unsigned zone without ANAME whose file has caught up needs no published copy.
+        let done = lock(&self.source).as_ref().is_some_and(|s| !s.has_aname()) && signer.is_none();
+        if done && !previous.is_some_and(|p| serial == p.wrapping_add(1)) {
+            self.drop_alias_files();
+            *lock(&self.source) = None;
         }
+        Ok(true)
     }
 
     /// Run the key rollover plan, then re-sign when signatures approach expiry or the key
@@ -642,7 +864,7 @@ impl ZoneEntry {
             return Ok(false);
         }
         let serial = dns_core::serial::next_serial(cur.serial(), self.config.serial_strategy, now());
-        self.publish_signed(signer, src, serial)?;
+        self.publish_derived(Some(signer), (*src).clone(), serial)?;
         tracing::info!(zone = %self.name, serial, "zone re-signed");
         Ok(true)
     }
@@ -674,7 +896,11 @@ impl ZoneEntry {
         if removed.iter().chain(added.iter()).any(|r| self.is_signed() && dns_core::dnssec::is_dnssec_type(r.record_type())) {
             return Err("DNSSEC records of a signed zone are managed automatically".into());
         }
-        let base = if self.is_signed() { lock(&self.source).clone().ok_or("source not loaded")? } else { (*cur).clone() };
+        let old_src = lock(&self.source).clone();
+        if self.is_signed() && old_src.is_none() {
+            return Err("source not loaded".into());
+        }
+        let base = old_src.clone().unwrap_or_else(|| Arc::clone(&cur));
         let mut soa = base.soa().clone();
         let new_serial = dns_core::serial::next_serial(cur.serial(), self.config.serial_strategy, now());
         if let RData::SOA(s) = &mut soa.data {
@@ -687,27 +913,10 @@ impl ZoneEntry {
         if rm.is_empty() && add.is_empty() {
             return Ok(Some(cur.serial()));
         }
-        // Sign and persist the signed cache *before* touching the primary
-        // source file. If signing or writing its cache fails, reject the
-        // request with both authoritative source and live snapshot unchanged.
-        let signed = {
-            let signer_guard = lock(&self.signer);
-            signer_guard.as_ref().map(|s| s.sign(&new_src, now() as u32)).transpose()?
-        };
-        if let Some(z) = signed.as_ref() {
-            self.persist_signed(z)?;
-        }
-        let text = dns_core::zonefile::emit(&self.name, &new_src.all_records());
-        dns_core::zonefile::atomic_write(&self.file, text.as_bytes()).map_err(|e| e.to_string())?;
-        if let Some(signed) = signed {
-            let (removed, added) = cur.diff(&signed);
-            let diff = Diff::new(cur.soa().clone(), signed.soa().clone(), removed, added);
-            self.install(signed, vec![diff]);
-            *lock(&self.source) = Some(new_src);
-        } else {
-            let diff = Diff::new(cur.soa().clone(), new_src.soa().clone(), rm, add);
-            self.install(new_src, vec![diff]);
-        }
+        // Produce the published form *before* touching the primary source file. If that or
+        // writing it fails, reject the request with both source and live snapshot unchanged.
+        let served = self.render(lock(&self.signer).as_ref(), &new_src)?;
+        self.commit(&cur, old_src.as_deref(), new_src, served)?;
         Ok(Some(new_serial))
     }
 

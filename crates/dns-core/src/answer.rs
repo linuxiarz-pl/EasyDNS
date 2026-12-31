@@ -51,6 +51,8 @@ pub struct Answer {
     pub source: Source,
     /// Free-form note (upstream used, block reason) for logs.
     pub note: Option<String>,
+    /// Extended DNS Error to give the client (RFC 8914).
+    pub ede: Option<crate::ede::Ede>,
 }
 
 impl Answer {
@@ -63,6 +65,7 @@ impl Answer {
             security: Security::Indeterminate,
             source,
             note: None,
+            ede: None,
         }
     }
     pub fn servfail(source: Source, note: impl Into<String>) -> Self {

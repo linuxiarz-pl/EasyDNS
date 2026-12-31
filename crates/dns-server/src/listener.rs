@@ -113,8 +113,20 @@ fn dispatch(shared: &Arc<Shared>, sock: &Arc<UdpSocket>, inflight: &Arc<Semaphor
     if pkt.len() < 12 {
         return None;
     }
+    let cookie = match crate::cookies::take(shared, pkt, peer, Transport::Udp) {
+        crate::cookies::Taken::No => None,
+        crate::cookies::Taken::Yes(r) => Some(r),
+        crate::cookies::Taken::Done(b) => return Some(b),
+    };
+    let pkt = cookie.as_ref().map_or(pkt, |c| c.raw.as_slice());
+    // response rate limiting is for clients whose address may be forged
+    let finish = move |shared: &Shared, cookie: &Option<crate::cookies::Request>, b: Vec<u8>| match cookie {
+        Some(c) if c.valid => c.finish(b),
+        Some(c) => crate::handler::rrl_filter(shared, peer, b).and_then(|b| c.finish(b)),
+        None => crate::handler::rrl_filter(shared, peer, b),
+    };
     let pre = match crate::handler::udp_fast_path(shared, pkt, peer) {
-        crate::handler::FastPath::Hit(b) => return crate::handler::rrl_filter(shared, peer, b),
+        crate::handler::FastPath::Hit(b) => return finish(shared, &cookie, b),
         crate::handler::FastPath::Miss(d) => d,
     };
     let Ok(permit) = Arc::clone(inflight).try_acquire_owned() else {
@@ -128,7 +140,7 @@ fn dispatch(shared: &Arc<Shared>, sock: &Arc<UdpSocket>, inflight: &Arc<Semaphor
     tokio::spawn(async move {
         shared.metrics.inflight.fetch_add(1, Ordering::Relaxed);
         if let Reply::One(b) = crate::handler::handle_with(&shared, &pkt, peer, Transport::Udp, pre).await
-            && let Some(b) = crate::handler::rrl_filter(&shared, peer, b)
+            && let Some(b) = finish(&shared, &cookie, b)
         {
             let _ = sock.send_to(&b, peer).await;
         }

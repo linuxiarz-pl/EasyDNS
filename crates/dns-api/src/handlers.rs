@@ -226,6 +226,7 @@ pub async fn zone_show(State(st): St, Path(zone): Path<String>) -> Response {
     if let Some(d) = e.dnssec_status() {
         v["dnssec"] = d;
     }
+    v["aliases"] = json!(e.alias_status());
     ([(header::ETAG, etag(serial))], Json(v)).into_response()
 }
 
@@ -342,7 +343,7 @@ pub async fn zone_create(State(st): St, Extension(c): Extension<Caller>, Json(b)
             Ok(r) => r,
             Err(e) => return error(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string()),
         };
-        if let Err(e) = dns_authoritative::Zone::from_records(&name, records) {
+        if let Err(e) = dns_authoritative::Zone::from_records(&name, records).and_then(|z| dns_authoritative::alias::records(&z).map(drop)) {
             return error(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string());
         }
         Some(text)
@@ -373,6 +374,7 @@ pub async fn zone_create(State(st): St, Extension(c): Extension<Caller>, Json(b)
         file: file.clone(),
         transfer_acl: b.transfer_acl,
         transfer_tsig_key: None,
+        transfer_require_tls: false,
         notify: b.notify,
         notify_tsig_key: None,
         primaries: b.primaries,
@@ -418,6 +420,8 @@ pub struct ZoneSettings {
     views: Option<Vec<String>>,
     transfer_tsig_key: Option<String>,
     notify_tsig_key: Option<String>,
+    // Hand the zone out only over TLS or QUIC.
+    transfer_require_tls: Option<bool>,
     // Secondary fetch settings (including the outgoing transfer TSIG key).
     transfer: Option<dns_config::TransferClientConfig>,
     // Primary IXFR history depth and authenticated RFC 2136 updates.
@@ -488,6 +492,9 @@ pub async fn zone_settings(
     }
     if let Some(v) = b.notify_tsig_key {
         z.notify_tsig_key = if v.is_empty() { None } else { Some(v) };
+    }
+    if let Some(v) = b.transfer_require_tls {
+        z.transfer_require_tls = v;
     }
     if let Some(v) = b.transfer {
         if z.zone_type != ZoneType::Secondary {
@@ -589,6 +596,7 @@ pub async fn zone_replace(
         Ok(z) => z,
         Err(err) => return error(StatusCode::UNPROCESSABLE_ENTITY, &err.to_string()),
     };
+    dns_server::aliases::prepare(&st.server.shared, &e, &new.records_of_type(RecordType::ANAME)).await;
     match e.replace_primary(new, cur.serial()) {
         Ok(Some(result)) => {
             if !result.unchanged {
@@ -673,8 +681,8 @@ pub async fn records_list(State(st): St, Path(zone): Path<String>, Query(p): Que
         Ok(e) => e,
         Err(r) => return r,
     };
-    let Some(z) = e.current() else { return error(StatusCode::SERVICE_UNAVAILABLE, "zone not loaded or expired") };
-    let want_type = p.rtype.as_deref().map(|t| t.to_ascii_uppercase());
+    let Some(z) = e.editing_view() else { return error(StatusCode::SERVICE_UNAVAILABLE, "zone not loaded or expired") };
+    let want_type = p.rtype.as_deref().map(|t| t.to_ascii_uppercase()).map(|t| if t == "ALIAS" { "ANAME".into() } else { t });
     let all: Vec<Value> = z
         .all_records()
         .iter()
@@ -738,7 +746,7 @@ pub(crate) fn build_record(zone: &Name, b: &RecordBody) -> Result<Record, String
     if !zone.zone_of(&name) {
         return Err("record name outside zone".into());
     }
-    let rtype: RecordType = b.rtype.to_ascii_uppercase().parse().map_err(|_| "unknown record type")?;
+    let rtype: RecordType = dns_core::names::parse_rtype(&b.rtype).ok_or("unknown record type")?;
     if matches!(rtype, RecordType::SOA) {
         return Err("SOA is managed automatically; use PUT /zones/{zone}".into());
     }
@@ -776,7 +784,7 @@ pub async fn record_show(State(st): St, Path((zone, id)): Path<(String, String)>
         Ok(e) => e,
         Err(r) => return r,
     };
-    let Some(cur) = e.current() else { return error(StatusCode::SERVICE_UNAVAILABLE, "zone not loaded or expired") };
+    let Some(cur) = e.editing_view() else { return error(StatusCode::SERVICE_UNAVAILABLE, "zone not loaded or expired") };
     match cur.all_records().into_iter().find(|r| record_id(r) == id) {
         Some(rec) => ([(header::ETAG, etag(cur.serial()))], Json(record_json(&rec))).into_response(),
         None => error(StatusCode::NOT_FOUND, "record not found"),
@@ -785,7 +793,7 @@ pub async fn record_show(State(st): St, Path((zone, id)): Path<(String, String)>
 
 /// Apply a change worked out from the snapshot `cur`; refused if the zone moved on.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn change(
+pub(crate) async fn change(
     st: &ApiState,
     c: &Caller,
     e: &Arc<ZoneEntry>,
@@ -801,6 +809,7 @@ pub(crate) fn change(
     if let Err(r) = check_if_match(h, cur.serial()) {
         return r;
     }
+    dns_server::aliases::prepare(&st.server.shared, e, &added).await;
     match e.modify_if_serial(cur.serial(), &removed, &added) {
         Ok(None) => error(StatusCode::PRECONDITION_FAILED, "zone changed during edit; reload records and retry with a fresh ETag"),
         Ok(Some(serial)) => {
@@ -828,12 +837,12 @@ pub async fn record_add(
         Ok(e) => e,
         Err(r) => return r,
     };
-    let Some(cur) = e.current() else { return error(StatusCode::SERVICE_UNAVAILABLE, "zone not loaded or expired") };
+    let Some(cur) = e.editing_view() else { return error(StatusCode::SERVICE_UNAVAILABLE, "zone not loaded or expired") };
     let rec = match build_record(&e.name, &b) {
         Ok(r) => r,
         Err(m) => return error(StatusCode::BAD_REQUEST, &m),
     };
-    change(&st, &c, &e, &cur, &h, vec![], vec![rec], "record-add")
+    change(&st, &c, &e, &cur, &h, vec![], vec![rec], "record-add").await
 }
 
 pub async fn record_update(
@@ -847,13 +856,13 @@ pub async fn record_update(
         Ok(e) => e,
         Err(r) => return r,
     };
-    let Some(cur) = e.current() else { return error(StatusCode::SERVICE_UNAVAILABLE, "zone not loaded or expired") };
+    let Some(cur) = e.editing_view() else { return error(StatusCode::SERVICE_UNAVAILABLE, "zone not loaded or expired") };
     let Some(old) = find_record(&cur, &id) else { return error(StatusCode::NOT_FOUND, "record not found") };
     let rec = match build_record(&e.name, &b) {
         Ok(r) => r,
         Err(m) => return error(StatusCode::BAD_REQUEST, &m),
     };
-    change(&st, &c, &e, &cur, &h, vec![old], vec![rec], "record-update")
+    change(&st, &c, &e, &cur, &h, vec![old], vec![rec], "record-update").await
 }
 
 pub async fn record_delete(
@@ -866,9 +875,9 @@ pub async fn record_delete(
         Ok(e) => e,
         Err(r) => return r,
     };
-    let Some(cur) = e.current() else { return error(StatusCode::SERVICE_UNAVAILABLE, "zone not loaded or expired") };
+    let Some(cur) = e.editing_view() else { return error(StatusCode::SERVICE_UNAVAILABLE, "zone not loaded or expired") };
     let Some(old) = find_record(&cur, &id) else { return error(StatusCode::NOT_FOUND, "record not found") };
-    change(&st, &c, &e, &cur, &h, vec![old], vec![], "record-delete")
+    change(&st, &c, &e, &cur, &h, vec![old], vec![], "record-delete").await
 }
 
 pub async fn zone_notify(State(st): St, Extension(c): Extension<Caller>, Path(zone): Path<String>) -> Response {
@@ -2047,6 +2056,7 @@ pub async fn api_query(State(st): St, Query(q): Query<DnsQ>) -> Response {
             "aa": ex.message.metadata.authoritative,
             "answers": ex.message.answers.iter().map(record_json).collect::<Vec<_>>(),
             "authority": ex.message.authorities.iter().map(record_json).collect::<Vec<_>>(),
+            "ede": dns_core::ede::of(&ex.message).map(|e| json!({ "code": e.code, "name": dns_core::ede::name(e.code), "text": e.text })),
             "elapsed_ms": ex.elapsed.as_secs_f64() * 1000.0,
         })),
         Err(e) => error(StatusCode::BAD_GATEWAY, &e.to_string()),

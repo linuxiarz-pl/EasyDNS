@@ -318,7 +318,7 @@ const MAX_ATTEMPTS: usize = 10;
 
 /// One try; `None` when somebody else changed the zone meanwhile.
 fn attempt(entry: &ZoneEntry, msg: &Message) -> Option<UpdateOutcome> {
-    let Some(zone) = entry.current() else {
+    let Some(zone) = entry.editing_view() else {
         return Some(fail(ResponseCode::ServFail, "zone not loaded"));
     };
     if let Err(o) = check_prereqs(&zone, &msg.answers) {

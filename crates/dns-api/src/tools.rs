@@ -107,7 +107,7 @@ pub async fn records_search(State(st): St, Query(q): Query<Search>) -> Response 
     let search = move || {
         let (mut items, mut total) = (Vec::new(), 0usize);
         for e in rt.zones.all() {
-            let Some(zone) = e.current() else { continue };
+            let Some(zone) = e.editing_view() else { continue };
             let editable = e.kind == ZoneKind::Primary;
             zone.for_each_record(|r| {
                 let t = r.record_type();
@@ -241,7 +241,7 @@ pub async fn records_replace(State(st): St, Extension(c): Extension<Caller>, Jso
             if limited && !only.contains_key(&e.lname) {
                 continue;
             }
-            let Some(cur) = e.current() else { continue };
+            let Some(cur) = e.editing_view() else { continue };
             let (mut removed, mut added, mut untouched) = (Vec::new(), Vec::new(), Vec::new());
             cur.for_each_record(|r| {
                 if r.record_type() == RecordType::SOA || dns_core::dnssec::is_dnssec_type(r.record_type()) {
@@ -470,6 +470,11 @@ pub async fn zone_check(State(st): St, Path(zone): Path<String>) -> Response {
     // 1. The zone by itself.
     let (mut targets, mut txt, mut has_mx, mut has_caa) = (BTreeMap::<LowerName, (Name, &str)>::new(), Vec::new(), false, false);
     let mut truncated = false;
+    for a in e.alias_status() {
+        if a.error.is_some() || a.checked_unix.is_some() && a.addresses.is_empty() {
+            add("warning", "alias-unresolved", &Name::from_ascii(&a.name).unwrap_or_default(), a.target);
+        }
+    }
     {
         let mut ttls: BTreeMap<(LowerName, RecordType), u32> = BTreeMap::new();
         let mut uneven = BTreeSet::new();

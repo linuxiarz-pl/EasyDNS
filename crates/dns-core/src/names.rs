@@ -45,6 +45,7 @@ pub fn parse_rtype(s: &str) -> Option<crate::proto::rr::RecordType> {
         return Some(RecordType::from(n));
     }
     match u.as_str() {
+        "ALIAS" => Some(RecordType::ANAME), // the name other servers use
         "DHCID" => Some(RecordType::from(49)),
         "*" => None,
         _ => u.parse::<RecordType>().ok().filter(|t| !matches!(t, RecordType::Unknown(_))),

@@ -13,11 +13,13 @@
 //!    (recursive / forward / forward-then-recursive), with a per-route cache namespace.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod aliases;
 pub mod audit;
 pub mod blocklists;
 pub mod catalog;
 pub mod check;
 pub mod coalesce;
+pub mod cookies;
 pub mod fastpath;
 pub mod handler;
 pub mod hosts;

@@ -17,11 +17,29 @@ pub struct Diff {
     pub added: Vec<Record>,
     /// When this server got the change; unknown for entries written before 0.1.11.
     pub time_unix: Option<u64>,
+    /// Zones with ANAME: what changed in the zone as it is edited, (removed, added).
+    /// `removed`/`added` above have the published addresses instead. Both empty: only the
+    /// addresses of a target changed.
+    pub edited: Option<(Vec<Record>, Vec<Record>)>,
 }
 
 impl Diff {
     pub fn new(from_soa: Record, to_soa: Record, removed: Vec<Record>, added: Vec<Record>) -> Self {
-        Self { from_soa, to_soa, removed, added, time_unix: Some(dns_core::tsig::now()) }
+        Self { from_soa, to_soa, removed, added, time_unix: Some(dns_core::tsig::now()), edited: None }
+    }
+
+    /// Records removed and added in the zone as it is edited.
+    pub fn edits(&self) -> (&[Record], &[Record]) {
+        match &self.edited {
+            Some((r, a)) => (r, a),
+            None => (&self.removed, &self.added),
+        }
+    }
+
+    /// Only the addresses of ANAME targets changed.
+    pub fn is_alias_refresh(&self) -> bool {
+        self.edited.as_ref().is_some_and(|(r, a)| r.is_empty() && a.is_empty())
+            && self.removed.iter().chain(&self.added).any(|r| !dns_core::dnssec::is_dnssec_type(r.record_type()))
     }
 
     pub fn from_serial(&self) -> u32 {
@@ -47,6 +65,8 @@ struct Line {
     add: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     time: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edited: Option<(Vec<String>, Vec<String>)>,
 }
 
 fn enc(r: &Record) -> Option<String> {
@@ -104,6 +124,12 @@ impl Journal {
             removed: l.del.iter().map(|s| dec(s)).collect::<Option<_>>()?,
             added: l.add.iter().map(|s| dec(s)).collect::<Option<_>>()?,
             time_unix: l.time,
+            edited: match &l.edited {
+                None => None,
+                Some((r, a)) => {
+                    Some((r.iter().map(|s| dec(s)).collect::<Option<_>>()?, a.iter().map(|s| dec(s)).collect::<Option<_>>()?))
+                }
+            },
         })
     }
 
@@ -114,6 +140,10 @@ impl Journal {
             del: d.removed.iter().map(enc).collect::<Option<_>>()?,
             add: d.added.iter().map(enc).collect::<Option<_>>()?,
             time: d.time_unix,
+            edited: match &d.edited {
+                None => None,
+                Some((r, a)) => Some((r.iter().map(enc).collect::<Option<_>>()?, a.iter().map(enc).collect::<Option<_>>()?)),
+            },
         };
         serde_json::to_string(&l).ok()
     }
@@ -221,6 +251,13 @@ mod tests {
         let j2 = Journal::load(&p, 3);
         assert_eq!(j2.len(), 3);
         assert_eq!(j2.since(3).unwrap()[0].added[0].data, a(4).data);
+        // the edited form of zones with ANAME survives too
+        let mut j4 = Journal::load(&p, 3);
+        let mut d = Diff::new(soa(5), soa(6), vec![a(1)], vec![a(2)]);
+        d.edited = Some((vec![], vec![]));
+        assert!(d.is_alias_refresh());
+        j4.push(d);
+        assert!(Journal::load(&p, 3).since(5).unwrap()[0].is_alias_refresh());
         // a gap resets the journal
         let mut j3 = Journal::load(&p, 3);
         j3.push(Diff::new(soa(100), soa(101), vec![], vec![]));

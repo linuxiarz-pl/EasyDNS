@@ -7,6 +7,7 @@ use dns_authoritative::store::TransferEvent;
 use dns_authoritative::{Lookup, ZoneKind};
 use dns_config::BlockAction;
 use dns_core::answer::{Answer, Source};
+use dns_core::ede::{self, Ede};
 use dns_core::proto::op::{Message, OpCode, ResponseCode};
 use dns_core::proto::rr::rdata::{A, AAAA, TXT};
 use dns_core::proto::rr::{DNSClass, LowerName, Name, RData, Record, RecordType};
@@ -22,6 +23,8 @@ pub enum Transport {
     Udp,
     Tcp,
     Dot,
+    /// DNS over TLS 1.2: everything but private zone transfers.
+    Dot12,
     Doh,
     /// DNS over QUIC (RFC 9250).
     Doq,
@@ -34,7 +37,7 @@ impl Transport {
         match self {
             Transport::Udp => "udp",
             Transport::Tcp => "tcp",
-            Transport::Dot => "dot",
+            Transport::Dot | Transport::Dot12 => "dot",
             Transport::Doh => "doh",
             Transport::Doq => "doq",
             Transport::Doh3 => "doh3",
@@ -42,6 +45,10 @@ impl Transport {
     }
     fn stream(self) -> bool {
         self != Transport::Udp
+    }
+    /// Good enough for `transfer_require_tls` (RFC 9103, RFC 9250).
+    fn private_transfer(self) -> bool {
+        matches!(self, Transport::Dot | Transport::Doq)
     }
 }
 
@@ -80,6 +87,22 @@ struct Ctx<'a> {
 impl Ctx<'_> {
     fn ip(&self) -> IpAddr {
         dns_policy::canonical_ip(self.client.ip())
+    }
+
+    /// Say why (RFC 8914), unless `server.extended_errors` is off.
+    fn explain(&self, resp: &mut Message, code: u16, text: &str) {
+        if self.rt.cfg.server.extended_errors {
+            Ede::new(code, text).add_to(resp);
+        }
+    }
+
+    /// Why there is no data of a local zone.
+    fn explain_unloaded(&self, resp: &mut Message, entry: &dns_authoritative::ZoneEntry) {
+        if entry.is_expired() {
+            self.explain(resp, ede::INVALID_DATA, "the copy of the zone expired: no primary could be reached");
+        } else {
+            self.explain(resp, ede::NOT_READY, "the zone is not loaded yet");
+        }
     }
 
     fn encode(&self, req: &Message, mut resp: Message) -> Reply {
@@ -256,7 +279,11 @@ pub fn rrl_filter(shared: &Shared, client: SocketAddr, reply: Vec<u8>) -> Option
 
 /// Handle one raw request.
 pub async fn handle(shared: &Shared, raw: &[u8], client: SocketAddr, transport: Transport) -> Reply {
-    handle_with(shared, raw, client, transport, None).await
+    match crate::cookies::take(shared, raw, client, transport) {
+        crate::cookies::Taken::No => handle_with(shared, raw, client, transport, None).await,
+        crate::cookies::Taken::Yes(c) => c.finish_reply(handle_with(shared, &c.raw, client, transport, None).await),
+        crate::cookies::Taken::Done(b) => Reply::One(b),
+    }
 }
 
 /// Handle one raw request. `rl` is a rate-limit decision already taken by the caller,
@@ -367,6 +394,9 @@ async fn handle_inner(
     shared.metrics.query(transport.as_str(), qtype_s);
 
     let mut resp = wire::response_for(&req);
+    if !matches!(ctx.tsig, TsigStatus::Unsigned) {
+        crate::cookies::add_to_signed(shared, &req, &mut resp, client);
+    }
     // A secondary relays UPDATE unchanged (TSIG included) to its primary, which
     // authenticates it: the secondary need not know the key.
     if req.metadata.op_code == OpCode::Update
@@ -396,6 +426,7 @@ async fn handle_inner(
         OpCode::Update => handle_update(&ctx, &req, resp),
         _ => {
             resp.metadata.response_code = ResponseCode::NotImp;
+            ctx.explain(&mut resp, ede::NOT_SUPPORTED, "operation not supported");
             ctx.finish(&req, resp, Source::Local, None)
         }
     }
@@ -428,6 +459,7 @@ async fn handle_query(ctx: &Ctx<'_>, req: &Message, mut resp: Message) -> Reply 
     }
     if q.query_class != DNSClass::IN && q.query_class != DNSClass::ANY {
         resp.metadata.response_code = ResponseCode::Refused;
+        ctx.explain(&mut resp, ede::NOT_SUPPORTED, "class not supported");
         return ctx.finish(req, resp, Source::Refused, None);
     }
     if matches!(q.query_type, RecordType::AXFR | RecordType::IXFR) {
@@ -460,6 +492,7 @@ async fn handle_query(ctx: &Ctx<'_>, req: &Message, mut resp: Message) -> Reply 
         let _ = ctx.slot.zone.set(Arc::clone(&entry.queries));
         let Some(zone) = entry.current() else {
             resp.metadata.response_code = ResponseCode::ServFail;
+            ctx.explain_unloaded(&mut resp, &entry);
             return ctx.finish(req, resp, Source::Authoritative, Some("zone not loaded or expired"));
         };
         match zone.lookup(&qname, q.query_type, dnssec_ok) {
@@ -507,6 +540,9 @@ async fn handle_query(ctx: &Ctx<'_>, req: &Message, mut resp: Message) -> Reply 
                     }
                     resp.answers.extend(a.answers);
                     resp.metadata.response_code = a.rcode;
+                    if let Some(e) = &a.ede {
+                        ctx.explain(&mut resp, e.code, &e.text);
+                    }
                 }
             }
         }
@@ -516,6 +552,13 @@ async fn handle_query(ctx: &Ctx<'_>, req: &Message, mut resp: Message) -> Reply 
     // 2. Resolution is only for permitted clients.
     if !may_resolve || !req.metadata.recursion_desired {
         resp.metadata.response_code = ResponseCode::Refused;
+        if may_resolve {
+            ctx.explain(&mut resp, ede::NOT_AUTHORITATIVE, "no such zone here, and recursion was not asked for");
+        } else if req.metadata.recursion_desired {
+            ctx.explain(&mut resp, ede::PROHIBITED, "recursion is not allowed for this address");
+        } else {
+            ctx.explain(&mut resp, ede::NOT_AUTHORITATIVE, "");
+        }
         return ctx.finish(req, resp, Source::Refused, None);
     }
     // 3. Local-only names never leave the host.
@@ -541,6 +584,7 @@ async fn handle_query(ctx: &Ctx<'_>, req: &Message, mut resp: Message) -> Reply 
             tracing::info!(target: "policy", qname = %qname, list = %m.list, rule = %m.rule, category = m.category.as_deref().unwrap_or(""), "blocked");
         }
         apply_block(rt, m.action, &q.name, q.query_type, &mut resp);
+        ctx.explain(&mut resp, ede::BLOCKED, &format!("block list {}", m.list));
         let note = format!("blocked by {} ({})", m.list, m.rule);
         return ctx.finish(req, resp, Source::Blocked, Some(&note));
     }
@@ -622,8 +666,9 @@ async fn resolve_target(
             break;
         }
     }
-    let blocked = || ctx.shared.blocking_paused_until().is_none() && ctx.rt.policy.check(&cur, qtype, ip).is_some();
-    if ctx.rt.local_only.matches(&cur) || blocked() {
+    let blocked = if ctx.shared.blocking_paused_until().is_none() { ctx.rt.policy.check(&cur, qtype, ip) } else { None };
+    if ctx.rt.local_only.matches(&cur) || blocked.is_some() {
+        out.ede = blocked.map(|m| Ede::new(ede::BLOCKED, format!("block list {}", m.list)));
         out.rcode = ResponseCode::NXDomain;
         return out;
     }
@@ -631,6 +676,14 @@ async fn resolve_target(
     out.answers.append(&mut a.answers);
     out.authority.append(&mut a.authority);
     out.rcode = a.rcode;
+    out.ede = a.ede;
+    if a.security == dns_core::answer::Security::Bogus && !cd {
+        // bogus data is not returned, not as the end of a CNAME chain either
+        out.answers.clear();
+        out.authority.clear();
+        out.rcode = ResponseCode::ServFail;
+        out.ede = Some(Ede::dnssec(a.note.as_deref().unwrap_or("DNSSEC validation failed")));
+    }
     out
 }
 
@@ -674,6 +727,7 @@ async fn apply_rpz(
         }
     }
     ctx.shared.metrics.blocked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ctx.explain(&mut out, ede::BLOCKED, &format!("response policy zone {}", hit.zone));
     let note = format!("rpz {} ({})", hit.zone, hit.trigger);
     Some(ctx.finish(req, out, Source::Blocked, Some(&note)))
 }
@@ -706,6 +760,8 @@ fn finish_answer(ctx: &Ctx<'_>, req: &Message, mut resp: Message, mut a: Answer)
         resp.metadata.response_code = ResponseCode::ServFail;
         resp.metadata.authoritative = false;
         let note = a.note.take().unwrap_or_else(|| "DNSSEC validation failed".into());
+        let e = Ede::dnssec(&note);
+        ctx.explain(&mut resp, e.code, &e.text);
         return ctx.finish(req, resp, a.source, Some(&note));
     }
     resp.metadata.response_code = a.rcode;
@@ -735,6 +791,14 @@ fn finish_answer(ctx: &Ctx<'_>, req: &Message, mut resp: Message, mut a: Answer)
         }
     }
     let note = a.note.clone();
+    match &a.ede {
+        Some(e) => ctx.explain(&mut resp, e.code, &e.text),
+        None if a.rcode == ResponseCode::ServFail && a.source == Source::Recursive => {
+            ctx.explain(&mut resp, ede::NO_REACHABLE_AUTHORITY, note.as_deref().unwrap_or(""))
+        }
+        None if a.rcode == ResponseCode::Refused => ctx.explain(&mut resp, ede::NOT_AUTHORITATIVE, "no such zone here"),
+        None => {}
+    }
     ctx.finish(req, resp, a.source, note.as_deref())
 }
 
@@ -742,6 +806,12 @@ fn xfr_refuse(ctx: &Ctx<'_>, req: &Message, mut resp: Message, rcode: ResponseCo
     ctx.shared.metrics.xfr_out_refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     tracing::warn!(client = %ctx.client, zone = %req.queries[0].name, reason = why, "zone transfer refused");
     resp.metadata.response_code = rcode;
+    let code = match rcode {
+        ResponseCode::NotAuth => ede::NOT_AUTHORITATIVE,
+        ResponseCode::Refused => ede::PROHIBITED,
+        _ => ede::NOT_READY,
+    };
+    ctx.explain(&mut resp, code, why);
     ctx.finish(req, resp, Source::Refused, Some(why))
 }
 
@@ -761,6 +831,9 @@ fn handle_xfr(ctx: &Ctx<'_>, req: &Message, mut resp: Message) -> Reply {
     };
     if !allowed {
         return xfr_refuse(ctx, req, resp, ResponseCode::Refused, "client not authorised for transfer");
+    }
+    if entry.config.transfer_require_tls && !ctx.transport.private_transfer() {
+        return xfr_refuse(ctx, req, resp, ResponseCode::Refused, "zone is transferred only over TLS 1.3 or QUIC");
     }
     let Some(zone) = entry.current() else {
         return xfr_refuse(ctx, req, resp, ResponseCode::ServFail, "zone not loaded");
@@ -850,6 +923,7 @@ fn handle_notify(ctx: &Ctx<'_>, req: &Message, mut resp: Message) -> Reply {
         ctx.shared.metrics.notify_refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tracing::warn!(zone = %entry.name, client = %ctx.client, "NOTIFY refused");
         resp.metadata.response_code = ResponseCode::Refused;
+        ctx.explain(&mut resp, ede::PROHIBITED, "NOTIFY not allowed from this address");
         return ctx.finish(req, resp, Source::Refused, Some("NOTIFY not allowed"));
     }
     ctx.shared.metrics.notify_received.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -861,16 +935,18 @@ fn handle_notify(ctx: &Ctx<'_>, req: &Message, mut resp: Message) -> Reply {
 /// Relay an UPDATE to the zone's primaries over TCP and return the primary's answer.
 async fn forward_update(ctx: &Ctx<'_>, entry: &dns_authoritative::ZoneEntry, raw: &[u8], req: &Message, mut resp: Message) -> Reply {
     let actor = format!("forwarded for {}", ctx.client.ip());
+    // the way the zone comes from the primary is also the way changes go there
+    let tls = match entry.transfer_tls.as_ref().map(|t| t.target()).transpose() {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::error!(zone = %entry.name, error = %e, "UPDATE forwarding failed");
+            resp.metadata.response_code = ResponseCode::ServFail;
+            return ctx.finish(req, resp, Source::Forward, Some("UPDATE forwarding: TLS settings"));
+        }
+    };
     for p in &entry.config.primaries {
-        let r = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut s = tokio::net::TcpStream::connect(p).await?;
-            s.set_nodelay(true)?;
-            dns_core::client::write_tcp_msg(&mut s, raw).await?;
-            dns_core::client::read_tcp_msg(&mut s).await
-        })
-        .await;
-        match r {
-            Ok(Ok(answer)) if answer.len() >= 12 && answer[..2] == raw[..2] && answer[2] & 0x80 != 0 => {
+        match dns_core::client::stream_exchange_raw(*p, tls.as_ref(), raw, Duration::from_secs(5)).await {
+            Ok(answer) if answer.len() >= 12 && answer[..2] == raw[..2] && answer[2] & 0x80 != 0 => {
                 let rcode = answer[3] & 0x0f;
                 ctx.shared.audit.record(
                     &actor,
@@ -888,9 +964,8 @@ async fn forward_update(ctx: &Ctx<'_>, entry: &dns_authoritative::ZoneEntry, raw
                 ctx.shared.metrics.response(if rcode == 0 { "NOERROR" } else { "OTHER" }, Source::Forward.as_str(), ctx.start.elapsed());
                 return Reply::One(answer);
             }
-            Ok(Ok(_)) => tracing::warn!(zone = %entry.name, primary = %p, "UPDATE forwarding: invalid answer from the primary"),
-            Ok(Err(e)) => tracing::warn!(zone = %entry.name, primary = %p, error = %e, "UPDATE forwarding failed"),
-            Err(_) => tracing::warn!(zone = %entry.name, primary = %p, "UPDATE forwarding timed out"),
+            Ok(_) => tracing::warn!(zone = %entry.name, primary = %p, "UPDATE forwarding: invalid answer from the primary"),
+            Err(e) => tracing::warn!(zone = %entry.name, primary = %p, error = %e, "UPDATE forwarding failed"),
         }
     }
     ctx.shared.audit.record(&actor, "dns-update-forward", &entry.name.to_string(), "error", "no primary answered");

@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use dns_config::TransferPreference;
-use dns_core::client::{QueryOptions, TransferKind, TransferLimits, query, transfer};
+use dns_core::client::{QueryOptions, TlsTarget, TransferKind, TransferLimits, query, query_tls, transfer_via};
 use dns_core::proto::rr::{RData, RecordType};
 use dns_core::tsig::now;
 use serde::{Deserialize, Serialize};
@@ -144,7 +144,7 @@ pub enum RefreshOutcome {
     Updated { serial: u32, kind: &'static str },
 }
 
-async fn primary_serial(e: &ZoneEntry, primary: SocketAddr) -> Result<u32, String> {
+async fn primary_serial(e: &ZoneEntry, tls: Option<&TlsTarget>, primary: SocketAddr) -> Result<u32, String> {
     let opts = QueryOptions {
         timeout: Duration::from_secs(3),
         retries: 1,
@@ -152,21 +152,25 @@ async fn primary_serial(e: &ZoneEntry, primary: SocketAddr) -> Result<u32, Strin
         tsig: e.client_key.clone(),
         ..Default::default()
     };
-    let ex = query(primary, &e.name, RecordType::SOA, &opts).await.map_err(|err| err.to_string())?;
-    if !ex.message.metadata.authoritative {
+    let message = match tls {
+        Some(t) => query_tls(primary, t, &e.name, RecordType::SOA, &opts).await,
+        None => query(primary, &e.name, RecordType::SOA, &opts).await.map(|ex| ex.message),
+    }
+    .map_err(|err| format!("{primary}: {err}"))?;
+    if !message.metadata.authoritative {
         return Err(format!("{primary} is not authoritative for {}", e.name));
     }
-    ex.message
+    message
         .answers
         .iter()
         .find_map(|r| match &r.data {
             RData::SOA(s) if r.name.eq_ignore_root(&e.name) => Some(s.serial),
             _ => None,
         })
-        .ok_or_else(|| format!("{primary}: no SOA in answer ({})", ex.message.metadata.response_code))
+        .ok_or_else(|| format!("{primary}: no SOA in answer ({})", message.metadata.response_code))
 }
 
-async fn do_transfer(e: &ZoneEntry, primary: SocketAddr, ixfr: bool) -> Result<RefreshOutcome, String> {
+async fn do_transfer(e: &ZoneEntry, tls: Option<&TlsTarget>, primary: SocketAddr, ixfr: bool) -> Result<RefreshOutcome, String> {
     let current = e.snapshot_any();
     let kind = match (&current, ixfr) {
         (Some(z), true) => TransferKind::Ixfr { current_soa: Box::new(z.soa().clone()) },
@@ -175,12 +179,12 @@ async fn do_transfer(e: &ZoneEntry, primary: SocketAddr, ixfr: bool) -> Result<R
     let label = if matches!(kind, TransferKind::Axfr) { "AXFR" } else { "IXFR" };
     let limits = TransferLimits { timeout: e.config.transfer.timeout, max_records: e.max_records, ..Default::default() };
     let started = Instant::now();
-    let res = transfer(primary, &e.name, &kind, e.client_key.as_ref(), limits).await;
+    let res = transfer_via(primary, tls, &e.name, &kind, e.client_key.as_ref(), limits).await;
     let mut ev = TransferEvent {
         time_unix: now(),
         direction: "in",
         kind: label.to_string(),
-        peer: primary.to_string(),
+        peer: if tls.is_some() { format!("{primary} (TLS)") } else { primary.to_string() },
         serial: None,
         records: 0,
         ok: false,
@@ -244,8 +248,10 @@ async fn do_transfer(e: &ZoneEntry, primary: SocketAddr, ixfr: bool) -> Result<R
 pub async fn refresh_once(e: &ZoneEntry) -> Result<RefreshOutcome, String> {
     let _refresh_guard = e.refresh_lock.lock().await;
     let mut errors = Vec::new();
+    let tls = e.transfer_tls.as_ref().map(crate::store::TransferTls::target).transpose()?;
+    let tls = tls.as_ref();
     for &primary in &e.config.primaries {
-        let remote = match primary_serial(e, primary).await {
+        let remote = match primary_serial(e, tls, primary).await {
             Ok(s) => s,
             Err(err) => {
                 errors.push(err);
@@ -270,10 +276,10 @@ pub async fn refresh_once(e: &ZoneEntry) -> Result<RefreshOutcome, String> {
             }
         }
         let want_ixfr = e.config.transfer.prefer == TransferPreference::Ixfr && current.is_some();
-        let res = match do_transfer(e, primary, want_ixfr).await {
+        let res = match do_transfer(e, tls, primary, want_ixfr).await {
             Err(err) if want_ixfr && e.config.transfer.fallback_axfr => {
                 tracing::warn!(zone = %e.name, %primary, error = %err, "IXFR failed; falling back to AXFR");
-                do_transfer(e, primary, false).await
+                do_transfer(e, tls, primary, false).await
             }
             r => r,
         };

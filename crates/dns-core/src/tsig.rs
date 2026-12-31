@@ -32,7 +32,8 @@ pub struct TsigKey {
     pub name: Name,
     pub algorithm: TsigAlgorithm,
     secret: Vec<u8>,
-    signer: TSigner,
+    /// `None` for HMAC-MD5, which hickory and ring do not implement.
+    signer: Option<TSigner>,
 }
 
 impl std::fmt::Debug for TsigKey {
@@ -49,15 +50,49 @@ impl std::fmt::Debug for TsigKey {
 pub fn parse_algorithm(s: &str) -> CoreResult<TsigAlgorithm> {
     let n = Name::from_ascii(s.trim_end_matches('.')).map_err(|e| CoreError::Tsig(format!("bad algorithm {s}: {e}")))?;
     let alg = TsigAlgorithm::from_name(n);
-    if !alg.supported() || matches!(alg, TsigAlgorithm::HmacMd5) {
+    if !alg.supported() {
         return Err(CoreError::Tsig(format!("unsupported TSIG algorithm '{s}'")));
     }
     Ok(alg)
 }
 
+/// `hmac-md5` or its full name `hmac-md5.sig-alg.reg.int`.
+pub fn is_md5(algorithm: &str) -> bool {
+    let a = algorithm.trim_end_matches('.');
+    a.eq_ignore_ascii_case("hmac-md5") || a.eq_ignore_ascii_case("hmac-md5.sig-alg.reg.int")
+}
+
+/// HMAC-MD5 (RFC 2104).
+fn hmac_md5(key: &[u8], data: &[u8]) -> [u8; 16] {
+    use md5::{Digest, Md5};
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        block[..16].copy_from_slice(&Md5::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let pad = |x: u8| block.map(|b| b ^ x);
+    let inner = Md5::new().chain_update(pad(0x36)).chain_update(data).finalize();
+    Md5::new().chain_update(pad(0x5c)).chain_update(inner).finalize().into()
+}
+
+/// Compare without telling by the time taken where the difference is.
+fn same_mac(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| std::hint::black_box(d | (x ^ y))) == 0
+}
+
 impl TsigKey {
-    /// Build a key from its name, algorithm and base64 secret.
+    /// Build a key from its name, algorithm and base64 secret. HMAC-MD5 is refused.
     pub fn new(name: &str, algorithm: &str, secret_b64: &str) -> CoreResult<Self> {
+        Self::build(name, algorithm, secret_b64, false)
+    }
+
+    /// [`Self::new`], with HMAC-MD5 allowed: for old clients that know nothing else.
+    pub fn new_allowing_md5(name: &str, algorithm: &str, secret_b64: &str) -> CoreResult<Self> {
+        Self::build(name, algorithm, secret_b64, true)
+    }
+
+    fn build(name: &str, algorithm: &str, secret_b64: &str, allow_md5: bool) -> CoreResult<Self> {
         let secret = BASE64
             .decode(secret_b64.trim().as_bytes())
             .map_err(|e| CoreError::Tsig(format!("key {name}: secret is not valid base64: {e}")))?;
@@ -66,9 +101,16 @@ impl TsigKey {
         }
         let mut kname = crate::names::parse_name(name)?;
         kname.set_fqdn(true);
+        if is_md5(algorithm) {
+            if !allow_md5 {
+                return Err(CoreError::Tsig(format!("key {name}: HMAC-MD5 has to be allowed for this key (allow_md5: true)")));
+            }
+            return Ok(Self { name: kname, algorithm: TsigAlgorithm::HmacMd5, secret, signer: None });
+        }
         let algorithm = parse_algorithm(algorithm)?;
-        let signer =
-            TSigner::new(secret.clone(), algorithm.clone(), kname.clone(), DEFAULT_FUDGE).map_err(|e| CoreError::Tsig(e.to_string()))?;
+        let signer = Some(
+            TSigner::new(secret.clone(), algorithm.clone(), kname.clone(), DEFAULT_FUDGE).map_err(|e| CoreError::Tsig(e.to_string()))?,
+        );
         Ok(Self { name: kname, algorithm, secret, signer })
     }
 
@@ -78,15 +120,53 @@ impl TsigKey {
     }
 
     fn mac(&self, tbs: &[u8]) -> CoreResult<Vec<u8>> {
-        self.signer.sign(tbs).map_err(|e| CoreError::Tsig(e.to_string()))
+        match &self.signer {
+            Some(s) => s.sign(tbs).map_err(|e| CoreError::Tsig(e.to_string())),
+            None => Ok(hmac_md5(&self.secret, tbs).to_vec()),
+        }
+    }
+
+    fn mac_ok(&self, tbs: &[u8], mac: &[u8]) -> bool {
+        match &self.signer {
+            Some(s) => s.verify(tbs, mac).is_ok(),
+            None => same_mac(&hmac_md5(&self.secret, tbs), mac),
+        }
+    }
+
+    /// Algorithm names are domain names: case does not matter, but hickory only knows
+    /// `HMAC-MD5.SIG-ALG.REG.INT` in capitals.
+    fn same_algorithm(&self, other: &TsigAlgorithm) -> bool {
+        *other == self.algorithm || other.to_string().trim_end_matches('.').eq_ignore_ascii_case(self.algorithm.to_string().trim_end_matches('.'))
+    }
+
+    /// Check a signed request: its MAC, and the time it was signed at with the fudge.
+    fn verify_signed_request(&self, raw: &[u8]) -> Result<(Vec<u8>, u64, u64), String> {
+        let (tbs, rec) = signed_bitmessage_to_buf(raw, None, true).map_err(|e| e.to_string())?;
+        if rec.name != self.name || !self.same_algorithm(&rec.data.algorithm) {
+            return Err(format!("signed with {}, the key is for {}", rec.data.algorithm, self.algorithm));
+        }
+        if !self.mac_ok(&tbs, &rec.data.mac) {
+            return Err("wrong MAC".into());
+        }
+        Ok((rec.data.mac.clone(), rec.data.time, u64::from(rec.data.fudge)))
     }
 
     /// Sign a request in place; returns the request MAC (needed to verify the response).
     pub fn sign_request(&self, msg: &mut Message) -> CoreResult<Vec<u8>> {
         msg.signature = None;
-        let (rec, _) = self.signer.sign_message(msg, now()).map_err(|e| CoreError::Tsig(e.to_string()))?;
-        let mac = rec.data.mac.clone();
-        msg.signature = Some(rec);
+        if let Some(s) = &self.signer {
+            let (rec, _) = s.sign_message(msg, now()).map_err(|e| CoreError::Tsig(e.to_string()))?;
+            let mac = rec.data.mac.clone();
+            msg.signature = Some(rec);
+            return Ok(mac);
+        }
+        let mut tbs = msg.to_vec()?;
+        let stub = TSIG::new(self.algorithm.clone(), now(), DEFAULT_FUDGE, Vec::new(), msg.metadata.id, None, Vec::new());
+        let mut tail = Vec::new();
+        stub.emit_tsig_for_mac(&mut BinEncoder::new(&mut tail), &self.name)?;
+        tbs.extend_from_slice(&tail);
+        let mac = self.mac(&tbs)?;
+        msg.signature = Some(Box::new(make_tsig_record(self.name.clone(), stub.set_mac(mac.clone()))));
         Ok(mac)
     }
 }
@@ -132,10 +212,9 @@ pub fn verify_request(raw: &[u8], msg: &Message, ring: &KeyRing) -> TsigStatus {
     let Some(key) = ring.get(&sig.name) else {
         return TsigStatus::Invalid(format!("unknown key {}", sig.name));
     };
-    match key.signer.verify_message_byte(raw, None, true) {
-        Ok((mac, _time, range)) => {
-            let n = now();
-            if range.contains(&n) || range.end == n {
+    match key.verify_signed_request(raw) {
+        Ok((mac, time, fudge)) => {
+            if now().abs_diff(time) <= fudge {
                 TsigStatus::Valid { key: key.clone(), mac }
             } else {
                 TsigStatus::Invalid("signature time outside fudge window (BADTIME)".into())
@@ -230,7 +309,7 @@ impl ResponseVerifier {
             return Ok(false);
         }
         let (body, rec) = signed_bitmessage_to_buf(raw, None, self.first)?;
-        if rec.name != self.key.name || rec.data.algorithm != self.key.algorithm {
+        if rec.name != self.key.name || !self.key.same_algorithm(&rec.data.algorithm) {
             return Err(CoreError::Tsig("response signed with unexpected key".into()));
         }
         let mut tbs = Vec::with_capacity(body.len() + self.unsigned.len() + 64);
@@ -238,7 +317,9 @@ impl ResponseVerifier {
         tbs.extend_from_slice(&self.prev_mac);
         tbs.extend_from_slice(&self.unsigned);
         tbs.extend_from_slice(&body);
-        self.key.signer.verify(&tbs, &rec.data.mac).map_err(|_| CoreError::Tsig("response MAC verification failed (BADSIG)".into()))?;
+        if !self.key.mac_ok(&tbs, &rec.data.mac) {
+            return Err(CoreError::Tsig("response MAC verification failed (BADSIG)".into()));
+        }
         let t = rec.data.time;
         let n = now();
         let fudge = u64::from(rec.data.fudge);
@@ -295,11 +376,47 @@ mod tests {
     }
 
     #[test]
+    fn hmac_md5_vectors() {
+        // RFC 2202 section 2
+        let hex = |b: &[u8]| data_encoding::HEXLOWER.encode(b);
+        assert_eq!(hex(&hmac_md5(&[0x0b; 16], b"Hi There")), "9294727a3638bb1c13f48ef8158bfc9d");
+        assert_eq!(hex(&hmac_md5(b"Jefe", b"what do ya want for nothing?")), "750c783e6ab0b503eaa86e310a5db738");
+        assert_eq!(
+            hex(&hmac_md5(&[0xaa; 80], b"Test Using Larger Than Block-Size Key - Hash Key First")),
+            "6b1ab7fe4bd7bf8f0b62e6ce61b9d0cd"
+        );
+    }
+
+    #[test]
+    fn md5_only_when_allowed() {
+        let secret = "c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0";
+        assert!(TsigKey::new("old", "hmac-md5", secret).is_err());
+        for alg in ["hmac-md5", "HMAC-MD5.SIG-ALG.REG.INT."] {
+            chain(&TsigKey::new_allowing_md5("old", alg, secret).unwrap());
+        }
+        // a client cannot choose MD5 for a key that is for another algorithm
+        let mut ring = KeyRing::default();
+        ring.insert(TsigKey::new("old", "hmac-sha256", secret).unwrap());
+        let mut q = Message::query();
+        q.add_query(Query::query(Name::from_ascii("example.com.").unwrap(), RecordType::SOA));
+        TsigKey::new_allowing_md5("old", "hmac-md5", secret).unwrap().sign_request(&mut q).unwrap();
+        let raw = q.to_vec().unwrap();
+        assert!(matches!(verify_request(&raw, &Message::from_vec(&raw).unwrap(), &ring), TsigStatus::Invalid(_)));
+    }
+
+    #[test]
     fn multi_message_chain() {
-        let k = key();
+        chain(&key());
+    }
+
+    fn chain(k: &TsigKey) {
         let mut q = Message::query();
         q.add_query(Query::query(Name::from_ascii("example.com.").unwrap(), RecordType::AXFR));
         let mac = k.sign_request(&mut q).unwrap();
+        let mut ring = KeyRing::default();
+        ring.insert(k.clone());
+        let raw = q.to_vec().unwrap();
+        assert!(matches!(verify_request(&raw, &Message::from_vec(&raw).unwrap(), &ring), TsigStatus::Valid { .. }));
         let mut signer = ResponseSigner::new(k.clone(), mac.clone());
         let mut verifier = ResponseVerifier::new(k.clone(), mac);
         for i in 0..3u8 {

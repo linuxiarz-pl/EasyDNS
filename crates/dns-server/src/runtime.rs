@@ -22,6 +22,8 @@ pub struct Runtime {
     /// Primary files rejected during the most recent reload, not just log entries.
     pub zone_reload_errors: Vec<String>,
     pub ring: KeyRing,
+    /// Server cookies; `None` = off.
+    pub cookies: Option<dns_core::cookie::ServerCookies>,
     pub recursion_acl: Acl,
     pub views: Views,
     pub ratelimit: RateLimiter,
@@ -97,6 +99,18 @@ impl Runtime {
                 return Err(format!("policy.rpz {}: policy cname needs cname_target", r.zone));
             }
         }
+        let cookies = if cfg.server.cookies.enabled {
+            let mut secrets = cfg.cookie_secrets().map_err(|e| format!("server.cookies: {e}"))?;
+            if secrets.is_empty() {
+                // the same for the whole life of the process, reloads included
+                static RANDOM: std::sync::OnceLock<dns_core::cookie::Secret> = std::sync::OnceLock::new();
+                secrets.push(*RANDOM.get_or_init(dns_core::cookie::Secret::random));
+            }
+            Some(dns_core::cookie::ServerCookies::new(secrets))
+        } else {
+            None
+        };
+        dns_core::cookie::set_client(cfg.server.cookies.upstream);
         // Zones last: building the store has side effects (stopping removed secondaries).
         let (zones, fresh, zone_reload_errors) = ZoneStore::build(&cfg, &ring, previous.map(|p| p.zones.as_ref()))?;
         let rpz = crate::rpz::RpzSet::build(&cfg.policy.rpz, &zones)?;
@@ -114,6 +128,7 @@ impl Runtime {
             zones: Arc::new(zones),
             zone_reload_errors,
             ring,
+            cookies,
             cfg,
         };
         Ok((rt, fresh))

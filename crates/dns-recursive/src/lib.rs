@@ -809,6 +809,7 @@ impl Resolver {
                 retries: 0,
                 recursion_desired: false,
                 dnssec_ok: self.settings.dnssec,
+                cookies: true,
                 ..Default::default()
             };
             let start = Instant::now();

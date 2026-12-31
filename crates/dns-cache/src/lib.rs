@@ -243,6 +243,8 @@ impl Cache {
             r
         });
         a.note = Some("stale".into());
+        let code = if a.rcode == ResponseCode::NXDomain { dns_core::ede::STALE_NXDOMAIN } else { dns_core::ede::STALE_ANSWER };
+        a.ede = Some(dns_core::ede::Ede::new(code, "no server could be reached"));
         Some(a)
     }
 

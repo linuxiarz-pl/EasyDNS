@@ -120,13 +120,14 @@ fn absolute(s: &str, origin: &Name) -> CoreResult<Name> {
 /// keeps every record in a sorted map keyed by name. `None` (escapes, unusual syntax,
 /// other types) leaves the line to the generic parser, so the result is the same.
 fn fast(tu: &str, rd: &[String], origin: &Name) -> Option<RData> {
-    use hickory_proto::rr::rdata::{A, AAAA, CNAME, MX, NS, PTR, SRV, TXT};
+    use hickory_proto::rr::rdata::{A, AAAA, ANAME, CNAME, MX, NS, PTR, SRV, TXT};
     let name = |s: &str| -> Option<Name> { if s.contains('\\') { None } else { absolute(s, origin).ok() } };
     match (tu, rd) {
         ("A", [a]) => a.parse::<std::net::Ipv4Addr>().ok().map(|a| RData::A(A(a))),
         ("AAAA", [a]) => a.parse::<std::net::Ipv6Addr>().ok().map(|a| RData::AAAA(AAAA(a))),
         ("NS", [n]) => name(n).map(|n| RData::NS(NS(n))),
         ("CNAME", [n]) => name(n).map(|n| RData::CNAME(CNAME(n))),
+        ("ANAME" | "ALIAS", [n]) => name(n).map(|n| RData::ANAME(ANAME(n))),
         ("PTR", [n]) => name(n).map(|n| RData::PTR(PTR(n))),
         ("MX", [p, n]) => Some(RData::MX(MX::new(p.parse().ok()?, name(n)?))),
         ("SOA", [m, r, serial, refresh, retry, expire, minimum]) => {
@@ -432,6 +433,7 @@ pub fn extract_with(text: &str, origin: &Name, default_ttl: u32, sink: &mut dyn 
         }
         // pass through with explicit owner/TTL/class; a bare `@` in the data (BIND:
         // `www CNAME @`, `MX 10 @`) means the current origin, which the parser lacks
+        let tname = if tu == "ALIAS" { "ANAME" } else { tname.as_str() };
         pass.push_str(&format!("{owner} {record_ttl} {class} {tname}"));
         for t in rd {
             pass.push(' ');

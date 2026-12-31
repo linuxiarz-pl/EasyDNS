@@ -293,6 +293,8 @@ impl Server {
                 }
             }));
         }
+        // Addresses of ANAME targets.
+        tasks.push(tokio::spawn(crate::aliases::run(Arc::clone(&shared), rx.clone())));
         // RFC 5011 trust anchor maintenance.
         {
             let shared = Arc::clone(&shared);

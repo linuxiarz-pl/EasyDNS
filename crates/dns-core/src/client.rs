@@ -37,6 +37,8 @@ pub struct QueryOptions {
     pub recursion_desired: bool,
     pub checking_disabled: bool,
     pub tsig: Option<TsigKey>,
+    /// Send a DNS Cookie over UDP (RFC 7873); needs `edns`, not used together with `tsig`.
+    pub cookies: bool,
 }
 
 impl Default for QueryOptions {
@@ -52,6 +54,7 @@ impl Default for QueryOptions {
             recursion_desired: true,
             checking_disabled: false,
             tsig: None,
+            cookies: false,
         }
     }
 }
@@ -99,13 +102,19 @@ pub async fn exchange(server: SocketAddr, mut msg: Message, opts: &QueryOptions)
     };
     let bytes = msg.to_vec()?;
     let start = Instant::now();
+    let cookies = opts.cookies && !opts.tcp_only && opts.tsig.is_none() && msg.edns.is_some();
     let mut last_err = CoreError::Timeout(opts.timeout);
     let attempts = opts.retries + 1;
     for _ in 0..attempts {
         let res = if opts.tcp_only {
             tcp_exchange(server, &bytes, &msg, opts.timeout).await.map(|r| (r, Transport::Tcp))
         } else {
-            match udp_exchange(server, &bytes, &msg, opts.timeout).await {
+            let res = if cookies {
+                cookie_exchange(server, &bytes, &msg, opts.timeout).await
+            } else {
+                udp_exchange(server, &bytes, &msg, None, opts.timeout).await
+            };
+            match res {
                 Ok((_, m)) if m.metadata.truncation && !opts.ignore_tc => {
                     tcp_exchange(server, &bytes, &msg, opts.timeout).await.map(|r| (r, Transport::Tcp))
                 }
@@ -132,7 +141,44 @@ pub async fn exchange(server: SocketAddr, mut msg: Message, opts: &QueryOptions)
     Err(last_err)
 }
 
-async fn udp_exchange(server: SocketAddr, bytes: &[u8], query: &Message, timeout: Duration) -> CoreResult<(Vec<u8>, Message)> {
+/// UDP exchange with a DNS Cookie. A server that wants a newer cookie (BADCOOKIE) gets it,
+/// then TCP; one that cannot handle the option is asked without it, now and later.
+async fn cookie_exchange(server: SocketAddr, bytes: &[u8], query: &Message, timeout: Duration) -> CoreResult<(Vec<u8>, Message)> {
+    for _ in 0..2 {
+        let Some(sent) = crate::cookie::for_server(server) else { break };
+        let mut with = bytes.to_vec();
+        if !crate::cookie::append_option(&mut with, crate::cookie::OPTION, &sent) {
+            break;
+        }
+        match udp_exchange(server, &with, query, Some(&sent), timeout).await {
+            Ok((_, m)) if m.metadata.response_code == ResponseCode::BADCOOKIE => {}
+            Ok((_, m)) if m.metadata.response_code == ResponseCode::FormErr => {
+                crate::cookie::skip(server);
+                break;
+            }
+            Err(e @ CoreError::Timeout(_)) => {
+                crate::cookie::skip(server);
+                return Err(e);
+            }
+            r => return r,
+        }
+        if crate::cookie::for_server(server).is_some_and(|c| c == sent) {
+            return tcp_exchange(server, bytes, query, timeout).await; // nothing new was learned
+        }
+    }
+    if crate::cookie::for_server(server).is_some() {
+        return tcp_exchange(server, bytes, query, timeout).await;
+    }
+    udp_exchange(server, bytes, query, None, timeout).await
+}
+
+async fn udp_exchange(
+    server: SocketAddr,
+    bytes: &[u8],
+    query: &Message,
+    cookie: Option<&[u8]>,
+    timeout: Duration,
+) -> CoreResult<(Vec<u8>, Message)> {
     let bind: SocketAddr = if server.is_ipv4() {
         "0.0.0.0:0".parse().map_err(|_| CoreError::Invalid("bind".into()))?
     } else {
@@ -154,7 +200,7 @@ async fn udp_exchange(server: SocketAddr, bytes: &[u8], query: &Message, timeout
         };
         let raw = &buf[..n];
         let Ok(m) = Message::from_vec(raw) else { continue };
-        if response_matches(query, &m) {
+        if response_matches(query, &m) && cookie.is_none_or(|c| crate::cookie::accept(server, c, &m)) {
             return Ok((raw.to_vec(), m));
         }
         // Mismatched ID/question: ignore (possible spoofing attempt) and keep waiting.
@@ -244,10 +290,83 @@ fn soa_serial(r: &Record) -> Option<u32> {
     }
 }
 
+/// TLS to a primary (RFC 9103); see [`crate::pin::transfer_client_config`].
+#[derive(Debug, Clone)]
+pub struct TlsTarget {
+    /// Name the certificate must have (also sent as SNI).
+    pub name: String,
+    pub config: std::sync::Arc<rustls::ClientConfig>,
+}
+
+trait Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Stream for T {}
+
+async fn connect(server: SocketAddr, tls: Option<&TlsTarget>) -> CoreResult<Box<dyn Stream>> {
+    Ok(match tls {
+        Some(t) => Box::new(crate::tls::connect_tls_stream(server, &t.name, t.config.clone()).await.map_err(|e| {
+            // what `openssl req -x509` makes by default
+            if e.to_string().contains("CaUsedAsEndEntity") {
+                CoreError::Invalid(format!(
+                    "{server}: the certificate is marked as a CA; issue one with basicConstraints=CA:FALSE, or trust its key with pin_sha256"
+                ))
+            } else {
+                e
+            }
+        })?),
+        None => {
+            let s = TcpStream::connect(server).await?;
+            s.set_nodelay(true)?;
+            Box::new(s)
+        }
+    })
+}
+
+/// Send an encoded message over a new TCP or TLS connection and return the answer.
+pub async fn stream_exchange_raw(server: SocketAddr, tls: Option<&TlsTarget>, bytes: &[u8], timeout: Duration) -> CoreResult<Vec<u8>> {
+    let fut = async {
+        let mut s = connect(server, tls).await?;
+        write_tcp_msg(&mut s, bytes).await?;
+        read_tcp_msg(&mut s).await
+    };
+    tokio::time::timeout(timeout, fut).await.map_err(|_| CoreError::Timeout(timeout))?
+}
+
+/// [`query`] over TLS.
+pub async fn query_tls(server: SocketAddr, tls: &TlsTarget, name: &Name, rtype: RecordType, opts: &QueryOptions) -> CoreResult<Message> {
+    let mut msg = build_query(name, rtype, opts);
+    let mac = match &opts.tsig {
+        Some(k) => Some((k, k.sign_request(&mut msg)?)),
+        None => None,
+    };
+    let raw = stream_exchange_raw(server, Some(tls), &msg.to_vec()?, opts.timeout).await?;
+    let m = Message::from_vec(&raw).map_err(|e| CoreError::Proto(e.to_string()))?;
+    if !response_matches(&msg, &m) {
+        return Err(CoreError::Mismatch("response does not match query".into()));
+    }
+    if let Some((k, mac)) = mac
+        && !ResponseVerifier::new(k.clone(), mac).verify(&raw, &m)?
+    {
+        return Err(CoreError::Tsig("response is not signed".into()));
+    }
+    Ok(m)
+}
+
 /// Perform an AXFR/IXFR over TCP and return the record stream. The stream is
 /// complete (terminating SOA seen) when this returns `Ok`.
 pub async fn transfer(
     server: SocketAddr,
+    zone: &Name,
+    kind: &TransferKind,
+    tsig: Option<&TsigKey>,
+    limits: TransferLimits,
+) -> CoreResult<TransferStream> {
+    transfer_via(server, None, zone, kind, tsig, limits).await
+}
+
+/// [`transfer`], over TLS when `tls` is given.
+pub async fn transfer_via(
+    server: SocketAddr,
+    tls: Option<&TlsTarget>,
     zone: &Name,
     kind: &TransferKind,
     tsig: Option<&TsigKey>,
@@ -278,8 +397,7 @@ pub async fn transfer(
     };
 
     let fut = async {
-        let mut s = TcpStream::connect(server).await?;
-        s.set_nodelay(true)?;
+        let mut s = connect(server, tls).await?;
         write_tcp_msg(&mut s, &bytes).await?;
         let mut records: Vec<Record> = Vec::new();
         let mut messages = 0usize;

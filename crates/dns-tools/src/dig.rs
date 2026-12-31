@@ -2,7 +2,7 @@
 //!
 //! Supports the common dig syntax: `@server`, `-p`, `-t`, `-c`, `-q`, `-x`, `-y`, `-4/-6`,
 //! `+short`, `+trace`, `+dnssec`, `+tcp`, `+[no]recurse`, `+cd`, `+time=`, `+tries=`,
-//! `+bufsize=`, `+[no]edns`, `+[no]all`, `+[no]question|answer|authority|additional|stats|cmd`,
+//! `+cookie`, `+tls` (transfers), `+tls-hostname=`, `+tls-ca=`, `+bufsize=`, `+[no]edns`, `+[no]all`, `+[no]question|answer|authority|additional|stats|cmd`,
 //! plus `--json`, `--yaml`, `--watch`, `--compare`, `--benchmark`, `--timeout`, `--server`,
 //! `--port`, `--no-color`.
 use std::net::IpAddr;
@@ -43,6 +43,11 @@ pub struct DigOpts {
     pub v4_only: bool,
     pub v6_only: bool,
     pub tsig: Option<TsigKey>,
+    pub cookie: bool,
+    /// AXFR/IXFR over TLS (RFC 9103).
+    pub tls: bool,
+    pub tls_hostname: Option<String>,
+    pub tls_ca: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -91,6 +96,10 @@ impl Default for DigOpts {
             v4_only: false,
             v6_only: false,
             tsig: None,
+            cookie: false,
+            tls: false,
+            tls_hostname: None,
+            tls_ca: None,
         }
     }
 }
@@ -137,7 +146,11 @@ pub fn parse_args(args: &[String]) -> Result<DigOpts, String> {
                 "bufsize" => o.bufsize = val.and_then(|v| v.parse().ok()).ok_or("+bufsize=N")?,
                 "json" => o.json = !neg,
                 "yaml" => o.yaml = !neg,
-                "multiline" | "cookie" | "nsid" | "identify" | "ttlid" | "class" | "ttlunits" => {}
+                "cookie" => o.cookie = !neg,
+                "tls" => o.tls = !neg,
+                "tls-hostname" => o.tls_hostname = Some(val.ok_or("+tls-hostname=NAME")?.to_string()),
+                "tls-ca" => o.tls_ca = Some(val.ok_or("+tls-ca=FILE")?.to_string()),
+                "multiline" | "nsid" | "identify" | "ttlid" | "class" | "ttlunits" => {}
                 other => return Err(format!("unknown option +{other}")),
             }
         } else if a == "-x" {
@@ -162,7 +175,7 @@ pub fn parse_args(args: &[String]) -> Result<DigOpts, String> {
                 [a, n, s] => (*a, *n, *s),
                 _ => return Err("-y expects [alg:]name:base64secret".into()),
             };
-            o.tsig = Some(TsigKey::new(name, alg, secret).map_err(|e| e.to_string())?);
+            o.tsig = Some(TsigKey::new_allowing_md5(name, alg, secret).map_err(|e| e.to_string())?);
         } else if a == "-4" {
             o.v4_only = true;
         } else if a == "-6" {
@@ -197,6 +210,12 @@ pub fn parse_args(args: &[String]) -> Result<DigOpts, String> {
             return Err(format!("unexpected argument '{a}'"));
         }
     }
+    if o.tls && !matches!(o.rtype, Some(RecordType::AXFR | RecordType::IXFR)) {
+        return Err("+tls is for AXFR and IXFR; use `edot` for queries over TLS".into());
+    }
+    if o.tls && o.port == 53 {
+        o.port = 853;
+    }
     if o.name.is_none() {
         o.name = Some(Name::root());
         o.rtype.get_or_insert(RecordType::NS);
@@ -216,6 +235,7 @@ pub fn query_options(o: &DigOpts) -> QueryOptions {
         recursion_desired: o.recurse,
         checking_disabled: o.cd,
         tsig: o.tsig.clone(),
+        cookies: o.cookie,
     }
 }
 
@@ -250,6 +270,12 @@ pub fn print_dig(ex: &dns_core::client::Exchange, o: &DigOpts, c: Colors, cmdlin
         if let Some(e) = &m.edns {
             println!("\n;; OPT PSEUDOSECTION:");
             println!("; EDNS: version: {}, flags:{}; udp: {}", e.version(), if e.flags().dnssec_ok { " do" } else { "" }, e.max_payload());
+            if let Some(c) = dns_core::cookie::option_of(m) {
+                println!("; COOKIE: {}", data_encoding::HEXLOWER.encode(c));
+            }
+            if let Some(e) = dns_core::ede::of(m) {
+                println!("; EDE: {e}");
+            }
         }
     }
     if s.question {
@@ -435,7 +461,20 @@ async fn axfr(server: std::net::SocketAddr, name: &Name, rtype: RecordType, o: &
         dns_core::client::TransferKind::Axfr
     };
     let lim = dns_core::client::TransferLimits { timeout: o.timeout.max(Duration::from_secs(30)), ..Default::default() };
-    match dns_core::client::transfer(server, name, &kind, o.tsig.as_ref(), lim).await {
+    let tls = if o.tls {
+        let ca = match o.tls_ca.as_ref().map(std::fs::read).transpose() {
+            Ok(c) => c,
+            Err(e) => return fail("ed", EXIT_USAGE, format!("+tls-ca: {e}")),
+        };
+        let host = o.tls_hostname.clone().or_else(|| o.server.clone()).unwrap_or_else(|| server.ip().to_string());
+        match dns_core::pin::transfer_client_config(ca.as_deref(), &[]) {
+            Ok(config) => Some(dns_core::client::TlsTarget { name: host, config }),
+            Err(e) => return fail("ed", EXIT_USAGE, e.to_string()),
+        }
+    } else {
+        None
+    };
+    match dns_core::client::transfer_via(server, tls.as_ref(), name, &kind, o.tsig.as_ref(), lim).await {
         Ok(st) => {
             if o.json || o.yaml {
                 print_structured(
@@ -489,6 +528,9 @@ mod tests {
         let o = p("");
         assert_eq!(o.rtype, Some(RecordType::NS));
         assert!(parse_args(&["+bogus".into()]).is_err());
+        let o = p("@ns.example example.com AXFR +tls +tls-ca=/x +cookie");
+        assert!(o.tls && o.cookie && o.port == 853);
+        assert!(parse_args(&["example.com".into(), "+tls".into()]).is_err());
         let o = p("example.com --compare 1.1.1.1,8.8.8.8 --json");
         assert_eq!(o.compare.len(), 2);
         assert!(o.json);

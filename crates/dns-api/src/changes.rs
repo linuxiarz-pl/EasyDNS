@@ -65,7 +65,7 @@ pub async fn records_batch(
     if b.changes.is_empty() || b.changes.len() > MAX_CHANGES {
         return error(StatusCode::BAD_REQUEST, &format!("changes must contain 1..{MAX_CHANGES} entries"));
     }
-    let Some(cur) = e.current() else { return unloaded() };
+    let Some(cur) = e.editing_view() else { return unloaded() };
     if let Err(r) = crate::handlers::check_if_match(&h, cur.serial()) {
         return r; // before looking up ids, which an older version would not match
     }
@@ -92,7 +92,7 @@ pub async fn records_batch(
             }
         }
     }
-    change(&st, &c, &e, &cur, &h, removed, added, "records-batch")
+    change(&st, &c, &e, &cur, &h, removed, added, "records-batch").await
 }
 
 #[derive(Deserialize)]
@@ -117,14 +117,19 @@ pub async fn zone_history(State(st): St, Path(zone): Path<String>, Query(q): Que
                 let own: Vec<&Record> = v.iter().filter(|r| !dns_core::dnssec::is_dnssec_type(r.record_type())).collect();
                 (own.iter().take(MAX_LISTED).map(|r| record_json(r)).collect(), own.len())
             };
-            let ((removed, removed_total), (added, added_total)) = (plain(&d.removed), plain(&d.added));
+            // edits show the ANAME record; a refresh has only the addresses to show
+            let alias = d.is_alias_refresh();
+            let (rm, add) = if alias { (&d.removed[..], &d.added[..]) } else { d.edits() };
+            let ((removed, removed_total), (added, added_total)) = (plain(rm), plain(add));
+            let dnssec = d.removed.iter().chain(&d.added).filter(|r| dns_core::dnssec::is_dnssec_type(r.record_type())).count();
             json!({
                 "from_serial": d.from_serial(),
                 "serial": d.to_serial(),
                 "time_unix": d.time_unix,
                 "removed": removed, "removed_total": removed_total,
                 "added": added, "added_total": added_total,
-                "dnssec_records": d.removed.len() + d.added.len() - removed_total - added_total,
+                "dnssec_records": dnssec,
+                "alias_refresh": alias,
             })
         })
         .collect();
@@ -151,7 +156,7 @@ pub async fn zone_restore(
         Ok(e) => e,
         Err(r) => return r,
     };
-    let Some(cur) = e.current() else { return unloaded() };
+    let Some(cur) = e.editing_view() else { return unloaded() };
     let chain = e.journal.lock().unwrap_or_else(|p| p.into_inner()).since(b.serial);
     let Some(chain) = chain.filter(|c| c.last().is_some_and(|d| d.to_serial() == cur.serial())) else {
         return error(StatusCode::NOT_FOUND, "this version is not in the zone journal");
@@ -160,10 +165,10 @@ pub async fn zone_restore(
     let now: HashMap<RecordKey, Record> = cur.all_records().iter().filter(own).map(|r| (key(r), r.clone())).collect();
     let mut then = now.clone();
     for d in chain.iter().rev() {
-        for r in d.added.iter().filter(own) {
+        for r in d.edits().1.iter().filter(own) {
             then.remove(&key(r));
         }
-        for r in d.removed.iter().filter(own) {
+        for r in d.edits().0.iter().filter(own) {
             then.insert(key(r), r.clone());
         }
     }
@@ -175,5 +180,5 @@ pub async fn zone_restore(
         return ([(header::ETAG, etag(cur.serial()))], Json(json!({ "serial": cur.serial(), "records": [], "unchanged": true })))
             .into_response();
     }
-    change(&st, &c, &e, &cur, &h, removed, added, "zone-restore")
+    change(&st, &c, &e, &cur, &h, removed, added, "zone-restore").await
 }

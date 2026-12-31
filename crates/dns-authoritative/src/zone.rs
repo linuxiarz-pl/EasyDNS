@@ -185,6 +185,12 @@ pub enum ZoneError {
     MultipleCname(String),
     #[error("{0}: DNAME and CNAME at the same name, or more than one DNAME")]
     BadDname(String),
+    #[error("ANAME at {0} coexists with A, AAAA or CNAME")]
+    AnameConflict(String),
+    #[error("multiple ANAME records at {0}")]
+    MultipleAname(String),
+    #[error("ANAME at {0} points to itself or to the root")]
+    BadAname(String),
     #[error("unsupported class {0} for record {1}")]
     BadClass(String, String),
     #[error("zone exceeds limit of {0} records")]
@@ -207,6 +213,8 @@ pub struct Zone {
     nsec3: Option<Nsec3Index>,
     /// Any DNAME in the zone (lookups check ancestors only then).
     has_dname: bool,
+    /// Any ANAME in the zone.
+    has_aname: bool,
 }
 
 /// NSEC3 owners by hash label (base32hex sorts like the raw hash).
@@ -547,6 +555,32 @@ impl Zone {
     /// Does the RRset exist with at least one record (no decoding)?
     fn has(&self, name: &LowerName, rtype: RecordType) -> bool {
         self.nodes.get(name).and_then(|n| n.rrsets.get(&rtype)).is_some_and(Packed::has_records)
+    }
+
+    pub fn has_aname(&self) -> bool {
+        self.has_aname
+    }
+
+    pub(crate) fn has_type(&self, name: &LowerName, rtype: RecordType) -> bool {
+        self.has(name, rtype)
+    }
+
+    /// All records of one type.
+    pub fn records_of_type(&self, rtype: RecordType) -> Vec<Record> {
+        self.nodes
+            .iter()
+            .filter_map(|(k, n)| n.rrsets.get(&rtype).map(|s| s.records(&Name::from(k))))
+            .flatten()
+            .collect()
+    }
+
+    /// Same SOA record, whatever the serial.
+    pub fn same_soa_fields(&self, other: &Zone) -> bool {
+        let (a, mut b) = (&self.soa, other.soa.clone());
+        if let (RData::SOA(x), RData::SOA(y)) = (&a.data, &mut b.data) {
+            y.serial = x.serial;
+        }
+        a.ttl == b.ttl && a.data == b.data
     }
 
     /// Does the name exist (including empty non-terminals)?
@@ -1000,8 +1034,9 @@ impl ZoneBuilder {
             .map(|(k, _)| Name::from(k).to_lowercase())
             .collect();
         let nsec3 = Zone::nsec3_index(&nodes, &origin_lower);
-        let mut has_dname = false;
+        let (mut has_dname, mut has_aname) = (false, false);
         for (name, node) in &nodes {
+            has_aname |= node.rrsets.get(&RecordType::ANAME).is_some_and(|s| s.has_records());
             if let Some(d) = node.rrsets.get(&RecordType::DNAME).filter(|s| s.has_records()) {
                 if d.len() > 1 || node.rrsets.get(&RecordType::CNAME).is_some_and(|c| c.has_records()) {
                     return Err(ZoneError::BadDname(name.to_string()));
@@ -1009,7 +1044,7 @@ impl ZoneBuilder {
                 has_dname = true;
             }
         }
-        Ok(Zone { origin, origin_lower, nodes, ents, soa, count, nsec_names, nsec3, has_dname })
+        Ok(Zone { origin, origin_lower, nodes, ents, soa, count, nsec_names, nsec3, has_dname, has_aname })
     }
 }
 
@@ -1034,7 +1069,7 @@ pub fn lint(zone: &Zone) -> Vec<String> {
                 if let Some((kind, t)) = target {
                     let lt = LowerName::new(&t);
                     if zone.origin_lower.zone_of(&lt) {
-                        let has_addr = zone.has(&lt, RecordType::A) || zone.has(&lt, RecordType::AAAA);
+                        let has_addr = zone.has(&lt, RecordType::A) || zone.has(&lt, RecordType::AAAA) || zone.has(&lt, RecordType::ANAME);
                         let is_cname = zone.has(&lt, RecordType::CNAME);
                         if is_cname {
                             w.push(format!("{name} {kind} target {t} is a CNAME (RFC 2181 section 10.3)"));
