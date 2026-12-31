@@ -1,7 +1,7 @@
 //! Looking at and working on everything at once: what is asked now, finding records in
 //! all zones, replacing an address everywhere, checking a zone, pausing block lists.
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -396,8 +396,35 @@ fn ns_names(records: &[Record], owner: &LowerName) -> BTreeSet<LowerName> {
         .collect()
 }
 
-/// NS set of the delegation as the servers of the parent zone give it.
-async fn delegation(rt: &Runtime, zone: &Name) -> Option<(Name, BTreeSet<LowerName>)> {
+/// Can this machine send to the address at all? Without IPv6 it cannot, which says nothing
+/// about the other server. Connecting a UDP socket only looks up the route.
+fn has_route(ip: IpAddr) -> bool {
+    let any: IpAddr = if ip.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+    std::net::UdpSocket::bind((any, 0)).and_then(|s| s.connect((ip, 53))).is_ok()
+}
+
+struct Delegation {
+    parent: Name,
+    ns: BTreeSet<LowerName>,
+    /// `None` when the parent did not tell.
+    ds: Option<Vec<Record>>,
+}
+
+/// DS records as a server of the parent zone gives them. This server's own resolution would
+/// not do: it answers for the zone itself, and there is no DS in there.
+async fn parent_ds(ip: IpAddr, zone: &Name) -> Option<Vec<Record>> {
+    let x = dns_core::client::query(SocketAddr::new(ip, 53), zone, RecordType::DS, &quick()).await.ok()?;
+    let m = &x.message;
+    // a server with both zones may answer from the child
+    let child = m.authorities.iter().any(|r| r.record_type() == RecordType::SOA && LowerName::new(&r.name) == LowerName::new(zone));
+    if !m.metadata.authoritative || child || m.metadata.response_code != ResponseCode::NoError {
+        return None;
+    }
+    Some(m.answers.iter().filter(|r| r.record_type() == RecordType::DS).cloned().collect())
+}
+
+/// The delegation as the servers of the parent zone give it.
+async fn delegation(rt: &Runtime, zone: &Name) -> Option<Delegation> {
     let own = LowerName::new(zone);
     let mut parent = zone.base_name();
     for _ in 0..4 {
@@ -413,7 +440,7 @@ async fn delegation(rt: &Runtime, zone: &Name) -> Option<(Name, BTreeSet<LowerNa
                     let m = &x.message;
                     let set = ns_names(m.authorities.iter().chain(&m.answers).cloned().collect::<Vec<_>>().as_slice(), &own);
                     if !set.is_empty() || m.metadata.authoritative {
-                        return Some((parent, set));
+                        return Some(Delegation { parent, ns: set, ds: parent_ds(ip, zone).await });
                     }
                 }
             }
@@ -552,6 +579,10 @@ pub async fn zone_check(State(st): St, Path(zone): Path<String>) -> Response {
                 let ips = host_addresses(&rt, Some(&cur), &host).await;
                 let mut out = Vec::new();
                 for ip in ips.iter().flatten().take(4).copied() {
+                    if !has_route(ip) {
+                        out.push(json!({ "address": ip, "state": "unreachable" }));
+                        continue;
+                    }
                     let r = dns_core::client::query(SocketAddr::new(ip, 53), &origin, RecordType::SOA, &quick()).await;
                     let v = match r {
                         Err(_) => json!({ "address": ip, "state": "no-answer" }),
@@ -585,8 +616,7 @@ pub async fn zone_check(State(st): St, Path(zone): Path<String>) -> Response {
         }
         all
     };
-    let (servers, lookups, parent, ds) =
-        tokio::join!(servers, lookups, delegation(&rt, &origin), outside(&rt, &origin, RecordType::DS));
+    let (servers, lookups, parent) = tokio::join!(servers, lookups, delegation(&rt, &origin));
 
     let mut unknown = 0;
     for (r, name, owner, what) in lookups {
@@ -618,7 +648,9 @@ pub async fn zone_check(State(st): St, Path(zone): Path<String>) -> Response {
     }
     let here: BTreeSet<LowerName> = hosts.iter().map(LowerName::new).collect();
     let list = |s: &BTreeSet<LowerName>| s.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-    let parent = parent.map(|(parent, there)| {
+    let mut ds = None;
+    let parent = parent.map(|Delegation { parent, ns: there, ds: found }| {
+        ds = found;
         if there.is_empty() {
             add("error", "not-delegated", &origin, parent.to_string());
         } else if there != here {
@@ -635,7 +667,6 @@ pub async fn zone_check(State(st): St, Path(zone): Path<String>) -> Response {
     });
     let signed = cur.is_signed();
     let delegated = parent.as_ref().is_some_and(|p| p["ns"].as_array().is_some_and(|n| !n.is_empty()));
-    let ds: Option<Vec<Record>> = ds.map(|(_, r)| r.into_iter().filter(|r| r.record_type() == RecordType::DS).collect());
     if let Some(ds) = &ds {
         let keys = cur.rrset(&own, RecordType::DNSKEY).map(|s| s.records).unwrap_or_default();
         let matches = ds.iter().filter_map(dns_core::dnssec::ds_of).any(|d| {

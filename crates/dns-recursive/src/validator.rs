@@ -91,7 +91,7 @@ impl Validator {
             return; // never leave a zone without anchors
         }
         let mut a = self.anchors.write().unwrap_or_else(|e| e.into_inner());
-        a.retain(|(n, x)| !(n.eq_ignore_root_case(zone) && matches!(x, Anchor::Key(_))));
+        a.retain(|(n, x)| !(n.eq_ignore_root(zone) && matches!(x, Anchor::Key(_))));
         a.extend(keys.into_iter().map(|k| (zone.clone(), Anchor::Key(k))));
         drop(a);
         self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -119,7 +119,7 @@ impl Validator {
 
     /// Is `zone` a trust anchor point?
     pub fn is_anchor(&self, zone: &Name) -> bool {
-        self.anchors().iter().any(|(n, _)| n.eq_ignore_root_case(zone))
+        self.anchors().iter().any(|(n, _)| n.eq_ignore_root(zone))
     }
 
     /// Closest anchor at or above `name`.
@@ -130,7 +130,7 @@ impl Validator {
     /// Validate a DNSKEY RRset for an anchored zone.
     pub fn validate_anchor_keys(&self, zone: &Name, answer: &[Record]) -> KeyState {
         let keys: Vec<Record> =
-            answer.iter().filter(|r| r.record_type() == RecordType::DNSKEY && r.name.eq_ignore_root_case(zone)).cloned().collect();
+            answer.iter().filter(|r| r.record_type() == RecordType::DNSKEY && r.name.eq_ignore_root(zone)).cloned().collect();
         let sigs: Vec<Record> = answer.iter().filter(|r| r.record_type() == RecordType::RRSIG).cloned().collect();
         let dnskeys: Vec<DNSKEY> = keys.iter().filter_map(dnskey_of).cloned().collect();
         let anchors = self.anchors();
@@ -139,7 +139,7 @@ impl Validator {
             .filter(|k| !k.revoke())
             .filter(|k| {
                 anchors.iter().any(|(n, a)| {
-                    n.eq_ignore_root_case(zone)
+                    n.eq_ignore_root(zone)
                         && match a {
                             Anchor::Key(ak) => {
                                 ak.public_key().public_bytes() == k.public_key().public_bytes() && ak.algorithm() == k.algorithm()
@@ -171,7 +171,7 @@ impl Validator {
         dnskey_answer: Option<&Answer>,
     ) -> KeyState {
         let ds: Vec<Record> =
-            ds_answer.answers.iter().filter(|r| r.record_type() == RecordType::DS && r.name.eq_ignore_root_case(zone)).cloned().collect();
+            ds_answer.answers.iter().filter(|r| r.record_type() == RecordType::DS && r.name.eq_ignore_root(zone)).cloned().collect();
         let sigs: Vec<Record> =
             ds_answer.answers.iter().chain(ds_answer.authority.iter()).filter(|r| r.record_type() == RecordType::RRSIG).cloned().collect();
         if ds.is_empty() {
@@ -192,7 +192,7 @@ impl Validator {
         }
         let Some(ka) = dnskey_answer else { return KeyState::Bogus("no DNSKEY answer".into()) };
         let keys: Vec<Record> =
-            ka.answers.iter().filter(|r| r.record_type() == RecordType::DNSKEY && r.name.eq_ignore_root_case(zone)).cloned().collect();
+            ka.answers.iter().filter(|r| r.record_type() == RecordType::DNSKEY && r.name.eq_ignore_root(zone)).cloned().collect();
         let ksigs: Vec<Record> = ka.answers.iter().filter(|r| r.record_type() == RecordType::RRSIG).cloned().collect();
         let dnskeys: Vec<DNSKEY> = keys.iter().filter_map(dnskey_of).cloned().collect();
         let entry: Vec<DNSKEY> = dnskeys.iter().filter(|k| ds_rd.iter().any(|d| ds_matches(d, zone, k))).cloned().collect();
@@ -218,20 +218,20 @@ impl Validator {
         // whatever claims to be signed by `zone` has to verify.
         let sigs: Vec<Record> = authority
             .iter()
-            .filter(|r| rrsig_info(r).is_some_and(|(s, t, _)| s.eq_ignore_root_case(zone) && matches!(t, RecordType::NSEC | RecordType::NSEC3)))
+            .filter(|r| rrsig_info(r).is_some_and(|(s, t, _)| s.eq_ignore_root(zone) && matches!(t, RecordType::NSEC | RecordType::NSEC3)))
             .cloned()
             .collect();
         let mut verified = Vec::new();
         let mut owners: Vec<(Name, RecordType)> = Vec::new();
         for (o, t) in sigs.iter().filter_map(|r| rrsig_info(r).map(|(_, t, _)| (&r.name, t))) {
-            if owners.iter().any(|(n, x)| *x == t && n.eq_ignore_root_case(o)) {
+            if owners.iter().any(|(n, x)| *x == t && n.eq_ignore_root(o)) {
                 continue;
             }
             if owners.len() == MAX_DENIAL_OWNERS {
                 return Err("too many NSEC/NSEC3 records in the response".into());
             }
             owners.push((o.clone(), t));
-            let set: Vec<Record> = authority.iter().filter(|r| r.record_type() == t && r.name.eq_ignore_root_case(o)).cloned().collect();
+            let set: Vec<Record> = authority.iter().filter(|r| r.record_type() == t && r.name.eq_ignore_root(o)).cloned().collect();
             verify_rrset(o, &set, &sigs, keys, zone, now32()).map_err(|e| format!("{o} {t}: {e}"))?;
             verified.extend(set);
         }
@@ -257,7 +257,7 @@ pub enum End {
 pub fn end_of(a: &Answer, qname: &Name, qtype: RecordType) -> End {
     let mut cur = qname.clone();
     for _ in 0..=a.answers.len() {
-        let mut at = a.answers.iter().filter(|r| r.name.eq_ignore_root_case(&cur));
+        let mut at = a.answers.iter().filter(|r| r.name.eq_ignore_root(&cur));
         if a.rcode != ResponseCode::NXDomain && at.clone().any(|r| r.record_type() == qtype || qtype == RecordType::ANY) {
             return End::Data;
         }

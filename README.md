@@ -10,7 +10,7 @@ resolver**, a **Forwarder** and any **Hybrid** combination of them - and comes w
 
 **Separate query logs (0.1.9):** `logging.resolver_query` covers forwarding, recursion and non-zone responses; `logging.zone_query` covers all authoritative-zone responses (also external clients and authoritative cache hits). Routing is always separate even when one logger is disabled. Both streams have independent enable flags, categories and rotation. See [query-logging.md](docs/query-logging.md).
 
-## Project status: 0.1.12
+## Project status: 0.1.13
 
 All DNS roles listed below are implemented. The repository includes unit and loopback
 integration tests for DNS, transfers, DNSSEC and the REST API.

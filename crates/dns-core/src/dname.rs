@@ -34,7 +34,7 @@ pub struct TooLong;
 /// `Ok(None)` when `qname` is not below `owner`; `Err` when the result is too long
 /// (the server answers YXDOMAIN).
 pub fn substitute(qname: &Name, owner: &Name, target: &Name) -> Result<Option<Name>, TooLong> {
-    if !owner.zone_of(qname) || owner.eq_ignore_root_case(qname) {
+    if !owner.zone_of(qname) || owner.eq_ignore_root(qname) {
         return Ok(None);
     }
     let keep = qname.num_labels() - owner.num_labels();

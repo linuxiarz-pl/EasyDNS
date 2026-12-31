@@ -105,7 +105,7 @@ impl Index {
         let mut by_owner: HashMap<Name, Vec<Record>> = HashMap::new();
         for r in records {
             if matches!(r.record_type(), RecordType::SOA | RecordType::RRSIG | RecordType::NSEC | RecordType::NSEC3 | RecordType::DNSKEY)
-                || (r.record_type() == RecordType::NS && r.name.eq_ignore_root_case(origin))
+                || (r.record_type() == RecordType::NS && r.name.eq_ignore_root(origin))
             {
                 continue;
             }

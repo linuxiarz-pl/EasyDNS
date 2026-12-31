@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.13] - Answers in capital letters, fewer false alarms in the zone check
+
+### Fixed
+
+- The resolver compared some names with regard to case. It took an answer such as `EU.ORG. NS` for an
+  empty one, and the empty answer was cached. The same comparison is corrected in DNSSEC validation,
+  zone transfers, catalog zones and RPZ.
+- `GET /zones/{zone}/check` said that a signed zone has no DS record in the parent zone although it
+  does. It asks the servers of the parent zone now instead of this server's own resolution, which
+  answers for the zone itself.
+- On a machine without IPv6 it called the IPv6 addresses of name servers dead. Such an address has
+  the state `unreachable` now and is not a finding.
+
 ## [0.1.12] - Watching, checking and changing many zones
 
 ### Added

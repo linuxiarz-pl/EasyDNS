@@ -75,7 +75,7 @@ pub fn apply(m: &mut ManagedKeys, v: &Validator) {
     for z in zones {
         let keys: Vec<_> = anchors
             .iter()
-            .filter(|(n, a)| n.eq_ignore_root_case(&z) && matches!(a, Anchor::Key(_)))
+            .filter(|(n, a)| n.eq_ignore_root(&z) && matches!(a, Anchor::Key(_)))
             .filter_map(|(_, a)| match a {
                 Anchor::Key(k) => Some(k.clone()),
                 Anchor::Ds(_) => None,
@@ -87,7 +87,7 @@ pub fn apply(m: &mut ManagedKeys, v: &Validator) {
         let trusted = m.trusted(&z);
         let current: Vec<_> = anchors
             .iter()
-            .filter(|(n, _)| n.eq_ignore_root_case(&z))
+            .filter(|(n, _)| n.eq_ignore_root(&z))
             .filter_map(|(_, a)| match a {
                 Anchor::Key(k) => Some(k.clone()),
                 Anchor::Ds(_) => None,

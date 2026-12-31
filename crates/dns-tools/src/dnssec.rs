@@ -96,7 +96,7 @@ pub async fn run(a: Args) -> ExitCode {
     anc.reverse();
     for z in anc {
         let soa = r.resolve(&z, RecordType::SOA).await;
-        if soa.answers.iter().any(|x| x.record_type() == RecordType::SOA && x.name.eq_ignore_root_case(&z)) {
+        if soa.answers.iter().any(|x| x.record_type() == RecordType::SOA && x.name.eq_ignore_root(&z)) {
             zones.push(z);
         }
     }

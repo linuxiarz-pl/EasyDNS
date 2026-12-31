@@ -160,7 +160,7 @@ async fn primary_serial(e: &ZoneEntry, primary: SocketAddr) -> Result<u32, Strin
         .answers
         .iter()
         .find_map(|r| match &r.data {
-            RData::SOA(s) if r.name.eq_ignore_root_case(&e.name) => Some(s.serial),
+            RData::SOA(s) if r.name.eq_ignore_root(&e.name) => Some(s.serial),
             _ => None,
         })
         .ok_or_else(|| format!("{primary}: no SOA in answer ({})", ex.message.metadata.response_code))

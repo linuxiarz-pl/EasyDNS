@@ -233,10 +233,10 @@ fn verify_rrset_inner(
     for r in rrsigs {
         let Some(sig) = rrsig_of(r) else { continue };
         let i = sig.input();
-        if i.type_covered != rtype || !r.name.eq_ignore_root_case(owner) {
+        if i.type_covered != rtype || !r.name.eq_ignore_root(owner) {
             continue;
         }
-        if !i.signer_name.eq_ignore_root_case(signer) || !signer.zone_of(owner) {
+        if !i.signer_name.eq_ignore_root(signer) || !signer.zone_of(owner) {
             errors.push(format!("RRSIG signer {} is not the zone {signer}", i.signer_name));
             continue;
         }
@@ -341,7 +341,7 @@ pub fn check_nsec(records: &[Record], qname: &Name, qtype: RecordType, zone: &Na
         return Denial::Unproven("no NSEC records".into());
     }
     // NODATA: NSEC at qname without the type (and without CNAME)
-    if let Some((_, n)) = nsecs.iter().find(|(r, _)| r.name.eq_ignore_root_case(qname)) {
+    if let Some((_, n)) = nsecs.iter().find(|(r, _)| r.name.eq_ignore_root(qname)) {
         let types: BTreeSet<RecordType> = n.type_bit_maps().collect();
         if qtype == RecordType::DS {
             return if types.contains(&RecordType::DS) {
@@ -356,7 +356,7 @@ pub fn check_nsec(records: &[Record], qname: &Name, qtype: RecordType, zone: &Na
             return Denial::Unproven(format!("NSEC shows {qtype} exists"));
         }
         // An NSEC from the parent side of a delegation cannot prove NODATA below the cut.
-        if types.contains(&RecordType::NS) && !types.contains(&RecordType::SOA) && !qname.eq_ignore_root_case(zone) {
+        if types.contains(&RecordType::NS) && !types.contains(&RecordType::SOA) && !qname.eq_ignore_root(zone) {
             return Denial::Unproven("NSEC from delegation point".into());
         }
         return Denial::NoData;
@@ -385,7 +385,7 @@ pub fn check_nsec(records: &[Record], qname: &Name, qtype: RecordType, zone: &Na
         return Denial::Unproven("bad wildcard".into());
     };
     // The wildcard exists but not with this type: NODATA (RFC 4035 section 3.1.3.4).
-    if let Some((_, n)) = nsecs.iter().find(|(r, _)| r.name.eq_ignore_root_case(&wc)) {
+    if let Some((_, n)) = nsecs.iter().find(|(r, _)| r.name.eq_ignore_root(&wc)) {
         let denied = !n.type_bit_maps().any(|t| t == qtype || t == RecordType::CNAME);
         return if denied { Denial::NoData } else { Denial::Unproven("wildcard not denied".into()) };
     }

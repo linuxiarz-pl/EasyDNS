@@ -323,7 +323,7 @@ impl Resolver {
                 let ds = self.resolve_inner(zone.clone(), RecordType::DS, 1, ctx).await;
                 if ds.rcode == ResponseCode::ServFail {
                     KeyState::Bogus(format!("cannot fetch DS for {zone}"))
-                } else if ds.answers.iter().any(|r| r.record_type() == RecordType::CNAME && r.name.eq_ignore_root_case(&zone)) {
+                } else if ds.answers.iter().any(|r| r.record_type() == RecordType::CNAME && r.name.eq_ignore_root(&zone)) {
                     KeyState::Secure(parent, keys) // an alias is not a zone cut
                 } else {
                     let has_ds = ds.answers.iter().any(|r| r.record_type() == RecordType::DS);
@@ -350,7 +350,7 @@ impl Resolver {
         let Some(rtype) = set.first().map(Record::record_type) else { return Err("empty RRset".into()) };
         let sigs: Vec<Record> = section
             .iter()
-            .filter(|r| r.name.eq_ignore_root_case(owner) && dns_core::dnssec::rrsig_info(r).is_some_and(|(_, t, _)| t == rtype))
+            .filter(|r| r.name.eq_ignore_root(owner) && dns_core::dnssec::rrsig_info(r).is_some_and(|(_, t, _)| t == rtype))
             .cloned()
             .collect();
         // DS records belong to the zone above the cut
@@ -362,7 +362,7 @@ impl Resolver {
         let signer = sigs.iter().filter_map(dns_core::dnssec::rrsig_info).map(|(s, _, _)| s).find(|s| s.zone_of(&inside));
         if let Some(signer) = signer {
             match self.key_state(signer.clone(), ctx, 0).await {
-                KeyState::Secure(zone, keys) if zone.eq_ignore_root_case(&signer) && verify(&zone, &keys).is_ok() => {
+                KeyState::Secure(zone, keys) if zone.eq_ignore_root(&signer) && verify(&zone, &keys).is_ok() => {
                     return Ok(Some((zone, keys)));
                 }
                 _ => {}
@@ -402,7 +402,7 @@ impl Resolver {
         };
         let mut sets: Vec<Vec<Record>> = Vec::new();
         for r in a.answers.iter().filter(|r| r.record_type() != RecordType::RRSIG && !synthesized(r)) {
-            match sets.iter_mut().find(|s| s[0].record_type() == r.record_type() && s[0].name.eq_ignore_root_case(&r.name)) {
+            match sets.iter_mut().find(|s| s[0].record_type() == r.record_type() && s[0].name.eq_ignore_root(&r.name)) {
                 Some(s) => s.push(r.clone()),
                 None => sets.push(vec![r.clone()]),
             }
@@ -418,7 +418,7 @@ impl Resolver {
                 Err(e) => return (Security::Bogus, Some(e)),
             };
             // wildcard expansions need a proof that no closer match exists
-            let expanded = a.answers.iter().filter(|r| r.name.eq_ignore_root_case(owner)).any(|r| match &r.data {
+            let expanded = a.answers.iter().filter(|r| r.name.eq_ignore_root(owner)).any(|r| match &r.data {
                 RData::DNSSEC(dns_core::proto::dnssec::rdata::DNSSECRData::RRSIG(sig)) => {
                     sig.input().type_covered == set[0].record_type() && sig.input().num_labels < owner.num_labels()
                 }
@@ -443,7 +443,7 @@ impl Resolver {
         let inside = if qtype == RecordType::DS && !last.is_root() { last.base_name() } else { last.clone() };
         let (zone, keys) = match soa.first().filter(|s| s.name.zone_of(&inside)) {
             Some(s) => match self.validate_rrset(&s.name, &soa, &a.authority, ctx).await {
-                Ok(Some((z, k))) if z.eq_ignore_root_case(&s.name) => (z, k),
+                Ok(Some((z, k))) if z.eq_ignore_root(&s.name) => (z, k),
                 Ok(Some((z, _))) => return (Security::Bogus, Some(format!("negative answer: SOA of {}, but the zone is {z}", s.name))),
                 Ok(None) => return (Security::Insecure, None),
                 Err(e) => return (Security::Bogus, Some(format!("negative answer SOA: {e}"))),
@@ -517,7 +517,7 @@ impl Resolver {
             let mut found_final = false;
             let mut target = cur.clone();
             for _ in 0..=self.settings.max_cname {
-                let owned: Vec<&Record> = m.answers.iter().filter(|r| r.name.eq_ignore_root_case(&target)).collect();
+                let owned: Vec<&Record> = m.answers.iter().filter(|r| r.name.eq_ignore_root(&target)).collect();
                 let finals: Vec<Record> = owned
                     .iter()
                     .filter(|r| match dns_core::dnssec::rrsig_info(r) {
@@ -541,17 +541,17 @@ impl Resolver {
                     .answers
                     .iter()
                     .filter(|r| r.record_type() == RecordType::DNAME)
-                    .find(|d| d.name.zone_of(&target) && !d.name.eq_ignore_root_case(&target))
+                    .find(|d| d.name.zone_of(&target) && !d.name.eq_ignore_root(&target))
                 {
                     match dns_core::dname::synthesize(&target, d) {
                         Ok(Some(synth)) => {
-                            if !chain.iter().any(|r| r.record_type() == RecordType::DNAME && r.name.eq_ignore_root_case(&d.name)) {
+                            if !chain.iter().any(|r| r.record_type() == RecordType::DNAME && r.name.eq_ignore_root(&d.name)) {
                                 chain.push(d.clone());
                                 chain.extend(
                                     m.answers
                                         .iter()
                                         .filter(|r| {
-                                            r.name.eq_ignore_root_case(&d.name)
+                                            r.name.eq_ignore_root(&d.name)
                                                 && dns_core::dnssec::rrsig_info(r).is_some_and(|(_, ct, _)| ct == RecordType::DNAME)
                                         })
                                         .cloned(),
@@ -562,7 +562,7 @@ impl Resolver {
                                 _ => target.clone(),
                             };
                             // a server CNAME that disagrees with the DNAME is ignored
-                            if cname.as_ref().is_none_or(|(_, t)| !t.eq_ignore_root_case(&to)) {
+                            if cname.as_ref().is_none_or(|(_, t)| !t.eq_ignore_root(&to)) {
                                 cname = Some((synth, to));
                             }
                         }
@@ -572,7 +572,7 @@ impl Resolver {
                 }
                 match cname {
                     Some((rec, t)) => {
-                        if chain.iter().any(|r| r.name.eq_ignore_root_case(&t)) || t.eq_ignore_root_case(&cur) {
+                        if chain.iter().any(|r| r.name.eq_ignore_root(&t)) || t.eq_ignore_root(&cur) {
                             return Answer::servfail(Source::Recursive, "CNAME loop");
                         }
                         chain.push(rec);
@@ -608,7 +608,7 @@ impl Resolver {
                 && !chain.is_empty()
                 && (rcode == ResponseCode::NoError
                     || !m.authorities.iter().any(|r| r.record_type() == RecordType::SOA && r.name.zone_of(&target)))
-                && m.answers.iter().all(|r| !r.name.eq_ignore_root_case(&target))
+                && m.answers.iter().all(|r| !r.name.eq_ignore_root(&target))
             {
                 // CNAME points elsewhere: continue from the target.
                 add_new(&mut proofs, dnssec_auth);
@@ -643,7 +643,7 @@ impl Resolver {
     }
 
     fn known_addresses(&self, ns: &Name) -> Vec<IpAddr> {
-        if let Some((_, a)) = self.roots.iter().find(|(n, _)| n.eq_ignore_root_case(ns)) {
+        if let Some((_, a)) = self.roots.iter().find(|(n, _)| n.eq_ignore_root(ns)) {
             return a.iter().copied().filter(|ip| self.settings.ipv6 || ip.is_ipv4()).collect();
         }
         let mut out = Vec::new();
@@ -707,7 +707,7 @@ impl Resolver {
             let step = self.ask_zone(&zone, &ns, &ask_name, ask_type, depth, ctx).await?;
             match step {
                 Step::Referral { zone: child, ns: nsrecs, glue } => {
-                    if qtype == RecordType::DS && child.eq_ignore_root_case(qname) {
+                    if qtype == RecordType::DS && child.eq_ignore_root(qname) {
                         return Err(format!("parent {zone} referred the DS query for {qname} to the child"));
                     }
                     if !child.zone_of(qname) || child.num_labels() <= zone.num_labels() {
@@ -775,7 +775,7 @@ impl Resolver {
                 for t in if self.settings.ipv6 { vec![RecordType::A, RecordType::AAAA] } else { vec![RecordType::A] } {
                     let a = self.resolve_inner(n.clone(), t, depth + 1, ctx).await;
                     for r in &a.answers {
-                        if r.name.eq_ignore_root_case(n) {
+                        if r.name.eq_ignore_root(n) {
                             if let Some(ip) = r.data.ip_addr() {
                                 addrs.push((ip, Some(n.clone())));
                             }
@@ -873,7 +873,7 @@ fn classify(zone: &Name, qname: &Name, qtype: RecordType, mut m: Message) -> Ste
     m.additionals.retain(|r| zone.zone_of(&r.name) && matches!(r.record_type(), RecordType::A | RecordType::AAAA));
 
     let has_answer =
-        m.answers.iter().any(|r| r.name.eq_ignore_root_case(qname) && (rtype_matches(r, qtype) || r.record_type() == RecordType::CNAME));
+        m.answers.iter().any(|r| r.name.eq_ignore_root(qname) && (rtype_matches(r, qtype) || r.record_type() == RecordType::CNAME));
     if has_answer {
         return Step::Answer(m);
     }
@@ -889,12 +889,12 @@ fn classify(zone: &Name, qname: &Name, qtype: RecordType, mut m: Message) -> Ste
         .collect();
     if let Some(first) = ns.first() {
         let child = first.name.clone();
-        let ns: Vec<Record> = ns.into_iter().filter(|r| r.name.eq_ignore_root_case(&child)).collect();
+        let ns: Vec<Record> = ns.into_iter().filter(|r| r.name.eq_ignore_root(&child)).collect();
         let targets = ns_names(&ns);
-        let glue = m.additionals.iter().filter(|r| targets.iter().any(|t| t.eq_ignore_root_case(&r.name))).cloned().collect();
+        let glue = m.additionals.iter().filter(|r| targets.iter().any(|t| t.eq_ignore_root(&r.name))).cloned().collect();
         return Step::Referral { zone: child, ns, glue };
     }
-    if m.authorities.iter().any(|r| r.record_type() == RecordType::NS && r.name.eq_ignore_root_case(zone)) && !m.metadata.authoritative {
+    if m.authorities.iter().any(|r| r.record_type() == RecordType::NS && r.name.eq_ignore_root(zone)) && !m.metadata.authoritative {
         return Step::Lame("upward/lame referral".into());
     }
     if !m.metadata.authoritative && m.authorities.iter().all(|r| r.record_type() != RecordType::SOA) {
@@ -908,6 +908,33 @@ fn add_new(to: &mut Vec<Record>, from: Vec<Record>) {
     for r in from {
         if !to.contains(&r) {
             to.push(r);
+        }
+    }
+}
+
+#[cfg(test)]
+mod case_tests {
+    use super::*;
+    use dns_core::proto::rr::rdata::NS;
+
+    fn n(s: &str) -> Name {
+        Name::from_ascii(s).unwrap()
+    }
+
+    #[test]
+    fn names_in_capital_letters_are_the_same_names() {
+        let ns = Record::from_rdata(n("EU.ORG."), 60, RData::NS(NS(n("NS1.EU.ORG."))));
+        let glue = Record::from_rdata(n("ns1.eu.org."), 60, RData::A("192.0.2.1".parse().unwrap()));
+        let mut m = Message::response(1, dns_core::proto::op::OpCode::Query);
+        m.metadata.authoritative = true;
+        m.answers.push(ns.clone());
+        assert!(matches!(classify(&n("eu.org."), &n("eu.org."), RecordType::NS, m), Step::Answer(_)));
+        let mut m = Message::response(1, dns_core::proto::op::OpCode::Query);
+        m.authorities.push(ns);
+        m.additionals.push(glue);
+        match classify(&n("org."), &n("x.eu.org."), RecordType::A, m) {
+            Step::Referral { glue, .. } => assert_eq!(glue.len(), 1),
+            _ => panic!("not a referral"),
         }
     }
 }

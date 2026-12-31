@@ -35,7 +35,7 @@ pub fn root_servers(hints: &[Record]) -> Result<Vec<(Name, Vec<IpAddr>)>, String
     }
     for r in hints {
         if let Some(ip) = r.data.ip_addr() {
-            if let Some(e) = out.iter_mut().find(|(n, _)| n.eq_ignore_root_case(&r.name)) {
+            if let Some(e) = out.iter_mut().find(|(n, _)| n.eq_ignore_root(&r.name)) {
                 e.1.push(ip);
             }
         }

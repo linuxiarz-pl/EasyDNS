@@ -60,7 +60,7 @@ pub fn members(zone: &Zone) -> Result<BTreeSet<Name>, String> {
     let records = zone.all_records();
     let version = Name::from_ascii("version").and_then(|v| v.append_domain(&origin)).map_err(|e| e.to_string())?;
     let v = records.iter().find_map(|r| match &r.data {
-        RData::TXT(t) if r.name.eq_ignore_root_case(&version) => t.txt_data.first().map(|b| String::from_utf8_lossy(b).to_string()),
+        RData::TXT(t) if r.name.eq_ignore_root(&version) => t.txt_data.first().map(|b| String::from_utf8_lossy(b).to_string()),
         _ => None,
     });
     if v.as_deref() != Some("2") {

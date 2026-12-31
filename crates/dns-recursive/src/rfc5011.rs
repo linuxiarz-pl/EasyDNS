@@ -126,7 +126,7 @@ impl ManagedKeys {
         let z = zone_key(zone);
         let Some(list) = self.zones.get(&z) else { return Err(format!("{zone} is not a managed zone")) };
         let set: Vec<Record> =
-            answer.iter().filter(|r| r.record_type() == RecordType::DNSKEY && r.name.eq_ignore_root_case(zone)).cloned().collect();
+            answer.iter().filter(|r| r.record_type() == RecordType::DNSKEY && r.name.eq_ignore_root(zone)).cloned().collect();
         let sigs: Vec<Record> = answer.iter().filter(|r| r.record_type() == RecordType::RRSIG).cloned().collect();
         let now32 = now as u32;
         let trusted: Vec<DNSKEY> = list.iter().filter(|k| k.trusted()).filter_map(ManagedKey::to_dnskey).collect();

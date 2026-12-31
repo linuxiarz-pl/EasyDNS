@@ -46,7 +46,7 @@ fn ttl_of(recs: &[Record]) -> u32 {
 fn with_sigs(all: &[Record], owner: &Name, t: RecordType) -> Vec<Record> {
     all.iter()
         .filter(|r| {
-            r.name.eq_ignore_root_case(owner) && (r.record_type() == t || dns_core::dnssec::rrsig_info(r).is_some_and(|(_, ct, _)| ct == t))
+            r.name.eq_ignore_root(owner) && (r.record_type() == t || dns_core::dnssec::rrsig_info(r).is_some_and(|(_, ct, _)| ct == t))
         })
         .cloned()
         .collect()
@@ -84,7 +84,7 @@ impl AggressiveCache {
             }
             // only what validation has checked: records signed by this zone
             let set = with_sigs(&a.authority, &r.name, r.record_type());
-            if !set.iter().filter_map(dns_core::dnssec::rrsig_info).any(|(s, _, _)| s.eq_ignore_root_case(&zone)) {
+            if !set.iter().filter_map(dns_core::dnssec::rrsig_info).any(|(s, _, _)| s.eq_ignore_root(&zone)) {
                 continue;
             }
             // RFC 8198 section 5.4: TTL = min(record TTL, SOA minimum)

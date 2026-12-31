@@ -83,7 +83,7 @@ pub fn zone_from_axfr(origin: &Name, records: &[Record], limit: usize) -> Result
     if first.data != last.data {
         return Err("first and last SOA differ (zone changed during transfer)".into());
     }
-    if !first.name.eq_ignore_root_case(origin) {
+    if !first.name.eq_ignore_root(origin) {
         return Err(format!("SOA owner {} does not match zone {origin}", first.name));
     }
     let body = records[..records.len() - 1].to_vec();
