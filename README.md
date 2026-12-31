@@ -10,15 +10,14 @@ resolver**, a **Forwarder** and any **Hybrid** combination of them - and comes w
 
 **Separate query logs (0.1.9):** `logging.resolver_query` covers forwarding, recursion and non-zone responses; `logging.zone_query` covers all authoritative-zone responses (also external clients and authoritative cache hits). Routing is always separate even when one logger is disabled. Both streams have independent enable flags, categories and rotation. See [query-logging.md](docs/query-logging.md).
 
-## Project status: 0.1.11
+## Project status: 0.1.12
 
 All DNS roles listed below are implemented. The repository includes unit and loopback
 integration tests for DNS, transfers, DNSSEC and the REST API.
 
-Version **0.1.11** closes gaps in DNSSEC validation found by a security audit, corrects the
-handling of relative names, concurrent updates and slow TCP clients, and extends the REST API
-with batches of record changes, zone history with restore, and detailed statistics. See
-[CHANGELOG.md](CHANGELOG.md).
+Version **0.1.12** adds to the REST API: the most asked names and clients of the last hour, a check
+of a zone against its name servers and its parent, a search in all zones, replacing an address in
+all zones, and a pause of the block lists. See [CHANGELOG.md](CHANGELOG.md).
 
 Version **0.1.9** defaults to **no active query logging categories** (no log worker, file or queue until opt-in), so DNS hot paths only perform an atomic readiness check. To log blocked requests or errors, set `logging.resolver_query.enabled: true` and explicitly select `logging.resolver_query.include.blocked/errors: true`; application/audit logs are separate. See [query logging](docs/query-logging.md).
 

@@ -149,11 +149,19 @@ pub struct LoggingConfig {
     /// Authoritative-zone answers (from any client IP), including cache hits.
     #[serde(default = "default_zone_query_config", deserialize_with = "deserialize_zone_query_config")]
     pub zone_query: QueryLoggingConfig,
+    /// Count the most asked names and clients of the last hour, in memory only. Clients
+    /// are kept as networks while `resolver_query.anonymize_clients` is on.
+    #[serde(default = "enabled")]
+    pub top_queries: bool,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 impl Default for LoggingConfig {
     fn default() -> Self {
-        Self { level: "info".into(), format: LogFormat::Text, audit_path: PathBuf::from("audit.log"), resolver_query: QueryLoggingConfig::default(), zone_query: default_zone_query_config() }
+        Self { level: "info".into(), format: LogFormat::Text, audit_path: PathBuf::from("audit.log"), resolver_query: QueryLoggingConfig::default(), zone_query: default_zone_query_config(), top_queries: true }
     }
 }
 

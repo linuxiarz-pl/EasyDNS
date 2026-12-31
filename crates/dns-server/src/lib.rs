@@ -31,6 +31,7 @@ pub mod rpz;
 pub mod runtime;
 pub mod server;
 pub mod tls;
+pub mod top;
 pub mod trust_anchors;
 
 pub use runtime::{Runtime, Shared};

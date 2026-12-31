@@ -271,3 +271,119 @@ async fn statistics_name_types_transports_and_zones() {
     assert_eq!(a.call("GET", "/query?name=www.example.test&type=NOPE", None, None).await.0, 400);
     assert_eq!(a.call("GET", "/zones?page=18446744073709551615&per_page=1000", None, None).await.0, 200);
 }
+
+/// A server with two zones that share an address.
+async fn two_zones(tag: &str) -> Api {
+    let a = Api::start(tag, "").await;
+    let text = "$TTL 60\n@ IN SOA ns hm 7 3600 600 86400 60\n@ IN NS ns.example.test.\n@ IN MX 10 www.example.test.\n@ IN TXT \"v=spf1 ip4:192.0.2.1 -all\"\nweb IN A 192.0.2.1\nweb10 IN A 192.0.2.10\n";
+    let (s, v) = a.call("POST", "/zones", Some(json!({ "name": "second.test", "zone_file": text })), None).await;
+    assert_eq!(s, 201, "{v}");
+    a
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn records_are_found_in_all_zones() {
+    let a = two_zones("search").await;
+    let (s, v) = a.call("GET", "/records/search?q=192.0.2.1", None, None).await;
+    assert_eq!((s, v["total"].as_u64()), (200, Some(4)), "{v}");
+    let zones: std::collections::BTreeSet<_> = v["items"].as_array().unwrap().iter().map(|r| r["zone"].as_str().unwrap()).collect();
+    assert_eq!(zones.into_iter().collect::<Vec<_>>(), ["example.test.", "second.test."]);
+    assert!(v["items"].as_array().unwrap().iter().all(|r| r["editable"] == true && r["id"].is_string()));
+    let (_, v) = a.call("GET", "/records/search?q=WWW&type=mx&limit=1", None, None).await;
+    assert_eq!((v["total"].as_u64(), v["items"][0]["type"].as_str()), (Some(1), Some("MX")), "{v}");
+    for bad in ["/records/search?q=", "/records/search?q=a&type=nonsense"] {
+        assert_eq!(a.call("GET", bad, None, None).await.0, 400, "{bad}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_is_replaced_everywhere() {
+    let a = two_zones("replace").await;
+    let body = |dry: bool, zones: Value| json!({ "from": "192.0.2.1", "to": "198.51.100.9", "dry_run": dry, "zones": zones });
+    let before = a.records().await;
+    let (s, v) = a.call("POST", "/records/replace", Some(body(true, Value::Null)), None).await;
+    assert_eq!((s, v["records"].as_u64(), v["zones"].as_array().unwrap().len()), (200, Some(2), 2), "{v}");
+    assert_eq!((v["other"].as_array().unwrap().len(), v["other"][0]["type"].as_str()), (1, Some("TXT")), "{v}");
+    assert_eq!(a.records().await, before, "a preview must not change anything");
+
+    // one zone changed since the preview: only the other one is written
+    let zones = json!([{ "name": "example.test", "serial": 1 }, { "name": "second.test", "serial": 6 }]);
+    let (_, v) = a.call("POST", "/records/replace", Some(body(false, zones)), None).await;
+    assert_eq!((v["records"].as_u64(), v["failed"].as_u64()), (Some(1), Some(1)), "{v}");
+    let find = |q: &'static str| a.call("GET", q, None, None);
+    let (_, v) = find("/records/search?q=198.51.100.9").await;
+    assert_eq!((v["total"].as_u64(), v["items"][0]["name"].as_str()), (Some(1), Some("www.example.test.")), "{v}");
+
+    let (_, v) = a.call("POST", "/records/replace", Some(body(false, Value::Null)), None).await;
+    assert_eq!((v["records"].as_u64(), v["zones"][0]["new_serial"].as_u64()), (Some(1), Some(8)), "{v}");
+    let (_, v) = find("/records/search?q=192.0.2.10").await;
+    assert_eq!(v["total"].as_u64(), Some(1), "a longer address must stay: {v}");
+
+    let host = json!({ "from": "www.example.test", "to": "mail.example.test." });
+    let (_, v) = a.call("POST", "/records/replace", Some(host), None).await;
+    assert_eq!(v["zones"][0]["records"][0]["after"]["data"].as_str(), Some("10 mail.example.test."), "{v}");
+    for (from, to) in [("192.0.2.1", "2001:db8::1"), ("192.0.2.1", "host.test"), ("192.0.2.1", "192.0.2.1"), ("A.test", "a.test."), ("", "a.test")] {
+        let (s, v) = a.call("POST", "/records/replace", Some(json!({ "from": from, "to": to })), None).await;
+        assert_eq!(s, 400, "{from} {to}: {v}");
+    }
+    let unknown = json!({ "from": "192.0.2.1", "to": "192.0.2.3", "zones": [{ "name": "none.test" }] });
+    assert_eq!(a.call("POST", "/records/replace", Some(unknown), None).await.0, 404);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_names_the_mistakes() {
+    let a = Api::start("check", "").await;
+    for (name, t, data) in [
+        ("@", "MX", "10 mail"),
+        ("gone", "CNAME", "nowhere"),
+        ("alias", "CNAME", "www"),
+        ("sub", "NS", "alias"),
+        ("@", "TXT", "\"v=spf1 mx -all\""),
+        ("@", "TXT", "\"v=spf1 -all\""),
+    ] {
+        let (s, v) = a.call("POST", "/zones/example.test/records", Some(json!({ "name": name, "type": t, "ttl": 60, "data": data })), None).await;
+        assert_eq!(s, 201, "{v}");
+    }
+    let (s, v) = a.call("GET", "/zones/example.test/check", None, None).await;
+    assert_eq!(s, 200, "{v}");
+    let codes: Vec<_> = v["findings"].as_array().unwrap().iter().map(|f| f["code"].as_str().unwrap()).collect();
+    for want in ["target-no-address", "target-missing", "target-is-cname", "spf-twice", "dmarc-missing", "caa-missing", "one-ns"] {
+        assert!(codes.contains(&want), "{want} not in {v}");
+    }
+    assert!(!codes.contains(&"soa-retry") && v["errors"].as_u64() >= Some(3), "{v}");
+    assert_eq!((v["nameservers"][0]["name"].as_str(), v["signed"].as_bool()), (Some("ns.example.test."), Some(false)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn blocking_can_be_paused_and_top_lists_are_kept() {
+    let a = Api::start("pause", " } ]\nforward_zones: [ { domain: ads.example, upstreams: [\"127.0.0.1:9\"]").await;
+    let (s, v) = a.call("POST", "/blocklists", Some(json!({ "rule": "ads.example" })), None).await;
+    assert!(s < 300, "{v}");
+    let asked = || async { a.call("GET", "/query?name=ads.example", None, None).await.1 };
+    let blocked = || async { a.call("GET", "/stats", None, None).await.1["blocked"].as_u64().unwrap() };
+    asked().await;
+    asked().await; // from the answer cache
+    let n = blocked().await;
+    assert!(n >= 1);
+    assert_eq!(a.call("POST", "/policies/pause", Some(json!({ "minutes": 0 })), None).await.0, 400);
+    let (s, v) = a.call("POST", "/policies/pause", Some(json!({ "minutes": 5 })), None).await;
+    assert_eq!(s, 200, "{v}");
+    for path in ["/policies", "/status"] {
+        assert!(a.call("GET", path, None, None).await.1["blocking"]["paused_until"].is_u64(), "{path}");
+    }
+    asked().await;
+    assert_eq!(blocked().await, n, "still blocked during the pause");
+    // a reload in the meantime does not end it
+    assert_eq!(a.call("POST", "/config/reload", None, None).await.0, 200);
+    assert!(a.server.shared.blocking_paused_until().is_some());
+    assert_eq!(a.call("DELETE", "/policies/pause", None, None).await.0, 200);
+    asked().await;
+    assert_eq!(blocked().await, n + 1);
+
+    let (s, v) = a.call("GET", "/stats/top?minutes=5&limit=5", None, None).await;
+    assert_eq!((s, v["names"][0]["name"].as_str(), v["names"][0]["count"].as_u64()), (200, Some("ads.example."), Some(4)), "{v}");
+    assert_eq!((v["blocked"][0]["count"].as_u64(), v["clients"][0]["client"].as_str()), (Some(3), Some("127.0.0.0/24")), "{v}");
+
+    a.server.shared.pause_blocking(1); // already over
+    assert!(a.server.shared.blocking_paused_until().is_none());
+}

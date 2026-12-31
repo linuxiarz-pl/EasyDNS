@@ -122,6 +122,12 @@ impl Ctx<'_> {
             _ => "OTHER",
         };
         self.shared.metrics.response(rcs, source.as_str(), self.start.elapsed());
+        if self.rt.cfg.logging.top_queries
+            && let Some(q) = req.queries.first()
+            && let Ok(wire) = dns_core::proto::serialize::binary::BinEncodable::to_bytes(&q.name)
+        {
+            self.shared.top.record(&wire, self.client.ip(), rcs, source.as_str(), self.rt.cfg.logging.resolver_query.anonymize_clients);
+        }
         if matches!(self.tsig, TsigStatus::Unsigned)
             && matches!(rcode, ResponseCode::NoError | ResponseCode::NXDomain)
             && matches!(
@@ -153,11 +159,21 @@ pub enum FastPath {
     Miss(Option<RateDecision>),
 }
 
-fn cache_hit(shared: &Shared, raw: &[u8], profile: u64, transport: Transport, client: SocketAddr, start: Instant) -> Option<Vec<u8>> {
+#[inline]
+fn count_top(shared: &Shared, rt: &Runtime, raw: &[u8], qname_end: usize, client: SocketAddr, rcode: &str, source: &str) {
+    if rt.cfg.logging.top_queries
+        && let Some(qname) = raw.get(12..qname_end)
+    {
+        shared.top.record(qname, client.ip(), rcode, source, rt.cfg.logging.resolver_query.anonymize_clients);
+    }
+}
+
+fn cache_hit(shared: &Shared, rt: &Runtime, raw: &[u8], profile: u64, transport: Transport, client: SocketAddr, start: Instant) -> Option<Vec<u8>> {
     let hit = shared.packet_cache.lookup(raw, profile)?;
     let qtype: &'static str = RecordType::from(hit.qtype).into();
     shared.metrics.query(transport.as_str(), qtype);
     shared.metrics.response(hit.rcode, hit.source, start.elapsed());
+    count_top(shared, rt, raw, hit.qname_end, client, hit.rcode, hit.source);
     // A cached NXDOMAIN produced by a blocklist is still a blocked DNS request,
     // not an ordinary cache hit; preserve its policy decision for category logging.
     let log = if hit.source == Source::Authoritative.as_str() {
@@ -191,7 +207,7 @@ pub fn udp_fast_path(shared: &Shared, raw: &[u8], client: SocketAddr) -> FastPat
         let start = Instant::now();
         let profile = rt.client_profile(client.ip(), false);
         if shared.packet_cache.enabled()
-            && let Some(b) = cache_hit(shared, raw, profile, Transport::Udp, client, start)
+            && let Some(b) = cache_hit(shared, &rt, raw, profile, Transport::Udp, client, start)
         {
             return FastPath::Hit(b);
         }
@@ -204,6 +220,7 @@ pub fn udp_fast_path(shared: &Shared, raw: &[u8], client: SocketAddr) -> FastPat
                 let qtype: &'static str = p.qtype.into();
                 shared.metrics.query(Transport::Udp.as_str(), qtype);
                 shared.metrics.response(rcode, Source::Authoritative.as_str(), start.elapsed());
+                count_top(shared, &rt, raw, p.qname_end, client, rcode, Source::Authoritative.as_str());
                 let zone_log = shared.authoritative_log();
                 if zone_log.should_record_authoritative() {
                     zone_log.record_selected_wire(client.ip(), &raw[12..p.qname_end], qtype, rcode,
@@ -256,7 +273,7 @@ pub async fn handle_with(shared: &Shared, raw: &[u8], client: SocketAddr, transp
         if rl.is_none() {
             let decision = if transport == Transport::Udp { rt.ratelimit.check(client.ip()) } else { RateDecision::Allow };
             if decision == RateDecision::Allow {
-                if let Some(b) = cache_hit(shared, raw, profile, transport, client, start) {
+                if let Some(b) = cache_hit(shared, &rt, raw, profile, transport, client, start) {
                     return Reply::One(b);
                 }
             }
@@ -308,6 +325,7 @@ async fn handle_inner(
             let qtype: &'static str = p.qtype.into();
             shared.metrics.query(transport.as_str(), qtype);
             shared.metrics.response(rcode, Source::Authoritative.as_str(), start.elapsed());
+            count_top(shared, &rt, raw, p.qname_end, client, rcode, Source::Authoritative.as_str());
             let zone_log = shared.authoritative_log();
             if zone_log.should_record_authoritative() {
                 zone_log.record_selected_wire(client.ip(), &raw[12..p.qname_end], qtype, rcode,
@@ -515,7 +533,9 @@ async fn handle_query(ctx: &Ctx<'_>, req: &Message, mut resp: Message) -> Reply 
             None => passthru = hit.action == crate::rpz::Action::Passthru,
         }
     }
-    if !passthru && let Some(m) = rt.policy.check(&qname, q.query_type, ip) {
+    if !passthru
+        && ctx.shared.blocking_paused_until().is_none()
+        && let Some(m) = rt.policy.check(&qname, q.query_type, ip) {
         ctx.shared.metrics.blocked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if rt.policy.log {
             tracing::info!(target: "policy", qname = %qname, list = %m.list, rule = %m.rule, category = m.category.as_deref().unwrap_or(""), "blocked");
@@ -602,7 +622,8 @@ async fn resolve_target(
             break;
         }
     }
-    if ctx.rt.local_only.matches(&cur) || ctx.rt.policy.check(&cur, qtype, ip).is_some() {
+    let blocked = || ctx.shared.blocking_paused_until().is_none() && ctx.rt.policy.check(&cur, qtype, ip).is_some();
+    if ctx.rt.local_only.matches(&cur) || blocked() {
         out.rcode = ResponseCode::NXDomain;
         return out;
     }

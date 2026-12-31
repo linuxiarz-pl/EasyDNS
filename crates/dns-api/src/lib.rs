@@ -11,6 +11,7 @@
 mod auth;
 mod changes;
 mod handlers;
+mod tools;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -45,6 +46,7 @@ pub fn unix_router(state: Arc<ApiState>) -> Router {
 fn routes() -> Router<Arc<ApiState>> {
     use changes::*;
     use handlers::*;
+    use tools::*;
     let v1 = Router::new()
         .route("/status", get(status))
         .route("/stats", get(stats))
@@ -57,6 +59,10 @@ fn routes() -> Router<Arc<ApiState>> {
         .route("/zones/{zone}/records", get(records_list).post(record_add))
         .route("/zones/{zone}/records/batch", post(records_batch))
         .route("/zones/{zone}/history", get(zone_history))
+        .route("/zones/{zone}/check", get(zone_check))
+        .route("/records/search", get(records_search))
+        .route("/records/replace", post(records_replace))
+        .route("/stats/top", get(stats_top))
         .route("/zones/{zone}/restore", post(zone_restore))
         .route("/zones/{zone}/records/{id}", get(record_show).put(record_update).delete(record_delete))
         .route("/zones/{zone}/notify", post(zone_notify))
@@ -73,6 +79,7 @@ fn routes() -> Router<Arc<ApiState>> {
         .route("/policies/clients/{name}", get(policy_client_show).put(policy_client_update).delete(policy_client_delete))
         .route("/policies/allowlist", get(policy_allowlist).post(policy_allowlist_add).delete(policy_allowlist_delete))
         .route("/policies/enable", post(policy_enable))
+        .route("/policies/pause", post(policy_pause).delete(policy_resume))
         .route("/policies/disable", post(policy_disable))
         .route("/logging", get(logging_get))
         .route("/logging/resolver-query", get(resolver_log_tail).put(resolver_logging_put))

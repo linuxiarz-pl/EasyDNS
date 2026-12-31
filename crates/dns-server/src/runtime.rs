@@ -157,6 +157,11 @@ pub struct Shared {
     pub version: &'static str,
     /// Encoded answers for repeated queries (see `packet_cache`).
     pub packet_cache: crate::packet_cache::PacketCache,
+    /// Most asked names and clients of the last hour.
+    pub top: crate::top::Top,
+    /// Block lists are not applied until this Unix time; 0 = not paused. Not stored, so
+    /// blocking is on again after a restart.
+    paused_until: std::sync::atomic::AtomicU64,
     /// `Alt-Svc` advertised by DoH (HTTP/1.1, HTTP/2) when a DoH3 listener exists.
     /// Set once the DoH3 listener is bound (its real port).
     pub alt_svc: std::sync::OnceLock<hyper::header::HeaderValue>,
@@ -182,6 +187,8 @@ impl Shared {
             zone_query_log,
             alt_svc: std::sync::OnceLock::new(),
             packet_cache,
+            top: crate::top::Top::default(),
+            paused_until: std::sync::atomic::AtomicU64::new(0),
             metrics,
             cache,
             runtime: RwLock::new(Arc::new(rt)),
@@ -204,12 +211,50 @@ impl Shared {
         &self.zone_query_log
     }
 
+    /// Settings that ask for less to be kept apply to what is kept already.
+    fn forget_top(&self, old: &Config, new: &Config) {
+        let full = |c: &Config| !c.logging.resolver_query.anonymize_clients;
+        if !new.logging.top_queries || full(old) && !full(new) {
+            self.top.clear();
+        }
+    }
+
+    /// Until when block lists are not applied (Unix time), if they are paused now.
+    pub fn blocking_paused_until(&self) -> Option<u64> {
+        let until = self.paused_until.load(std::sync::atomic::Ordering::Relaxed);
+        (until != 0 && until > unix_now()).then_some(until)
+    }
+
+    /// Stop applying block lists until `until` (Unix time); 0 applies them again now.
+    pub fn pause_blocking(self: &Arc<Self>, until: u64) {
+        self.paused_until.store(until, std::sync::atomic::Ordering::Relaxed);
+        self.packet_cache.invalidate();
+        if until == 0 {
+            return;
+        }
+        // Answers cached during the pause must not outlive it.
+        let shared = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(until.saturating_sub(unix_now()))).await;
+            while unix_now() < until {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            if let Some(s) = shared.upgrade()
+                && s.paused_until.compare_exchange(until, 0, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_ok()
+            {
+                s.packet_cache.invalidate();
+                tracing::info!("the pause of block lists is over");
+            }
+        });
+    }
+
     /// Replace the runtime only if `expected` is still the current one.
     pub(crate) fn swap_if_current(&self, expected: &Arc<Runtime>, rt: Runtime) -> bool {
         let mut g = self.runtime.write().unwrap_or_else(|e| e.into_inner());
         if !Arc::ptr_eq(&g, expected) {
             return false;
         }
+        self.forget_top(&g.cfg, &rt.cfg);
         *g = Arc::new(rt);
         drop(g);
         self.packet_cache.invalidate();
@@ -217,10 +262,17 @@ impl Shared {
     }
 
     pub(crate) fn swap(&self, rt: Runtime) {
-        *self.runtime.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rt);
+        let mut g = self.runtime.write().unwrap_or_else(|e| e.into_inner());
+        self.forget_top(&g.cfg, &rt.cfg);
+        *g = Arc::new(rt);
+        drop(g);
         // policies, views, ACLs or forwarders may have changed
         self.packet_cache.invalidate();
     }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
 /// Resolver and authoritative logging are always disjoint, including while idle.

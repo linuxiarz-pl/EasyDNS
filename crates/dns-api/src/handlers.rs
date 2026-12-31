@@ -96,6 +96,11 @@ pub async fn ready(State(st): St) -> Response {
     }
 }
 
+/// Are block lists applied, and if they are paused, until when (Unix time).
+fn blocking(s: &dns_server::Shared) -> Value {
+    json!({ "enabled": s.rt().cfg.policy.enabled, "paused_until": s.blocking_paused_until() })
+}
+
 pub async fn status(State(st): St) -> Response {
     let s = &st.server.shared;
     let rt = s.rt();
@@ -115,6 +120,7 @@ pub async fn status(State(st): St) -> Response {
         "roles": roles,
         "zones": rt.zones.all().iter().map(|z| zone_summary(z)).collect::<Vec<_>>(),
         "dnssec_validation": rt.cfg.recursion.dnssec_validation,
+        "blocking": blocking(s),
     }))
 }
 
@@ -1080,6 +1086,7 @@ pub async fn policies_get(State(st): St) -> Response {
         "views": cfg.resolution.views,
         "rate_limit": cfg.rate_limit,
         "policy": cfg.policy,
+        "blocking": blocking(&st.server.shared),
         "api_allowed_clients": cfg.api.allowed_clients,
     }))
 }
@@ -1157,6 +1164,7 @@ fn policy_decision(st: &ApiState, q: &PolicyTest) -> Response {
     let mut result = json!({
         "name": name.to_string(), "type": q.qtype, "client": q.client,
         "protection_enabled": rt.cfg.policy.enabled,
+        "paused_until": st.server.shared.blocking_paused_until(),
         "client_policy": matched,
         "decision": if match_.is_some() { "blocked" } else { "allowed" },
     });
@@ -1542,7 +1550,7 @@ pub async fn blocklists_get(State(st): St) -> Response {
     }).collect();
     ok(json!({ "lists": lists, "loaded": rt.policy.list_names(), "rules": rt.policy.rule_count(),
         "update_interval": dns_config::duration::format(&rt.cfg.policy.update_interval), "state": state,
-        "protection_enabled": rt.cfg.policy.enabled }))
+        "protection_enabled": rt.cfg.policy.enabled, "paused_until": st.server.shared.blocking_paused_until() }))
 }
 
 /// Avoid disclosing HTTP query tokens in status, audit messages and API responses.
@@ -2069,6 +2077,11 @@ pub async fn openapi() -> Response {
         ("/zones/{zone}/records", &["get", "post"], "List (paginated, filter by name/type) / add records"),
         ("/zones/{zone}/records/batch", &["post"], "Add, update and delete records as one change (all or nothing)"),
         ("/zones/{zone}/history", &["get"], "Changes kept in the zone journal, newest first"),
+        ("/zones/{zone}/check", &["get"], "Mistakes in the zone, serials on its name servers, delegation and DS"),
+        ("/records/search", &["get"], "Find records in all zones by name or data (?q=, ?type=)"),
+        ("/records/replace", &["post"], "Replace an address or host name in all primary zones (dry_run to preview)"),
+        ("/stats/top", &["get"], "Most asked names, clients, blocked and failing names of the last hour"),
+        ("/policies/pause", &["post", "delete"], "Do not apply block lists for some minutes / apply them again"),
         ("/zones/{zone}/restore", &["post"], "Bring back the records of an earlier serial from the journal"),
         ("/zones/{zone}/records/{id}", &["get", "put", "delete"], "Read / replace / delete one record (If-Match supported)"),
         ("/zones/{zone}/notify", &["post"], "Send NOTIFY to secondaries"),

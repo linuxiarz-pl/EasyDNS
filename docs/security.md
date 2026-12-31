@@ -55,7 +55,9 @@ without auth (error), inline secrets, plaintext DoH on non-loopback addresses.
   created with mode 0600 in 0700 directories.
 * API tokens are compared by SHA-256 in constant time; tokens can be configured as hashes.
 * Logging privacy: query logs are off by default; when on, client IPs are truncated
-  (/24, /48) unless `anonymize_clients: false`. Metrics have no per-domain/IP labels.
+  (/24, /48) unless `anonymize_clients: false`. The most asked names and clients of the last
+  hour (`GET /stats/top`, admin only) are kept in memory, never on disk; clients are truncated by
+  the same setting of `logging.resolver_query`. `logging.top_queries: false` turns it off. Metrics have no per-domain/IP labels.
 
 ## Running unprivileged
 

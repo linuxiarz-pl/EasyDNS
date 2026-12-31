@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.12] - Watching, checking and changing many zones
+
+### Added
+
+- `GET /stats/top`: most asked names, most active clients, blocked and failing names of the last hour.
+  Kept in memory only; clients are truncated to their network unless the resolver query log is set to
+  keep full addresses. `logging.top_queries: false` turns it off.
+- `GET /zones/{zone}/check`: mistakes in a zone, the serial on each of its name servers, and whether
+  NS and DS in the parent zone match.
+- `GET /records/search` finds records in all zones; `POST /records/replace` puts a new address or host
+  name in place of an old one in all primary zones, with a preview. Each zone gets one new version,
+  so `restore` can undo it.
+- `POST /policies/pause` does not apply block lists for some minutes; `DELETE` ends the pause early.
+
 ## [0.1.11] - Security audit, zone history and batch changes
 
 ### Security
