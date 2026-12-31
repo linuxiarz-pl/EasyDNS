@@ -101,7 +101,7 @@ pub fn answer(rt: &Runtime, p: &Parsed, client: IpAddr, udp_limit: Option<usize>
         return None;
     }
     let view = rt.views.classify(client);
-    let entry = rt.zones.find(&LowerName::new(&p.qname), view)?;
+    let entry = rt.zones.find_for(&LowerName::new(&p.qname), p.qtype, view)?;
     let zone = entry.current()?;
     let dnssec_ok = p.edns.is_some_and(|(_, d)| d);
     let (rcode, answers, authority, additional) = match zone.lookup(&p.qname, p.qtype, dnssec_ok) {

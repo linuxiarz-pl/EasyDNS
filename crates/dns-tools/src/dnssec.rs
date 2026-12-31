@@ -42,7 +42,7 @@ pub fn main() -> ExitCode {
 
 fn state_str(s: &KeyState) -> (&'static str, String) {
     match s {
-        KeyState::Secure(k) => (
+        KeyState::Secure(_, k) => (
             "secure",
             format!(
                 "{} DNSKEY(s): {}",

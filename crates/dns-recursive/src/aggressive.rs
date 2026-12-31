@@ -82,8 +82,9 @@ impl AggressiveCache {
             if !zone.zone_of(&r.name) {
                 continue;
             }
+            // only what validation has checked: records signed by this zone
             let set = with_sigs(&a.authority, &r.name, r.record_type());
-            if !set.iter().any(|x| x.record_type() == RecordType::RRSIG) {
+            if !set.iter().filter_map(dns_core::dnssec::rrsig_info).any(|(s, _, _)| s.eq_ignore_root_case(&zone)) {
                 continue;
             }
             // RFC 8198 section 5.4: TTL = min(record TTL, SOA minimum)

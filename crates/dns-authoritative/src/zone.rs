@@ -223,7 +223,7 @@ pub enum Lookup {
     /// Authoritative positive answer (may include a CNAME chain and wildcard expansion).
     Answer { answers: Vec<Record>, additional: Vec<Record>, wildcard: bool, authority: Vec<Record> },
     /// CNAME whose target is outside this zone; caller may continue resolution.
-    CnameOut { answers: Vec<Record>, target: Name },
+    CnameOut { answers: Vec<Record>, target: Name, authority: Vec<Record> },
     /// Name exists, type does not.
     NoData { soa: Record, proof: Vec<Record> },
     /// Name does not exist (possibly after following a CNAME: `answers` holds the chain).
@@ -632,14 +632,14 @@ impl Zone {
         for _ in 0..=MAX_CNAME_CHAIN {
             let lq = LowerName::new(&current);
             if !self.origin_lower.zone_of(&lq) {
-                return Lookup::CnameOut { answers, target: current };
+                return Lookup::CnameOut { answers, target: current, authority: Self::dedup(authority) };
             }
             // Delegation (except DS at the cut, which the parent answers).
             if let Some((cut, ns)) = self.find_cut(&lq) {
                 let ds_at_cut = cut == lq && qtype == RecordType::DS;
                 if !ds_at_cut {
                     if !answers.is_empty() {
-                        return Lookup::CnameOut { answers, target: current };
+                        return Lookup::CnameOut { answers, target: current, authority: Self::dedup(authority) };
                     }
                     let glue = self.glue_for(ns.records.iter().filter_map(|r| match &r.data {
                         RData::NS(n) => Some(n.0.clone()),
@@ -680,8 +680,10 @@ impl Zone {
                 (Some(n), None)
             } else if self.ents.contains(&lq) {
                 // empty non-terminal
-                let proof = if proofs { self.deny_ent(&current) } else { Vec::new() };
-                return negative(answers, proof, false);
+                if proofs {
+                    authority.extend(self.deny_ent(&current));
+                }
+                return negative(answers, authority, false);
             } else {
                 let ce = self.closest_encloser(&current);
                 let wc = match Name::from_ascii("*").and_then(|w| w.append_domain(&ce)) {
@@ -697,8 +699,11 @@ impl Zone {
                         (Some(n), Some((current.clone(), wc, ce)))
                     }
                     None => {
-                        let proof = if proofs { self.deny_nx(&current, &ce, &wc) } else { Vec::new() };
-                        return negative(answers, proof, true);
+                        // together with the proofs for a wildcard at an earlier hop
+                        if proofs {
+                            authority.extend(self.deny_nx(&current, &ce, &wc));
+                        }
+                        return negative(answers, authority, true);
                     }
                 }
             };

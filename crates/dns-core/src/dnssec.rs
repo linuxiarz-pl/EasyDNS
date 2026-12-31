@@ -194,6 +194,10 @@ pub fn algorithm_supported(a: Algorithm) -> bool {
         || a == crate::ed448::algorithm()
 }
 
+/// Signature checks spent on one RRset. Honest zones need one or two; without a bound a
+/// response full of signatures and keys with equal tags keeps the CPU busy (CVE-2023-50387).
+const MAX_SIGNATURE_CHECKS: u32 = 8;
+
 /// Verify that `rrset` is signed by one of `rrsigs` using one of `keys`, at time `now`.
 /// Returns the key tag that validated. RFC 4035 section 5.3.
 pub fn verify_rrset(owner: &Name, rrset: &[Record], rrsigs: &[Record], keys: &[DNSKEY], signer: &Name, now: u32) -> Result<u16, String> {
@@ -225,6 +229,7 @@ fn verify_rrset_inner(
     let Some(first) = rrset.first() else { return Err("empty RRset".into()) };
     let rtype = first.record_type();
     let mut errors = Vec::new();
+    let mut checks = 0;
     for r in rrsigs {
         let Some(sig) = rrsig_of(r) else { continue };
         let i = sig.input();
@@ -251,6 +256,10 @@ fn verify_rrset_inner(
         for k in keys.iter().filter(|k| k.zone_key() && (allow_revoked || !k.revoke()) && k.algorithm() == i.algorithm) {
             if k.calculate_key_tag().ok() != Some(i.key_tag) {
                 continue;
+            }
+            checks += 1;
+            if checks > MAX_SIGNATURE_CHECKS {
+                return Err(format!("more than {MAX_SIGNATURE_CHECKS} signature checks needed for {owner} {rtype}"));
             }
             // RFC 4035 section 5.3.3: verify using the original TTL, owner per labels field.
             let mut set: Vec<Record> = rrset.to_vec();
@@ -319,6 +328,12 @@ fn nsec3_of(r: &Record) -> Option<&NSEC3> {
     }
 }
 
+/// Does an NSEC/NSEC3 with these types sit where another zone, or a DNAME target, takes
+/// over? Such a record says nothing about the names below it (RFC 6840 section 4.1).
+fn hands_over_below(types: &BTreeSet<RecordType>) -> bool {
+    types.contains(&RecordType::DNAME) || (types.contains(&RecordType::NS) && !types.contains(&RecordType::SOA))
+}
+
 /// Check NSEC records (already signature-verified) for qname/qtype. `zone` is the signer.
 pub fn check_nsec(records: &[Record], qname: &Name, qtype: RecordType, zone: &Name) -> Denial {
     let nsecs: Vec<(&Record, &NSEC)> = records.iter().filter_map(|r| nsec_of(r).map(|n| (r, n))).collect();
@@ -351,6 +366,13 @@ pub fn check_nsec(records: &[Record], qname: &Name, qtype: RecordType, zone: &Na
     let Some((cov, cov_n)) = covering else {
         return Denial::Unproven(format!("no NSEC covers {qname}"));
     };
+    if cov.name.zone_of(qname) && hands_over_below(&cov_n.type_bit_maps().collect()) {
+        return Denial::Unproven(format!("{qname} is below the delegation or DNAME at {}", cov.name));
+    }
+    // An empty non-terminal has no NSEC of its own, but the next name is below it.
+    if qname.zone_of(cov_n.next_domain_name()) {
+        return Denial::NoData;
+    }
     // closest encloser = longest common ancestor of qname with owner/next of the covering NSEC
     let common = |a: &Name, b: &Name| -> usize {
         let la: Vec<_> = a.iter().rev().collect();
@@ -415,6 +437,9 @@ pub fn check_nsec3(records: &[Record], qname: &Name, qtype: RecordType, zone: &N
         if types.contains(&qtype) || types.contains(&RecordType::CNAME) {
             return Denial::Unproven(format!("NSEC3 shows {qtype} exists"));
         }
+        if types.contains(&RecordType::NS) && !types.contains(&RecordType::SOA) {
+            return Denial::Unproven("NSEC3 from delegation point".into());
+        }
         return Denial::NoData;
     }
     // closest encloser proof
@@ -423,7 +448,11 @@ pub fn check_nsec3(records: &[Record], qname: &Name, qtype: RecordType, zone: &N
         if !zone.zone_of(&anc) {
             break;
         }
-        if matching(&hash(&anc)).is_some() {
+        if let Some(m) = matching(&hash(&anc)) {
+            // RFC 5155 section 8.3
+            if hands_over_below(&m.type_bit_maps().collect()) {
+                return Denial::Unproven(format!("{qname} is below the delegation or DNAME at {anc}"));
+            }
             ce = Some(anc);
             break;
         }
@@ -431,14 +460,14 @@ pub fn check_nsec3(records: &[Record], qname: &Name, qtype: RecordType, zone: &N
     let Some(ce) = ce else { return Denial::Unproven("no closest encloser".into()) };
     let next_closer = qname.trim_to(ce.num_labels() as usize + 1);
     let Some(nc) = covering(&hash(&next_closer)) else { return Denial::Unproven("next closer name not covered".into()) };
-    if qtype == RecordType::DS && nc.opt_out() {
+    // An opt-out span may hide unsigned delegations: the answer cannot be called secure
+    // (RFC 5155 section 9.2).
+    if nc.opt_out() {
         return Denial::InsecureDelegation;
     }
     let Ok(wc) = Name::from_ascii("*").and_then(|w| w.append_domain(&ce)) else { return Denial::Unproven("bad wildcard".into()) };
     if covering(&hash(&wc)).is_some() {
         Denial::NxDomain
-    } else if nc.opt_out() {
-        Denial::InsecureDelegation
     } else {
         Denial::Unproven("wildcard not denied".into())
     }

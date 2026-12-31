@@ -301,7 +301,7 @@ impl Resolver {
             if let Some(s) = v.cached(&zone) {
                 return s;
             }
-            if depth > 64 {
+            if depth > 130 {
                 return KeyState::Bogus("chain of trust too deep".into());
             }
             let st = if v.is_anchor(&zone) {
@@ -314,29 +314,21 @@ impl Resolver {
             } else if v.closest_anchor(&zone).is_none() {
                 KeyState::Insecure
             } else {
+                // From the anchor downwards, one label at a time: which zone a name belongs
+                // to is never taken from the response being validated.
+                let (parent, keys) = match self.key_state(zone.base_name(), ctx, depth + 1).await {
+                    KeyState::Secure(p, k) => (p, k),
+                    other => return other, // everything below an unsigned zone is unsigned
+                };
                 let ds = self.resolve_inner(zone.clone(), RecordType::DS, 1, ctx).await;
                 if ds.rcode == ResponseCode::ServFail {
                     KeyState::Bogus(format!("cannot fetch DS for {zone}"))
+                } else if ds.answers.iter().any(|r| r.record_type() == RecordType::CNAME && r.name.eq_ignore_root_case(&zone)) {
+                    KeyState::Secure(parent, keys) // an alias is not a zone cut
                 } else {
-                    let signer = ds
-                        .answers
-                        .iter()
-                        .chain(ds.authority.iter())
-                        .filter_map(dns_core::dnssec::rrsig_info)
-                        .map(|(s, _, _)| s)
-                        .find(|s| s.zone_of(&zone) && !s.eq_ignore_root_case(&zone));
-                    let soa_owner = ds.authority.iter().find(|r| r.record_type() == RecordType::SOA).map(|r| r.name.clone());
-                    let parent = signer
-                        .or(soa_owner.filter(|o| o.zone_of(&zone) && !o.eq_ignore_root_case(&zone)))
-                        .unwrap_or_else(|| zone.base_name());
-                    match self.key_state(parent.clone(), ctx, depth + 1).await {
-                        KeyState::Secure(pk) => {
-                            let has_ds = ds.answers.iter().any(|r| r.record_type() == RecordType::DS);
-                            let dk = if has_ds { Some(self.resolve_inner(zone.clone(), RecordType::DNSKEY, 1, ctx).await) } else { None };
-                            v.child_state(&zone, &parent, &pk, &ds, dk.as_ref())
-                        }
-                        other => other,
-                    }
+                    let has_ds = ds.answers.iter().any(|r| r.record_type() == RecordType::DS);
+                    let dk = if has_ds { Some(self.resolve_inner(zone.clone(), RecordType::DNSKEY, 1, ctx).await) } else { None };
+                    v.child_state(&zone, &parent, &keys, &ds, dk.as_ref())
                 }
             };
             v.store(&zone, &st);
@@ -344,15 +336,44 @@ impl Resolver {
         })
     }
 
-    /// Zone apex enclosing `name`, learned from an SOA query.
-    async fn apex_of(&self, name: &Name, ctx: &Ctx) -> Name {
-        let a = self.resolve_inner(name.clone(), RecordType::SOA, 1, ctx).await;
-        a.answers
+    /// Validate one RRset. The zone it has to be signed by comes from the chain of trust;
+    /// the signer named in an RRSIG only decides where to look first, which saves asking
+    /// for a DS at every owner name.
+    async fn validate_rrset(
+        &self,
+        owner: &Name,
+        set: &[Record],
+        section: &[Record],
+        ctx: &Ctx,
+    ) -> Result<Option<(Name, Vec<dns_core::proto::dnssec::rdata::DNSKEY>)>, String> {
+        use validator::KeyState;
+        let Some(rtype) = set.first().map(Record::record_type) else { return Err("empty RRset".into()) };
+        let sigs: Vec<Record> = section
             .iter()
-            .chain(a.authority.iter())
-            .find(|r| r.record_type() == RecordType::SOA)
-            .map(|r| r.name.clone())
-            .unwrap_or_else(Name::root)
+            .filter(|r| r.name.eq_ignore_root_case(owner) && dns_core::dnssec::rrsig_info(r).is_some_and(|(_, t, _)| t == rtype))
+            .cloned()
+            .collect();
+        // DS records belong to the zone above the cut
+        let inside = if rtype == RecordType::DS && !owner.is_root() { owner.base_name() } else { owner.clone() };
+        let verify = |zone: &Name, keys: &[dns_core::proto::dnssec::rdata::DNSKEY]| {
+            dns_core::dnssec::verify_rrset(owner, set, &sigs, keys, zone, dns_core::tsig::now() as u32)
+                .map_err(|e| format!("{owner} {rtype}: {e}"))
+        };
+        let signer = sigs.iter().filter_map(dns_core::dnssec::rrsig_info).map(|(s, _, _)| s).find(|s| s.zone_of(&inside));
+        if let Some(signer) = signer {
+            match self.key_state(signer.clone(), ctx, 0).await {
+                KeyState::Secure(zone, keys) if zone.eq_ignore_root_case(&signer) && verify(&zone, &keys).is_ok() => {
+                    return Ok(Some((zone, keys)));
+                }
+                _ => {}
+            }
+        }
+        match self.key_state(inside, ctx, 0).await {
+            KeyState::Insecure => Ok(None),
+            KeyState::Bogus(e) => Err(e),
+            KeyState::Secure(zone, _) if sigs.is_empty() => Err(format!("{owner} {rtype} is unsigned in signed zone {zone}")),
+            KeyState::Secure(zone, keys) => verify(&zone, &keys).map(|_| Some((zone, keys))),
+        }
     }
 
     async fn validate_answer(
@@ -363,23 +384,15 @@ impl Resolver {
         ctx: &Ctx,
     ) -> (dns_core::answer::Security, Option<String>) {
         use dns_core::answer::Security;
+        use dns_core::dnssec::Denial;
         use validator::KeyState;
         let Some(v) = &self.validator else { return (Security::Indeterminate, None) };
         if v.closest_anchor(qname).is_none() {
             return (Security::Insecure, None);
         }
-        // key states for every signer in the answer section
-        let mut states: HashMap<Name, KeyState> = HashMap::new();
-        for r in a.answers.iter().chain(a.authority.iter()) {
-            if let Some((signer, _, _)) = dns_core::dnssec::rrsig_info(r) {
-                if let std::collections::hash_map::Entry::Vacant(slot) = states.entry(signer.clone()) {
-                    let st = self.key_state(signer, ctx, 0).await;
-                    slot.insert(st);
-                }
-            }
-        }
+        let mut sec = Security::Secure;
         // A CNAME synthesised from a DNAME in the same answer is not signed (RFC 6672
-        // section 5.3.3): it is checked against the (validated) DNAME instead.
+        // section 5.3.3): it follows from the DNAME, which is validated below.
         let synthesized = |r: &Record| {
             r.record_type() == RecordType::CNAME
                 && a.answers
@@ -387,93 +400,71 @@ impl Resolver {
                     .filter(|d| d.record_type() == RecordType::DNAME)
                     .any(|d| matches!(dns_core::dname::synthesize(&r.name, d), Ok(Some(s)) if s.data == r.data))
         };
-        // the end of the CNAME/DNAME chain, including CNAMEs synthesised from a DNAME
-        let last = a
-            .answers
-            .iter()
-            .filter_map(|r| match &r.data {
-                RData::CNAME(c) => Some(c.0.clone()),
-                _ => None,
-            })
-            .next_back()
-            .unwrap_or_else(|| qname.clone());
-        let filtered;
-        let a = if a.answers.iter().any(&synthesized) {
-            let mut c = a.clone();
-            c.answers.retain(|r| !synthesized(r));
-            filtered = c;
-            &filtered
-        } else {
-            a
-        };
-        // unsigned RRsets are only acceptable inside insecure zones
-        let mut unsigned_owners: Vec<(Name, RecordType)> = Vec::new();
-        for r in a.answers.iter().filter(|r| r.record_type() != RecordType::RRSIG) {
-            let covered = a.answers.iter().filter_map(dns_core::dnssec::rrsig_info).any(|(_, t, _)| t == r.record_type());
-            if !covered && !unsigned_owners.iter().any(|(n, t)| n.eq_ignore_root_case(&r.name) && *t == r.record_type()) {
-                unsigned_owners.push((r.name.clone(), r.record_type()));
+        let mut sets: Vec<Vec<Record>> = Vec::new();
+        for r in a.answers.iter().filter(|r| r.record_type() != RecordType::RRSIG && !synthesized(r)) {
+            match sets.iter_mut().find(|s| s[0].record_type() == r.record_type() && s[0].name.eq_ignore_root_case(&r.name)) {
+                Some(s) => s.push(r.clone()),
+                None => sets.push(vec![r.clone()]),
             }
         }
-        for (owner, t) in &unsigned_owners {
-            let apex = self.apex_of(owner, ctx).await;
-            match self.key_state(apex.clone(), ctx, 0).await {
-                KeyState::Secure(_) => return (Security::Bogus, Some(format!("{owner} {t} is unsigned in signed zone {apex}"))),
-                KeyState::Bogus(e) => return (Security::Bogus, Some(e)),
-                KeyState::Insecure => {}
-            }
-        }
-        let (mut sec, note) = validator::Validator::check_rrsets(a, &|s| states.get(s).cloned());
-        if sec == Security::Bogus || sec == Security::Indeterminate {
-            return (sec, note);
-        }
-        // wildcard expansions need a proof that no closer match exists
-        for r in a.answers.iter() {
-            if let RData::DNSSEC(dns_core::proto::dnssec::rdata::DNSSECRData::RRSIG(sig)) = &r.data {
-                if (sig.input().num_labels as usize) < r.name.num_labels() as usize {
-                    let signer = sig.input().signer_name.clone();
-                    if let Some(KeyState::Secure(keys)) = states.get(&signer) {
-                        match v.verify_denial(&signer, keys, &a.authority, &r.name, sig.input().type_covered) {
-                            Ok(dns_core::dnssec::Denial::NxDomain) => {}
-                            Ok(dns_core::dnssec::Denial::Unproven(m)) if m == "wildcard not denied" => {}
-                            Ok(other) => return (Security::Bogus, Some(format!("wildcard proof for {}: {other:?}", r.name))),
-                            Err(e) => return (Security::Bogus, Some(format!("wildcard proof for {}: {e}", r.name))),
-                        }
-                    }
+        for set in &sets {
+            let owner = &set[0].name;
+            let (zone, keys) = match self.validate_rrset(owner, set, &a.answers, ctx).await {
+                Ok(Some(z)) => z,
+                Ok(None) => {
+                    sec = Security::Insecure;
+                    continue;
+                }
+                Err(e) => return (Security::Bogus, Some(e)),
+            };
+            // wildcard expansions need a proof that no closer match exists
+            let expanded = a.answers.iter().filter(|r| r.name.eq_ignore_root_case(owner)).any(|r| match &r.data {
+                RData::DNSSEC(dns_core::proto::dnssec::rdata::DNSSECRData::RRSIG(sig)) => {
+                    sig.input().type_covered == set[0].record_type() && sig.input().num_labels < owner.num_labels()
+                }
+                _ => false,
+            });
+            if expanded {
+                match v.verify_denial(&zone, &keys, &a.authority, owner, set[0].record_type()) {
+                    Ok(Denial::NxDomain) => {}
+                    Ok(Denial::Unproven(m)) if m == "wildcard not denied" => {}
+                    Ok(Denial::InsecureDelegation) => sec = Security::Insecure, // opt-out span
+                    Ok(other) => return (Security::Bogus, Some(format!("wildcard proof for {owner}: {other:?}"))),
+                    Err(e) => return (Security::Bogus, Some(format!("wildcard proof for {owner}: {e}"))),
                 }
             }
         }
-        if !validator::is_negative(a) {
-            return (sec, None);
-        }
-        // negative answer: SOA + NSEC/NSEC3 proof from the zone of the last name in the chain
-        let zone = match a.authority.iter().filter_map(dns_core::dnssec::rrsig_info).find(|(_, t, _)| *t == RecordType::SOA) {
-            Some((s, _, _)) => s,
-            None => match a.authority.iter().find(|r| r.record_type() == RecordType::SOA) {
-                Some(r) => r.name.clone(),
-                None => self.apex_of(&last, ctx).await,
+        let last = match validator::end_of(a, qname, qtype) {
+            validator::End::Data => return (sec, None),
+            validator::End::Nothing(last) => last,
+        };
+        // Negative answer: a signed SOA and NSEC/NSEC3 proof from the zone of the last name.
+        let soa: Vec<Record> = a.authority.iter().filter(|r| r.record_type() == RecordType::SOA).cloned().collect();
+        let inside = if qtype == RecordType::DS && !last.is_root() { last.base_name() } else { last.clone() };
+        let (zone, keys) = match soa.first().filter(|s| s.name.zone_of(&inside)) {
+            Some(s) => match self.validate_rrset(&s.name, &soa, &a.authority, ctx).await {
+                Ok(Some((z, k))) if z.eq_ignore_root_case(&s.name) => (z, k),
+                Ok(Some((z, _))) => return (Security::Bogus, Some(format!("negative answer: SOA of {}, but the zone is {z}", s.name))),
+                Ok(None) => return (Security::Insecure, None),
+                Err(e) => return (Security::Bogus, Some(format!("negative answer SOA: {e}"))),
+            },
+            None => match self.key_state(inside, ctx, 0).await {
+                KeyState::Insecure => return (Security::Insecure, None),
+                KeyState::Bogus(e) => return (Security::Bogus, Some(e)),
+                KeyState::Secure(zone, _) => return (Security::Bogus, Some(format!("negative answer without the SOA of signed zone {zone}"))),
             },
         };
-        let keys = match self.key_state(zone.clone(), ctx, 0).await {
-            KeyState::Insecure => return (Security::Insecure, None),
-            KeyState::Bogus(e) => return (Security::Bogus, Some(e)),
-            KeyState::Secure(k) => k,
-        };
-        let soa: Vec<Record> = a.authority.iter().filter(|r| r.record_type() == RecordType::SOA).cloned().collect();
-        let sigs: Vec<Record> = a.authority.iter().filter(|r| r.record_type() == RecordType::RRSIG).cloned().collect();
-        if let Err(e) = dns_core::dnssec::verify_rrset(&zone, &soa, &sigs, &keys, &zone, dns_core::tsig::now() as u32) {
-            return (Security::Bogus, Some(format!("negative answer SOA: {e}")));
-        }
         let want_nx = a.rcode == ResponseCode::NXDomain;
         match v.verify_denial(&zone, &keys, &a.authority, &last, qtype) {
-            Ok(dns_core::dnssec::Denial::NxDomain) if want_nx => {}
-            Ok(dns_core::dnssec::Denial::NoData | dns_core::dnssec::Denial::InsecureDelegation) if !want_nx => {}
-            Ok(other) => return (Security::Bogus, Some(format!("denial of existence does not match: {other:?}"))),
-            Err(e) => return (Security::Bogus, Some(format!("denial of existence: {e}"))),
+            Ok(Denial::NxDomain) if want_nx => (sec, None),
+            Ok(Denial::NoData) if !want_nx => (sec, None),
+            // the proof that a DS is missing is itself secure
+            Ok(Denial::InsecureDelegation) if qtype == RecordType::DS && !want_nx => (sec, None),
+            // opt-out span, or more NSEC3 iterations than we compute (RFC 9276)
+            Ok(Denial::InsecureDelegation) => (Security::Insecure, None),
+            Ok(other) => (Security::Bogus, Some(format!("denial of existence does not match: {other:?}"))),
+            Err(e) => (Security::Bogus, Some(format!("denial of existence: {e}"))),
         }
-        if sec == Security::Indeterminate {
-            sec = Security::Secure;
-        }
-        (sec, None)
     }
 
     /// Resolve without using the answer cache for the final question and return the trace.
@@ -501,6 +492,8 @@ impl Resolver {
     /// Follow CNAMEs across zones, accumulating the chain.
     async fn resolve_chain(&self, name: Name, qtype: RecordType, depth: u32, ctx: &Ctx) -> Answer {
         let mut chain: Vec<Record> = Vec::new();
+        // proofs for wildcard expansions at earlier hops of the chain
+        let mut proofs: Vec<Record> = Vec::new();
         let mut cur = name;
         for _ in 0..=self.settings.max_cname {
             // A cached answer for an intermediate CNAME target can finish the chain.
@@ -509,6 +502,7 @@ impl Resolver {
                 if let Some(mut a) = self.cache.get(&key) {
                     chain.append(&mut a.answers);
                     a.answers = chain;
+                    add_new(&mut a.authority, proofs);
                     a.source = Source::Recursive;
                     return a;
                 }
@@ -607,14 +601,17 @@ impl Resolver {
                 let mut a = Answer::new(ResponseCode::NoError, Source::Recursive);
                 a.answers = chain;
                 a.authority = dnssec_auth;
+                add_new(&mut a.authority, proofs);
                 return a;
             }
             if target != cur
                 && !chain.is_empty()
-                && rcode == ResponseCode::NoError
+                && (rcode == ResponseCode::NoError
+                    || !m.authorities.iter().any(|r| r.record_type() == RecordType::SOA && r.name.zone_of(&target)))
                 && m.answers.iter().all(|r| !r.name.eq_ignore_root_case(&target))
             {
                 // CNAME points elsewhere: continue from the target.
+                add_new(&mut proofs, dnssec_auth);
                 cur = target;
                 continue;
             }
@@ -623,6 +620,7 @@ impl Resolver {
             a.answers = chain;
             a.authority = m.authorities.iter().filter(|r| r.record_type() == RecordType::SOA).cloned().collect();
             a.authority.extend(dnssec_auth);
+            add_new(&mut a.authority, proofs);
             return a;
         }
         Answer::servfail(Source::Recursive, "CNAME chain too long")
@@ -903,4 +901,13 @@ fn classify(zone: &Name, qname: &Name, qtype: RecordType, mut m: Message) -> Ste
         return Step::Lame("non-authoritative empty answer".into());
     }
     Step::NoData(m)
+}
+
+/// Append the records that are not there yet: the hops of a chain often bring the same proofs.
+fn add_new(to: &mut Vec<Record>, from: Vec<Record>) {
+    for r in from {
+        if !to.contains(&r) {
+            to.push(r);
+        }
+    }
 }

@@ -433,7 +433,7 @@ async fn handle_query(ctx: &Ctx<'_>, req: &Message, mut resp: Message) -> Reply 
     }
 
     // 1. Local authoritative data.
-    if let Some(entry) = rt.zones.find(&LowerName::new(&qname), view) {
+    if let Some(entry) = rt.zones.find_for(&LowerName::new(&qname), q.query_type, view) {
         let Some(zone) = entry.current() else {
             resp.metadata.response_code = ResponseCode::ServFail;
             return ctx.finish(req, resp, Source::Authoritative, Some("zone not loaded or expired"));
@@ -471,18 +471,18 @@ async fn handle_query(ctx: &Ctx<'_>, req: &Message, mut resp: Message) -> Reply 
                 resp.authorities.extend(ds);
                 resp.additionals = glue;
             }
-            Lookup::CnameOut { answers, target } => {
+            Lookup::CnameOut { answers, target, authority } => {
                 resp.metadata.authoritative = true;
                 resp.answers = answers;
+                resp.authorities = authority;
                 if may_resolve && req.metadata.recursion_desired {
                     ctx.slot.resolved.store(true, std::sync::atomic::Ordering::Relaxed);
                     let a = resolve_target(ctx, &target, q.query_type, ip, dnssec_ok, req.metadata.checking_disabled, view).await;
-                    let negative = a.answers_empty_negative();
+                    if a.answers_empty_negative() || a.rcode == ResponseCode::NXDomain || dnssec_ok {
+                        resp.authorities.extend(a.authority);
+                    }
                     resp.answers.extend(a.answers);
                     resp.metadata.response_code = a.rcode;
-                    if negative {
-                        resp.authorities = a.authority;
-                    }
                 }
             }
         }
@@ -559,25 +559,29 @@ async fn resolve_target(
             out.answers.extend(records);
             return out;
         }
-        if let Some(entry) = ctx.rt.zones.find(&LowerName::new(&cur), view) {
+        if let Some(entry) = ctx.rt.zones.find_for(&LowerName::new(&cur), qtype, view) {
             let Some(zone) = entry.current() else { return Answer::servfail(Source::Authoritative, "zone unavailable") };
             match zone.lookup(&cur, qtype, dnssec_ok) {
-                Lookup::Answer { answers, .. } => {
+                Lookup::Answer { answers, authority, .. } => {
                     out.answers.extend(answers);
+                    out.authority.extend(authority);
                     return out;
                 }
-                Lookup::CnameOut { answers, target } => {
+                Lookup::CnameOut { answers, target, authority } => {
                     out.answers.extend(answers);
+                    out.authority.extend(authority);
                     cur = target;
                     continue;
                 }
-                Lookup::NoData { soa, .. } => {
+                Lookup::NoData { soa, proof } => {
                     out.authority.push(soa);
+                    out.authority.extend(proof);
                     return out;
                 }
-                Lookup::NxDomain { soa, answers, .. } => {
+                Lookup::NxDomain { soa, answers, proof } => {
                     out.answers.extend(answers);
                     out.authority.push(soa);
+                    out.authority.extend(proof);
                     out.rcode = ResponseCode::NXDomain;
                     return out;
                 }
@@ -598,7 +602,7 @@ async fn resolve_target(
     }
     let mut a = ctx.rt.router.resolve(&cur, qtype, ip, view, dnssec_ok, cd).await;
     out.answers.append(&mut a.answers);
-    out.authority = a.authority;
+    out.authority.append(&mut a.authority);
     out.rcode = a.rcode;
     out
 }

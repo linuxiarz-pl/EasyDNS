@@ -35,7 +35,13 @@ async fn server(dir: &Path, tag: &str, ip: &str, port: u16, zones: &[(&str, Stri
             format!(
                 ", dnssec: {{ keys_dir: \"{}\", auto_generate: false{} }}",
                 dir.join("keys").join(name.trim_end_matches('.').replace('.', "_")).display(),
-                if name.starts_with("n3.") { ", denial: nsec3" } else { "" }
+                if name.starts_with("n3.") {
+                    ", denial: nsec3"
+                } else if name.starts_with("opt.") {
+                    ", denial: nsec3, nsec3_opt_out: true"
+                } else {
+                    ""
+                }
             )
         } else {
             String::new()
@@ -260,4 +266,136 @@ async fn audit_dnssec_cache_write_failure_keeps_source_and_live_zone() {
     assert_eq!(std::fs::read_to_string(&src).unwrap(), old_source, "failed signed-cache write must not change source");
     std::fs::remove_dir(&signed).unwrap();
     h.shutdown().await;
+}
+
+/// Forged data must stay bogus whatever signer, SOA owner or old proof the forger attaches,
+/// and names below a delegation must not be denied with the parent's proofs.
+#[tokio::test(flavor = "multi_thread")]
+async fn forged_signers_and_parent_proofs_do_not_bypass_validation() {
+    use dns_core::answer::{Answer, Security, Source};
+    use dns_core::proto::rr::{RData, Record, rdata::A};
+
+    let dir = tmpdir("forged");
+    let port = free_port();
+    let (_, root_key) = keygen(&kdir(&dir, "."), ".");
+    let (zz_ds, _) = keygen(&kdir(&dir, "zz."), "zz.");
+    let (ex_ds, _) = keygen(&kdir(&dir, "example.zz."), "example.zz.");
+    let (opt_ds, _) = keygen(&kdir(&dir, "opt.zz."), "opt.zz.");
+    let (sub_ds, _) = keygen(&kdir(&dir, "signed.opt.zz."), "signed.opt.zz.");
+    let root = server(&dir, "root", "127.0.0.2", port, &[(".", format!(
+        "$TTL 3600\n@ IN SOA a.root. hm.root. 1 3600 600 86400 300\n@ IN NS a.root.\na.root. IN A 127.0.0.2\nzz. IN NS ns.zz.\nns.zz. IN A 127.0.0.3\n{zz_ds}\n"), true)]).await;
+    let tld = server(&dir, "tld", "127.0.0.3", port, &[("zz.", format!(
+        "$TTL 3600\n@ IN SOA ns hm 1 3600 600 86400 300\n@ IN NS ns\nns IN A 127.0.0.3\nauth IN A 127.0.0.4\nexample IN NS auth\n{ex_ds}\ninsecure IN NS auth\nopt IN NS auth\n{opt_ds}\n"), true)]).await;
+    let auth = server(&dir, "auth", "127.0.0.4", port, &[
+        ("example.zz.", "$TTL 300\n@ IN SOA auth.zz. hm 1 3600 600 86400 120\n@ IN NS auth.zz.\nwww IN A 192.0.2.1\nalias IN CNAME www\n*.w IN CNAME www.insecure.zz.\na.ent IN A 192.0.2.3\n".into(), true),
+        ("insecure.zz.", "$TTL 300\n@ IN SOA auth.zz. hm 1 3600 600 86400 120\n@ IN NS auth.zz.\nwww IN A 192.0.2.2\nalias IN CNAME www.example.zz.\n".into(), false),
+        ("opt.zz.", format!("$TTL 300\n@ IN SOA auth.zz. hm 1 3600 600 86400 120\n@ IN NS auth.zz.\nwww IN A 192.0.2.4\nplain IN NS auth.zz.\nsigned IN NS auth.zz.\n{sub_ds}\n"), true),
+        ("signed.opt.zz.", "$TTL 300\n@ IN SOA auth.zz. hm 1 3600 600 86400 120\n@ IN NS auth.zz.\nwww IN A 192.0.2.5\n".into(), true),
+        ("plain.opt.zz.", "$TTL 300\n@ IN SOA auth.zz. hm 1 3600 600 86400 120\n@ IN NS auth.zz.\nwww IN A 192.0.2.6\n".into(), false),
+    ]).await;
+
+    let rdir = tmpdir("forged-res");
+    write(&rdir, "root.hints", ". 3600000 NS a.root.\na.root. 3600000 A 127.0.0.2\n");
+    write(&rdir, "anchors", &format!("{root_key}\n"));
+    let yaml = format!(
+        r#"
+server: {{ listen: ["127.0.0.1:0"], data_dir: data }}
+api: {{ enabled: false }}
+rate_limit: {{ enabled: false }}
+recursion: {{ enabled: true, root_hints: root.hints, trust_anchors: anchors, dnssec_validation: true, allowed_clients: ["127.0.0.1/32"], authority_port: {port}, query_timeout: 800ms }}
+resolution: {{ default: recursive }}
+"#
+    );
+    let r = start(&rdir, &yaml).await;
+    let s = r.bound.dns[0];
+    let res = r.shared.rt().resolver.clone().unwrap();
+    let ad = QueryOptions { dnssec_ok: true, ..Default::default() };
+    let mut wrong: Vec<String> = Vec::new();
+
+    // names under a delegation whose parent proofs are already cached
+    let m = q_opts(s, "nothing.zz.", RecordType::A, ad.clone()).await;
+    assert_eq!(m.metadata.response_code, ResponseCode::NXDomain);
+    for i in 0..12 {
+        let _ = q_opts(s, &format!("f{i}.zz."), RecordType::A, ad.clone()).await;
+        let _ = q_opts(s, &format!("example{i}.zz."), RecordType::A, ad.clone()).await;
+    }
+    // honest answers: (name, type, rcode, AD)
+    for (name, t, rc, secure) in [
+        ("www.example.zz.", RecordType::A, ResponseCode::NoError, true),
+        ("alias.example.zz.", RecordType::CNAME, ResponseCode::NoError, true),
+        ("x.w.example.zz.", RecordType::A, ResponseCode::NoError, false),
+        ("x.w.example.zz.", RecordType::CNAME, ResponseCode::NoError, true),
+        ("ent.example.zz.", RecordType::A, ResponseCode::NoError, true),
+        ("www.insecure.zz.", RecordType::A, ResponseCode::NoError, false),
+        ("alias.insecure.zz.", RecordType::A, ResponseCode::NoError, false),
+        ("no.insecure.zz.", RecordType::A, ResponseCode::NXDomain, false),
+        ("www.opt.zz.", RecordType::A, ResponseCode::NoError, true),
+        ("www.signed.opt.zz.", RecordType::A, ResponseCode::NoError, true),
+        ("www.plain.opt.zz.", RecordType::A, ResponseCode::NoError, false),
+        ("example.zz.", RecordType::DS, ResponseCode::NoError, true),
+        ("insecure.zz.", RecordType::DS, ResponseCode::NoError, true),
+        ("www.example.zz.", RecordType::DS, ResponseCode::NoError, true),
+        ("example.zz.", RecordType::ANY, ResponseCode::NoError, true),
+    ] {
+        let m = q_opts(s, name, t, ad.clone()).await;
+        if (m.metadata.response_code, m.metadata.authentic_data) != (rc, secure) {
+            wrong.push(format!("honest {name} {t}: {} ad={}", m.metadata.response_code, m.metadata.authentic_data));
+        }
+    }
+
+    // forged answers
+    let addr = |name: &str| Record::from_rdata(n(name), 300, RData::A(A::new(203, 0, 113, 66)));
+    let raw = QueryOptions { dnssec_ok: true, recursion_desired: false, ..Default::default() };
+    let sigs = |m: &dns_core::proto::op::Message| -> Vec<Record> {
+        m.answers.iter().filter(|r| r.record_type() == RecordType::RRSIG).cloned().collect()
+    };
+    let honest = q_opts(auth.bound.dns[0], "www.example.zz.", RecordType::A, raw.clone()).await;
+    // the genuine RRSIG with another signer name, as a forger would write it
+    let resigned = |signer: &str, owner: &str| -> Vec<Record> {
+        use dns_core::proto::dnssec::rdata::{DNSSECRData, RRSIG};
+        sigs(&honest)
+            .into_iter()
+            .map(|mut r| {
+                if let RData::DNSSEC(DNSSECRData::RRSIG(sig)) = &r.data {
+                    let mut input = sig.input().clone();
+                    input.signer_name = n(signer);
+                    r.data = RData::DNSSEC(DNSSECRData::RRSIG(RRSIG::from_sig(input, sig.sig().to_vec())));
+                }
+                r.name = n(owner);
+                r
+            })
+            .collect()
+    };
+    let ins_soa = q_opts(auth.bound.dns[0], "insecure.zz.", RecordType::SOA, raw.clone()).await.answers;
+    let mut forged: Vec<(String, &str, Answer)> = Vec::new();
+    let mut add = |what: &str, qname: &'static str, rc: ResponseCode, answers: Vec<Record>, authority: Vec<Record>| {
+        let mut a = Answer::new(rc, Source::Recursive);
+        a.answers = answers;
+        a.authority = authority;
+        forged.push((what.to_string(), qname, a));
+    };
+    let ok = ResponseCode::NoError;
+    add("unsigned", "www.example.zz.", ok, vec![addr("www.example.zz.")], vec![]);
+    for signer in ["insecure.zz.", "www.example.zz.", "zz.", "example.zz.", "nowhere.zz."] {
+        let mut v = vec![addr("www.example.zz.")];
+        v.extend(resigned(signer, "www.example.zz."));
+        add(&format!("signer {signer}"), "www.example.zz.", ok, v, vec![]);
+    }
+    let mut v = vec![addr("www.example.zz.")];
+    v.extend(resigned("insecure.zz.", "www.insecure.zz."));
+    add("signature of another owner", "www.example.zz.", ok, v, vec![]);
+    add("signed zone below opt-out", "www.signed.opt.zz.", ok, vec![addr("www.signed.opt.zz.")], vec![]);
+    add("SOA of an insecure zone", "www.example.zz.", ResponseCode::NXDomain, vec![], ins_soa.clone());
+    add("NODATA with SOA of an insecure zone", "www.example.zz.", ok, vec![], ins_soa);
+    add("no proof at all", "www.example.zz.", ResponseCode::NXDomain, vec![], vec![]);
+    for (what, qname, a) in &forged {
+        let (sec, note) = res.validate(&n(qname), RecordType::A, a).await;
+        if sec != Security::Bogus {
+            wrong.push(format!("forged ({what}) {qname}: {sec:?} {note:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    for h in [r, root, tld, auth] {
+        h.shutdown().await;
+    }
 }

@@ -805,6 +805,16 @@ impl ZoneStore {
         self.zones.iter().filter(|z| z.visible_in(view) && z.lname.zone_of(qname)).max_by_key(|z| z.lname.num_labels()).cloned()
     }
 
+    /// The zone that answers `qname`/`qtype`: DS records belong to the parent side of a
+    /// zone cut, so with both zones here the parent answers (RFC 4035 section 3.1.4.1).
+    pub fn find_for(&self, qname: &LowerName, qtype: dns_core::proto::rr::RecordType, view: Option<&str>) -> Option<Arc<ZoneEntry>> {
+        let z = self.find(qname, view)?;
+        if qtype == dns_core::proto::rr::RecordType::DS && z.lname == *qname && !qname.is_root() {
+            return self.find(&qname.base_name(), view).or(Some(z));
+        }
+        Some(z)
+    }
+
     /// Exact zone by name (any view).
     pub fn get(&self, name: &Name) -> Option<Arc<ZoneEntry>> {
         let l = LowerName::new(name);

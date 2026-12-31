@@ -8,17 +8,18 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use dns_core::answer::{Answer, Security};
+use dns_core::answer::Answer;
 use dns_core::dnssec::{Denial, algorithm_supported, check_nsec, check_nsec3, dnskey_of, ds_matches, ds_of, rrsig_info, verify_rrset};
 use dns_core::proto::dnssec::rdata::DNSKEY;
 use dns_core::proto::dnssec::{PublicKey, TrustAnchors, Verifier};
 use dns_core::proto::op::ResponseCode;
-use dns_core::proto::rr::{Name, Record, RecordType};
+use dns_core::proto::rr::{Name, RData, Record, RecordType};
 
-/// Key state of a zone.
+/// Security of the zone a name belongs to.
 #[derive(Debug, Clone)]
 pub enum KeyState {
-    Secure(Vec<DNSKEY>),
+    /// The name lies in this signed zone, whose DNSKEYs were validated.
+    Secure(Name, Vec<DNSKEY>),
     Insecure,
     Bogus(String),
 }
@@ -37,6 +38,10 @@ pub struct Validator {
 }
 
 const KEY_CACHE_TTL: Duration = Duration::from_secs(300);
+/// A failure can be a passing one: do not keep a whole zone bogus for minutes.
+const BOGUS_CACHE_TTL: Duration = Duration::from_secs(30);
+/// NSEC/NSEC3 owners checked per response (a proof needs at most three).
+const MAX_DENIAL_OWNERS: usize = 12;
 
 fn now32() -> u32 {
     dns_core::tsig::now() as u32
@@ -100,7 +105,8 @@ impl Validator {
 
     pub(crate) fn cached(&self, zone: &Name) -> Option<KeyState> {
         let c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        c.get(zone).filter(|(_, t)| t.elapsed() < KEY_CACHE_TTL).map(|(s, _)| s.clone())
+        let ttl = |s: &KeyState| if matches!(s, KeyState::Bogus(_)) { BOGUS_CACHE_TTL } else { KEY_CACHE_TTL };
+        c.get(zone).filter(|(s, t)| t.elapsed() < ttl(s)).map(|(s, _)| s.clone())
     }
 
     pub(crate) fn store(&self, zone: &Name, st: &KeyState) {
@@ -148,12 +154,14 @@ impl Validator {
             return KeyState::Bogus(format!("no DNSKEY of {zone} matches the trust anchor"));
         }
         match verify_rrset(zone, &keys, &sigs, &trusted, zone, now32()) {
-            Ok(_) => KeyState::Secure(dnskeys),
+            Ok(_) => KeyState::Secure(zone.clone(), dnskeys),
             Err(e) => KeyState::Bogus(format!("DNSKEY RRset of {zone}: {e}")),
         }
     }
 
-    /// Given the parent's key state and the DS answer, derive the child's key state.
+    /// Given the keys of `parent`, the signed zone just above `zone`, and the answer to the
+    /// DS query, derive the key state of `zone`. A name that is not a zone cut belongs to
+    /// the parent zone and shares its state.
     pub fn child_state(
         &self,
         zone: &Name,
@@ -169,8 +177,8 @@ impl Validator {
         if ds.is_empty() {
             // Need a signed denial from the parent.
             match self.verify_denial(parent, parent_keys, &ds_answer.authority, zone, RecordType::DS) {
-                Ok(Denial::InsecureDelegation) | Ok(Denial::NoData) => return KeyState::Insecure,
-                Ok(Denial::NxDomain) => return KeyState::Bogus(format!("{zone} does not exist (NXDOMAIN proven)")),
+                Ok(Denial::InsecureDelegation) => return KeyState::Insecure,
+                Ok(Denial::NoData | Denial::NxDomain) => return KeyState::Secure(parent.clone(), parent_keys.to_vec()),
                 Ok(Denial::Unproven(e)) | Err(e) => return KeyState::Bogus(format!("missing DS for {zone} not proven: {e}")),
             }
         }
@@ -192,7 +200,7 @@ impl Validator {
             return KeyState::Bogus(format!("no DNSKEY of {zone} matches its DS"));
         }
         match verify_rrset(zone, &keys, &ksigs, &entry, zone, now32()) {
-            Ok(_) => KeyState::Secure(dnskeys),
+            Ok(_) => KeyState::Secure(zone.clone(), dnskeys),
             Err(e) => KeyState::Bogus(format!("DNSKEY RRset of {zone}: {e}")),
         }
     }
@@ -206,20 +214,29 @@ impl Validator {
         qname: &Name,
         qtype: RecordType,
     ) -> Result<Denial, String> {
-        let sigs: Vec<Record> = authority.iter().filter(|r| r.record_type() == RecordType::RRSIG).cloned().collect();
+        // Proofs of other zones (an earlier hop of a CNAME chain) are not ours to judge;
+        // whatever claims to be signed by `zone` has to verify.
+        let sigs: Vec<Record> = authority
+            .iter()
+            .filter(|r| rrsig_info(r).is_some_and(|(s, t, _)| s.eq_ignore_root_case(zone) && matches!(t, RecordType::NSEC | RecordType::NSEC3)))
+            .cloned()
+            .collect();
         let mut verified = Vec::new();
-        for t in [RecordType::NSEC, RecordType::NSEC3] {
-            let mut owners: Vec<Name> = authority.iter().filter(|r| r.record_type() == t).map(|r| r.name.clone()).collect();
-            owners.dedup();
-            for o in owners {
-                let set: Vec<Record> =
-                    authority.iter().filter(|r| r.record_type() == t && r.name.eq_ignore_root_case(&o)).cloned().collect();
-                verify_rrset(&o, &set, &sigs, keys, zone, now32()).map_err(|e| format!("{o} {t}: {e}"))?;
-                verified.extend(set);
+        let mut owners: Vec<(Name, RecordType)> = Vec::new();
+        for (o, t) in sigs.iter().filter_map(|r| rrsig_info(r).map(|(_, t, _)| (&r.name, t))) {
+            if owners.iter().any(|(n, x)| *x == t && n.eq_ignore_root_case(o)) {
+                continue;
             }
+            if owners.len() == MAX_DENIAL_OWNERS {
+                return Err("too many NSEC/NSEC3 records in the response".into());
+            }
+            owners.push((o.clone(), t));
+            let set: Vec<Record> = authority.iter().filter(|r| r.record_type() == t && r.name.eq_ignore_root_case(o)).cloned().collect();
+            verify_rrset(o, &set, &sigs, keys, zone, now32()).map_err(|e| format!("{o} {t}: {e}"))?;
+            verified.extend(set);
         }
         if verified.is_empty() {
-            return Err("no NSEC/NSEC3 records in the response".into());
+            return Err("no signed NSEC/NSEC3 records in the response".into());
         }
         Ok(if verified.iter().any(|r| r.record_type() == RecordType::NSEC) {
             check_nsec(&verified, qname, qtype, zone)
@@ -227,46 +244,27 @@ impl Validator {
             check_nsec3(&verified, qname, qtype, zone)
         })
     }
-
-    /// Validate RRsets of a positive answer given a key-state lookup per signer.
-    pub fn check_rrsets(answer: &Answer, state_of: &dyn Fn(&Name) -> Option<KeyState>) -> (Security, Option<String>) {
-        let sigs: Vec<Record> = answer.answers.iter().filter(|r| r.record_type() == RecordType::RRSIG).cloned().collect();
-        let mut groups: Vec<(Name, RecordType, Vec<Record>)> = Vec::new();
-        for r in answer.answers.iter().filter(|r| r.record_type() != RecordType::RRSIG) {
-            match groups.iter_mut().find(|(n, t, _)| n.eq_ignore_root_case(&r.name) && *t == r.record_type()) {
-                Some(g) => g.2.push(r.clone()),
-                None => groups.push((r.name.clone(), r.record_type(), vec![r.clone()])),
-            }
-        }
-        let mut result = Security::Secure;
-        for (owner, t, set) in &groups {
-            let signer = sigs.iter().filter_map(rrsig_info).find(|(_, ct, _)| ct == t).map(|(s, _, _)| s);
-            let signer = match signer {
-                Some(s) => s,
-                None => {
-                    // unsigned RRset: fine only if its zone is insecure (caller checked)
-                    result = Security::Insecure;
-                    continue;
-                }
-            };
-            match state_of(&signer) {
-                Some(KeyState::Secure(keys)) => {
-                    if let Err(e) = verify_rrset(owner, set, &sigs, &keys, &signer, now32()) {
-                        return (Security::Bogus, Some(format!("{owner} {t}: {e}")));
-                    }
-                }
-                Some(KeyState::Insecure) => result = Security::Insecure,
-                Some(KeyState::Bogus(e)) => return (Security::Bogus, Some(e)),
-                None => return (Security::Indeterminate, Some(format!("no key state for {signer}"))),
-            }
-        }
-        (result, None)
-    }
 }
 
-/// Is this response negative?
-pub fn is_negative(a: &Answer) -> bool {
-    a.rcode == ResponseCode::NXDomain
-        || (a.rcode == ResponseCode::NoError
-            && a.answers.iter().all(|r| matches!(r.record_type(), RecordType::CNAME | RecordType::DNAME | RecordType::RRSIG)))
+/// Where the answer section leads from `qname`: the data asked for, or the last name of the
+/// CNAME chain, for which the response has to be a proof of non-existence.
+pub enum End {
+    Data,
+    Nothing(Name),
+}
+
+/// Follow `a` from `qname`.
+pub fn end_of(a: &Answer, qname: &Name, qtype: RecordType) -> End {
+    let mut cur = qname.clone();
+    for _ in 0..=a.answers.len() {
+        let mut at = a.answers.iter().filter(|r| r.name.eq_ignore_root_case(&cur));
+        if a.rcode != ResponseCode::NXDomain && at.clone().any(|r| r.record_type() == qtype || qtype == RecordType::ANY) {
+            return End::Data;
+        }
+        match at.find_map(|r| if let RData::CNAME(c) = &r.data { Some(c.0.clone()) } else { None }) {
+            Some(t) => cur = t,
+            None => break,
+        }
+    }
+    End::Nothing(cur)
 }
