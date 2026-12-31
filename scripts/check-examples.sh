@@ -13,6 +13,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 EASYDNS="${EASYDNS:-$ROOT/target/release/easydns}"
 EZONE="${EZONE:-$ROOT/target/release/ezone}"
 [ -x "$EASYDNS" ] && [ -x "$EZONE" ] || { echo "build first: cargo build --release -p dns-cli -p dns-tools" >&2; exit 2; }
+# throw-away secrets for the examples that read them from the environment
+export EASYDNS_COOKIE_SECRET="${EASYDNS_COOKIE_SECRET:-000102030405060708090a0b0c0d0e0f}"
+export EASYDNS_ROUTER1_SECRET="${EASYDNS_ROUTER1_SECRET:-AAECAwQFBgcICQoLDA0ODw==}"
 fail=0
 ok() { printf '  ok    %s\n' "$1"; }
 bad() { printf '  FAIL  %s\n' "$1"; sed 's/^/        /' "$2"; fail=1; }
@@ -42,6 +45,10 @@ for ex in "$ROOT"/config/examples/*/; do
       openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj "/CN=dns.example.com" \
         -keyout "$T/etc/tls/privkey.pem" -out "$T/etc/tls/fullchain.pem" >/dev/null 2>&1
     fi
+    # secrets kept in files of their own are not in the repository
+    for f in $(sed 's/#.*//' "$T/cfg/$(basename "$cfg")" | grep -o "file:$T/etc/[^\"' ]*\.secret" | sed 's/^file://'); do
+      mkdir -p "$(dirname "$f")"; [ -e "$f" ] || echo "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=" > "$f"
+    done
     out="$T/out.txt"
     if "$EASYDNS" check-config --config "$T/cfg/$(basename "$cfg")" >"$out" 2>&1 && ! grep -q '^error' "$out"; then
       ok "config $(basename "$cfg") ($(grep -c '^warning' "$out" || true) warnings)"
