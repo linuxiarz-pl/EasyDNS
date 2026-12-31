@@ -24,6 +24,7 @@ When the key is worth adding:
 | Primary and secondary in the same private network / VPN / WireGuard tunnel | IP ACL (default) |
 | Your own servers talking over the public Internet | IP ACL; optionally + TSIG |
 | Third-party secondary service with many / changing addresses | TSIG (the IP list is impractical) |
+| The zone must not be readable on the path, or the primary must prove who it is | TLS ([variant 11](#variant-11---optional-transfers-over-tls-xot-rfc-9103)), with IP ACL or TSIG |
 | DNSSEC-signed zones | IP ACL is enough - the data is verifiable anyway |
 
 `easydns check-config` does not require keys. It reports an error only for a dangerous
@@ -218,6 +219,101 @@ zones:
   - { name: example.com, type: primary, file: zones/primary/example.com.zone, transfer_tsig_key: provider-a, notify: ["198.51.100.20:53"], notify_tsig_key: provider-a }
   - { name: example.net, type: primary, file: zones/primary/example.net.zone, transfer_tsig_key: provider-b, notify: ["203.0.113.7:53"],   notify_tsig_key: provider-b }
 ```
+
+## Variant 11 - optional: transfers over TLS (XoT, RFC 9103)
+
+A plain transfer shows the whole zone to everyone on the path. Over TLS it is encrypted, and the
+secondary checks the certificate, so it knows that it talks to its primary. TSIG and the IP ACL work
+as before and can be combined with it.
+
+**Primary** - transfers are answered on the DoT and DoQ listeners as soon as these are on:
+
+```yaml
+tls:
+  cert_file: /etc/easydns/tls/fullchain.pem
+  key_file: /etc/easydns/tls/privkey.pem
+  dot_listen: ["0.0.0.0:853", "[::]:853"]
+zones:
+  - name: example.com
+    type: primary
+    file: zones/primary/example.com.zone
+    transfer_acl: ["198.51.100.20/32"]
+    transfer_require_tls: true      # optional: refuse AXFR/IXFR of this zone over plain TCP
+```
+
+`transfer_require_tls` needs a DoT or DoQ listener and concerns only transfers; queries are answered on
+every transport. It also works on a secondary that gives the zone on.
+
+**Secondary** - `transfer.tls` turns it on; `primaries` then need the TLS port:
+
+```yaml
+zones:
+  - name: example.com
+    type: secondary
+    primaries: ["192.0.2.10:853"]
+    transfer:
+      tls:
+        name: ns1.example.com                       # must be in the certificate of the primary
+        # ca_file: /etc/easydns/tls/primary-ca.pem  # private CA, or the self-signed certificate
+        # pin_sha256: ["sha256/<base64>"]           # keys that are accepted
+```
+
+| Certificate of the primary | Set |
+|---|---|
+| public CA (Let's Encrypt) | `name` |
+| private CA | `name`, `ca_file` |
+| self-signed | `name`, and `ca_file` with a copy of it **or** `pin_sha256` |
+| pinned in addition to a CA | `name`, `ca_file`, `pin_sha256`: both must be right |
+
+With `pin_sha256` and no `ca_file` the key alone decides: neither name nor end date nor issuer is
+checked, so a renewed certificate with the same key keeps working.
+
+* SOA queries, AXFR, IXFR and relayed UPDATEs of the zone all use TLS 1.3 with ALPN `dot`. There is
+  **no fallback** to plain TCP: when the certificate is wrong, the zone is not refreshed and
+  `last_error` (`easydns zones show`, API, panel) gives the reason.
+* NOTIFY stays plain UDP. It carries only the zone name and serial and only starts a refresh.
+* `ca_file` is read again at each refresh, so a new certificate needs no reload.
+* All `primaries` of a zone must have a certificate for the same `name`, or keys in `pin_sha256`.
+* The transfer list shows such peers with "(TLS)".
+
+**Make a self-signed certificate** for the primary. `CA:FALSE` matters: openssl makes a CA certificate
+otherwise, which is not accepted as the certificate of a server.
+
+```bash
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+  -subj /CN=ns1.example.com -addext subjectAltName=DNS:ns1.example.com \
+  -addext basicConstraints=critical,CA:FALSE -keyout privkey.pem -out fullchain.pem
+# its pin
+openssl x509 -in fullchain.pem -pubkey -noout | openssl pkey -pubin -outform der \
+  | openssl dgst -sha256 -binary | base64
+```
+
+**Test it** from the secondary: `ed @192.0.2.10 example.com AXFR +tls +tls-hostname=ns1.example.com`
+(with `+tls-ca=FILE` for a private one).
+
+**BIND 9.18 or newer as secondary:**
+```
+tls easydns { ca-file "/etc/bind/primary-ca.pem"; remote-hostname "ns1.example.com"; protocols { TLSv1.3; }; };
+zone "example.com" { type secondary; primaries { 192.0.2.10 port 853 tls easydns; }; file "secondary/example.com.db"; };
+```
+
+**BIND as primary:**
+```
+tls local { cert-file "/etc/bind/fullchain.pem"; key-file "/etc/bind/privkey.pem"; protocols { TLSv1.3; }; };
+options { listen-on port 853 tls local { any; }; };
+zone "example.com" { type primary; file "example.com.zone"; allow-transfer port 853 transport tls { 198.51.100.20; }; also-notify { 198.51.100.20; }; };
+```
+
+**Knot DNS as secondary** (needs a version with `tls` for remotes; compare with its manual):
+```
+remote:
+  - { id: easydns, address: 192.0.2.10@853, tls: on, cert-hostname: [ns1.example.com], ca-file: [/etc/knot/primary-ca.pem] }
+zone:
+  - { domain: example.com, master: easydns, acl: notify }
+```
+
+The exchange with BIND 9.20 in both directions is tested by `scripts/test-interop.sh`; the Knot part of
+that script has not been run yet.
 
 ## Key rotation (only when you use keys)
 

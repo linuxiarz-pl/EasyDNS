@@ -22,6 +22,11 @@ Status: **missing** - not implemented; **partial** - implemented with the limits
 | Zone data | `$GENERATE` in zone files | done | BIND syntax incl. modifiers; <= 65 536 records per directive |
 | Zone data | compact storage for very large zones | done | wire-format RRsets (0.1.4): 1 M records load in 1.6 s and need 350 MB (BIND 9.18: 1.1-2.6 s, 311 MB) |
 | Zone data | RFC 3597 unknown types | done | in zone files and on the wire |
+| Zone data | ANAME / ALIAS | done | addresses of the target published as A/AAAA; primary zones only ([aname.md](aname.md)) |
+| Zone transfer | XoT, transfers over TLS (RFC 9103) | done | both directions, CA or pinned key; NOTIFY stays plain; tested with BIND 9.20 |
+| Protocol | DNS Cookies (RFC 7873, RFC 9018) | done | server and client, common secret with BIND |
+| Protocol | Extended DNS Errors (RFC 8914) | done | 17 codes, see [extended-errors.md](extended-errors.md) |
+| Primary | HMAC-MD5 for old clients | done | per key, `allow_md5: true` |
 | Primary | DNSSEC signing | done | NSEC or NSEC3 (opt-out), Ed25519/Ed448/ECDSA, automated ZSK (pre-publication) and KSK (double-KSK) rollover, CDS/CDNSKEY |
 | Primary | DNSSEC algorithm rollover | missing | changing the algorithm is a manual procedure ([dnssec.md](dnssec.md)) |
 | Primary | catalog zones (producer) | done | RFC 9432 schema 2; properties (`group`, `coo`) not generated |
@@ -63,7 +68,7 @@ Status: **missing** - not implemented; **partial** - implemented with the limits
 | Area | What | Status |
 |---|---|---|
 | Tools | comparison with real `dig`/`host`/`nslookup` (`scripts/e2e.sh`) | untested; the `e*` tools are covered by their own integration tests |
-| Interoperability | BIND as primary/secondary of EasyDNS | partial: zone data of a production BIND setup (10 zones, DDNS with `update-policy` and TSIG) compared record by record after migration; AXFR/IXFR/NOTIFY between BIND and EasyDNS not tested in both directions |
+| Interoperability | BIND as primary/secondary of EasyDNS | partial: zone data of a production BIND setup (10 zones, DDNS with `update-policy` and TSIG) compared record by record after migration; AXFR, IXFR, NOTIFY, transfers over TLS, signed zones and cookies tested with BIND 9.20 in both directions by `scripts/test-interop.sh`; the Knot DNS part of the script not run yet |
 | Robustness | cargo-fuzz | untested: targets in `fuzz/` are not run in CI; the stable robustness test (30 000 packets) runs with every `cargo test` |
 | Performance | 100k+ QPS, long-running test (leaks, tasks, descriptors) | partial: ~60k QPS measured for authoritative answers on 2 vCPU; no soak test; estimates vs BIND in [performance.md](performance.md) |
 | Builds | CI, musl | untested: workflow in `ci/github-actions-ci.yml`; packages are built for x86_64 glibc only |

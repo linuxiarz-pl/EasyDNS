@@ -27,6 +27,7 @@ Linux x86_64 container with 2 vCPUs).
 | `dns-server/tests/resolver.rs` (3) | **iterative resolution from a local root -> TLD -> authoritative fixture** (no Internet): A, cross-zone CNAME, glueless NS, QNAME minimisation over ENTs, NXDOMAIN/NODATA with SOA, non-existent TLD, cache hit without upstream queries, TCP, REFUSED for a client outside the ACL with **no upstream query**, local-only names never sent out; **hybrid** node: primary + secondary + forward zone + recursion + block list with **no leak** of private names to the root; **forwarder failover**, hot reload, invalid reload rolled back |
 | `dns-server/tests/hosts.rs` (3) | **hosts files** in front of a forwarder: A/AAAA/PTR/NODATA, `domain`, hosts win over a local zone and the upstream, other names forwarded, edits and a file created later picked up without reload, no answers for clients outside `recursion.allowed_clients`, glob + config reload |
 | `dns-server/tests/dnssec.rs` (2) | signed root/TLD/zone fixture: RRSIG with DO only, NSEC proofs; validating resolver: **secure** A (AD), secure CNAME chain, validated NXDOMAIN and NODATA, wildcard proof, **insecure** delegation (no AD), **bogus** -> SERVFAIL, CD=1 returns data; signed zone change re-signs, source stays unsigned, restart reuses signatures |
+| `dns-server/tests/modern.rs` (6) | **DNS Cookies** (first query, valid, forged, `require`, exempt from RRL), **Extended DNS Errors** for each cause, **transfers over TLS** between two servers (CA, pin, wrong name, refused over TCP, change by IXFR), **ANAME** plain and signed (change of the target, failed lookup, restart), **HMAC-MD5** only for a key that allows it |
 | `dns-server/tests/transport.rs` (3 + 1 manual) | DoT query, 20 concurrent DoT connections, untrusted CA and wrong name rejected; DoH POST/GET, 404/405/400/415/413 (no hanging connection); **DoH over HTTP/2** - 50 concurrent GET/POST multiplexed, h2 negotiated; **pooled DoT** reuse; **secure forwarder** plain DNS -> DoT/DoH upstream with private CA; manual `measure_pooled_vs_one_shot` |
 | `dns-server/tests/performance.rs` (3) | coalescing of 40 identical cache misses into 1 upstream query, SO_REUSEPORT group on one port answering, **answer cache**: hit with other letter case echoes the client's spelling, DDNS change visible immediately, UDP answer stays truncated while TCP is complete, reload invalidates |
 | `dns-server/tests/robustness.rs` (1) | 30 000 random + mutated packets through the handler (UDP and TCP paths), random zone/config text - no panic, no hang, server still answers |
@@ -50,6 +51,13 @@ upstream query and that every socket of the UDP group answers.
 
 10k/50k QPS targets are reached for authoritative traffic on this hardware; 100k+ and
 long-running soak tests (leaks, task/FD growth) have not been run yet - see KNOWN_ISSUES.md.
+
+## Interoperability script (0.1.14)
+
+`BIN=target/release ./scripts/test-interop.sh` starts EasyDNS and BIND (and Knot DNS, when installed) on
+loopback and exchanges zones in both directions: AXFR, IXFR, NOTIFY, transfers over TLS, a signed zone,
+ANAME, cookies with a common secret, BADCOOKIE, updates signed with HMAC-MD5. Result with BIND 9.20.31:
+29 checks passed. The Knot part has not been run yet.
 
 ## Interoperability with BIND and independent clients (0.1.3)
 

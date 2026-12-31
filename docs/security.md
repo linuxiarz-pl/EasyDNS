@@ -10,7 +10,9 @@ Query logging is off by default, IPv4 clients are masked to `/24` and IPv6 to `/
 | Area | Default |
 |---|---|
 | Recursion | only private LAN ranges `192.168.0.0/16`, `10.0.0.0/8` and `127.0.0.1`, `::1` (`recursion.allowed_clients`); everyone else REFUSED |
-| Zone transfers | denied unless `transfer_acl` allows (IP-based; an optional `transfer_tsig_key` adds a key check) |
+| Zone transfers | denied unless `transfer_acl` allows (IP-based; an optional `transfer_tsig_key` adds a key check, `transfer_require_tls` allows only TLS or QUIC) |
+| DNS Cookies | on; not required from clients (`server.cookies`) |
+| HMAC-MD5 | refused; allowed per key with `allow_md5: true` |
 | NOTIFY | only from the zone's primaries (or a valid zone TSIG) |
 | Dynamic updates | disabled; enabled per zone by source IP (`update_acl`), key (`update_keys`) or per-record rules (`update_policy`); audited; open-to-any without a key is a validation error |
 | API | control socket `data_dir/control.sock` (0660, root + `easydns` group, no token, caller UID audited); TCP `127.0.0.1:9953` with tokens required (local control token in `data_dir`, mode 0640), admin/read-only roles, per-IP rate limit; `api.tcp: false` closes the port |
@@ -49,10 +51,17 @@ without auth (error), inline secrets, plaintext DoH on non-loopback addresses.
   attack traffic alike - set it only if you need a hard ceiling.
 * Identical concurrent questions are coalesced into one upstream resolution, which
   reduces the number of outstanding queries a spoofing ("birthday") attack can race.
-* TSIG: HMAC-SHA256/384/512 (MD5 rejected), constant-time MAC check, fudge window,
+* TSIG: HMAC-SHA256/384/512; HMAC-MD5 is refused unless a key has `allow_md5: true`
+  ([primary.md](primary.md#clients-that-sign-only-with-hmac-md5-mikrotik-routeros)); constant-time MAC check, fudge window,
   every message of a transfer verified (RFC 8945 section 5.3.1 unsigned intermediate rule).
 * Secrets: references (`env:`, `file:`), redacted in `Debug`, never logged. Key files are
   created with mode 0600 in 0700 directories.
+* DNS Cookies (RFC 7873, on by default) show which UDP clients have a real address, and make forged
+  answers to the resolver harder ([dns-cookies.md](dns-cookies.md)).
+* Zone transfers can require TLS 1.3 with a checked certificate or a pinned key; there is no fallback
+  to plain TCP ([zone-transfer-variants.md](zone-transfer-variants.md#variant-11---optional-transfers-over-tls-xot-rfc-9103)).
+* Extended DNS Errors tell clients the reason of a refusal, including the name of a block list, but
+  not the addresses of upstreams ([extended-errors.md](extended-errors.md)).
 * API tokens are compared by SHA-256 in constant time; tokens can be configured as hashes.
 * Logging privacy: query logs are off by default; when on, client IPs are truncated
   (/24, /48) unless `anonymize_clients: false`. The most asked names and clients of the last

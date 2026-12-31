@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.1.14] - ANAME, DNS Cookies, Extended DNS Errors, transfers over TLS
+
+### Added
+
+- **ANAME/ALIAS records**: a name, usually the zone apex, with the addresses of another name. Published
+  as A and AAAA, so clients and secondaries need no support; looked up again as the TTL of the target
+  runs out; the last addresses stay when a lookup fails. `alias.resolvers`, `aliases` in
+  `GET /zones/{zone}`, `alias_refresh` in the history, `alias-unresolved` in the zone check.
+  See [docs/aname.md](docs/aname.md).
+- **DNS Cookies** (RFC 7873, RFC 9018) as server and as client, on by default. A client with a valid
+  cookie is exempt from response rate limiting. Servers behind one address can share a secret, also
+  with BIND. `server.cookies`, three metrics, `cookies` in `GET /stats`.
+  See [docs/dns-cookies.md](docs/dns-cookies.md).
+- **Extended DNS Errors** (RFC 8914), on by default: the reason of SERVFAIL, REFUSED and blocked
+  answers. `server.extended_errors`, `ede` in `GET /query`. See [docs/extended-errors.md](docs/extended-errors.md).
+- **Zone transfers over TLS** (RFC 9103) in both directions: `transfer.tls` on a secondary (CA or
+  pinned key), `transfer_require_tls` for zones that must not leave over plain TCP. Both can be set with
+  `PUT /zones/{zone}/settings`. See [variant 11](docs/zone-transfer-variants.md).
+- **HMAC-MD5** for single TSIG keys with `allow_md5: true`, for clients that know nothing else, such as
+  RouterOS `/tool dns-update`. Off by default. See [docs/primary.md](docs/primary.md).
+- `ed`: `+cookie`, `+tls`, `+tls-hostname=`, `+tls-ca=`; Extended DNS Errors are printed.
+- `scripts/test-interop.sh` exchanges zones with BIND and Knot DNS.
+
+### Upgrading
+
+No change of the configuration is needed. Cookies and Extended DNS Errors are active after the
+upgrade; `server: { cookies: { enabled: false }, extended_errors: false }` turns them off. Before going
+back to 0.1.13 remove the new settings and ANAME records: 0.1.13 does not know the settings and
+publishes ANAME records without addresses.
+
 ## [0.1.13] - Answers in capital letters, fewer false alarms in the zone check
 
 ### Fixed

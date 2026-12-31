@@ -426,3 +426,24 @@ async fn aname_records() {
     let (_, f) = api.call("GET", "/zones/example.test/file", None, None).await;
     assert!(f["zone_file"].as_str().unwrap().contains("ANAME www.example.test."));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn transfer_settings_keep_tls_unless_told() {
+    let api = Api::start("xot-settings", "").await;
+    let transfer = |tls: Value| json!({ "prefer": "ixfr", "fallback_axfr": true, "timeout": "5s", "max_records": 1000, "tls": tls });
+    let tls = json!({ "name": "ns1.example.net" });
+    let new = json!({ "name": "sec.test", "kind": "secondary", "primaries": ["127.0.0.1:1"], "transfer": transfer(tls.clone()) });
+    let (st, r) = api.call("POST", "/zones", Some(new), None).await;
+    assert_eq!(st, 201, "{r}");
+    let current = || async { api.call("GET", "/zones/sec.test", None, None).await.1["config"]["transfer"]["tls"].clone() };
+    assert_eq!(current().await["name"], "ns1.example.net");
+    let mut old_client = transfer(Value::Null);
+    old_client.as_object_mut().unwrap().remove("tls");
+    let (st, r) = api.call("PUT", "/zones/sec.test/settings", Some(json!({ "transfer": old_client })), None).await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(current().await["name"], "ns1.example.net");
+    let (st, _) = api.call("PUT", "/zones/sec.test/settings", Some(json!({ "transfer": transfer(json!({ "name": "" })) })), None).await;
+    assert_ne!(st, 200, "a name is needed to check the certificate");
+    let (st, _) = api.call("PUT", "/zones/sec.test/settings", Some(json!({ "transfer": transfer(Value::Null) })), None).await;
+    assert_eq!((st, current().await), (200, Value::Null));
+}

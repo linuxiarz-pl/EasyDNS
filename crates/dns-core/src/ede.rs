@@ -151,7 +151,7 @@ mod tests {
         Ede::new(BLOCKED, "list ads").add_to(&mut m);
         let back = of(&Message::from_vec(&m.to_vec().unwrap()).unwrap()).unwrap();
         assert_eq!(back.to_string(), "15 (Blocked): list ads");
-        assert_eq!(Ede::new(OTHER, "ż".repeat(100)).text.len(), MAX_TEXT);
+        assert_eq!(Ede::new(OTHER, "\u{17c}".repeat(100)).text.len(), MAX_TEXT);
         assert_eq!(name(999), "Unassigned");
         assert_eq!(name(SYNTHESIZED), "Synthesized");
     }

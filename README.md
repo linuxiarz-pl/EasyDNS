@@ -10,10 +10,13 @@ resolver**, a **Forwarder** and any **Hybrid** combination of them - and comes w
 
 **Separate query logs (0.1.9):** `logging.resolver_query` covers forwarding, recursion and non-zone responses; `logging.zone_query` covers all authoritative-zone responses (also external clients and authoritative cache hits). Routing is always separate even when one logger is disabled. Both streams have independent enable flags, categories and rotation. See [query-logging.md](docs/query-logging.md).
 
-## Project status: 0.1.13
+## Project status: 0.1.14
 
 All DNS roles listed below are implemented. The repository includes unit and loopback
 integration tests for DNS, transfers, DNSSEC and the REST API.
+
+Version **0.1.14** adds ANAME/ALIAS records, DNS Cookies, Extended DNS Errors, zone transfers over TLS
+and, for single keys, HMAC-MD5 for old update clients such as MikroTik RouterOS.
 
 Version **0.1.12** adds to the REST API: the most asked names and clients of the last hour, a check
 of a zone against its name servers and its parent, a search in all zones, replacing an address in
@@ -41,15 +44,18 @@ state. Normal client/protocol noise remains at DEBUG.
   records); zones of millions of records load in chunks with bounded memory
 * validation on load: SOA/NS at apex, CNAME conflicts, out-of-zone data, duplicates; lint
   warnings (missing glue, MX/NS -> CNAME, SOA timers)
+* **ANAME/ALIAS**: the zone apex with the addresses of another name - [docs/aname.md](docs/aname.md)
 * wildcards (RFC 4592), empty non-terminals, delegations with glue, DS at the cut,
   additional-section processing, negative answers with SOA (RFC 2308)
 * **atomic publication** - a query never sees a half-applied change
 * AXFR, **IXFR** from a persistent journal with AXFR-style fallback, **NOTIFY** with retries
 * transfers authorised by **IP ACL** (default, no key needed) with optional **TSIG**
-  (HMAC-SHA256/384/512, multi-message verification) - any combination
+  (HMAC-SHA256/384/512, multi-message verification) and optional **TLS** (RFC 9103, CA or pinned
+  key, both directions) - any combination
 * **Dynamic DNS** (RFC 2136): by source IP without keys (BIND `allow-update`), by key, or
   per-record **`update_policy`** rules in BIND syntax (`grant key zonesub TXT`, `name`,
-  `subdomain`, `wildcard`, `self`, `selfsub`); prerequisites, audit log
+  `subdomain`, `wildcard`, `self`, `selfsub`); prerequisites, audit log; HMAC-MD5 per key for
+  MikroTik and other old clients
 * **BIND key files** (`key "..." { algorithm ...; secret "..."; };`) included unchanged
 * `easydns zone create` - a valid minimal zone (SOA, NS, glue) and its definition in one command
 * serial strategies: increment, unixtime, date (RFC 1982 arithmetic everywhere)
@@ -108,6 +114,8 @@ state. Normal client/protocol noise remains at DEBUG.
   and **DoH over HTTP/3** listeners on rustls/quinn; the same four transports for upstreams,
   with optional **certificate pinning** (`pin-sha256`);
   certificates reloaded automatically after renewal - guide: [docs/secure-dns.md](docs/secure-dns.md)
+* **DNS Cookies** (RFC 7873, RFC 9018) as server and client - [docs/dns-cookies.md](docs/dns-cookies.md);
+  **Extended DNS Errors** (RFC 8914) - [docs/extended-errors.md](docs/extended-errors.md)
 * per-client and optional global rate limiting, **response rate limiting** (BIND-style RRL
   with slip), connection and in-flight limits
 * secure defaults: no open recursion, transfers denied by default, API/metrics on loopback,
@@ -354,7 +362,8 @@ restricted permissions, runs unprivileged with `CAP_NET_BIND_SERVICE`. Details: 
 [architecture](docs/architecture.md) - [configuration](docs/configuration.md) -
 [primary](docs/primary.md) - [secondary](docs/secondary.md) - [recursive](docs/recursive.md) -
 [forwarder](docs/forwarder.md) - [hybrid](docs/hybrid.md) - [dnssec](docs/dnssec.md) -
-[security](docs/security.md) - [api](docs/api.md) - [cli-tools](docs/cli-tools.md) -
+[security](docs/security.md) - [ANAME/ALIAS](docs/aname.md) -
+[DNS Cookies](docs/dns-cookies.md) - [Extended DNS Errors](docs/extended-errors.md) - [api](docs/api.md) - [cli-tools](docs/cli-tools.md) -
 [monitoring](docs/monitoring.md) - [deployment](docs/deployment.md) -
 [troubleshooting](docs/troubleshooting.md) - [testing](docs/testing.md) -
 [**migration from BIND**](docs/migration-from-bind.md) - [feature status](docs/spec-gaps.md) -

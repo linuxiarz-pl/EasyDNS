@@ -115,6 +115,18 @@ output is structured. Exit codes: 0 success (a DNS answer, also NXDOMAIN for `ed
 | `edot` / `easydot` | - | `edot 1.1.1.1 example.com --tls-name cloudflare-dns.com` |
 | `ewhois` / `easywhois` | whois | `ewhois example.com` (RDAP via IANA bootstrap), `ewhois --whois 192.0.2.1` |
 
+Options of `ed` added in 0.1.14:
+
+| Option | Meaning |
+|---|---|
+| `+cookie` | send a DNS Cookie and print the one received; BADCOOKIE is answered by asking again |
+| `+tls` | AXFR or IXFR over TLS, port 853 unless `-p` is given (for queries over TLS use `edot`) |
+| `+tls-hostname=NAME` | name expected in the certificate; default: the server as written after `@` |
+| `+tls-ca=FILE` | private CA or self-signed certificate (PEM) |
+| `-y hmac-md5:NAME:SECRET` | signing with HMAC-MD5 works here without a switch, to test old keys |
+
+An Extended DNS Error is always printed as a line `EDE:`; `--json` has `ede` and `cookie`.
+
 Output colours are used only on a TTY (`--no-color`, `NO_COLOR`). The default server is the
 first `nameserver` in `/etc/resolv.conf`.
 

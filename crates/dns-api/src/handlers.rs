@@ -156,6 +156,7 @@ pub async fn stats(State(st): St) -> Response {
         "transfers": { "served": m.xfr_out_ok.load(Relaxed), "refused": m.xfr_out_refused.load(Relaxed) },
         "notify": { "received": m.notify_received.load(Relaxed), "refused": m.notify_refused.load(Relaxed) },
         "updates": { "applied": m.updates_ok.load(Relaxed), "refused": m.updates_refused.load(Relaxed) },
+        "cookies": { "enabled": rt.cookies.is_some(), "valid": m.cookies_valid.load(Relaxed), "unverified": m.cookies_unverified.load(Relaxed), "malformed": m.cookies_malformed.load(Relaxed) },
         "tsig_failures": m.tsig_failures.load(Relaxed),
         "malformed": m.malformed.load(Relaxed),
         "tcp_connections": m.tcp_connections.load(Relaxed),
@@ -423,7 +424,7 @@ pub struct ZoneSettings {
     // Hand the zone out only over TLS or QUIC.
     transfer_require_tls: Option<bool>,
     // Secondary fetch settings (including the outgoing transfer TSIG key).
-    transfer: Option<dns_config::TransferClientConfig>,
+    transfer: Option<Value>,
     // Primary IXFR history depth and authenticated RFC 2136 updates.
     journal_size: Option<usize>,
     update_keys: Option<Vec<String>>,
@@ -499,6 +500,15 @@ pub async fn zone_settings(
     if let Some(v) = b.transfer {
         if z.zone_type != ZoneType::Secondary {
             return error(StatusCode::BAD_REQUEST, "outgoing transfer client settings require a secondary zone");
+        }
+        // a client that does not know about TLS must not turn it off without saying so
+        let mentions_tls = v.get("tls").is_some();
+        let mut v: dns_config::TransferClientConfig = match serde_json::from_value(v) {
+            Ok(v) => v,
+            Err(e) => return error(StatusCode::BAD_REQUEST, &format!("transfer: {e}")),
+        };
+        if !mentions_tls {
+            v.tls = z.transfer.tls.take();
         }
         if v.timeout.is_zero() || v.max_records == 0 || v.max_records > 10_000_000 {
             return error(StatusCode::BAD_REQUEST, "transfer timeout and max_records must be positive (max_records <= 10000000)");

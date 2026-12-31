@@ -21,6 +21,7 @@ All addresses are documentation ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113
 | 08 | [08-ddns-acme-dhcp](../config/examples/08-ddns-acme-dhcp/) | dynamic updates with `update-policy` rules: ACME DNS-01 (wildcard certificates), DHCP forward and reverse, IP-only updates |
 | 09 | [09-hidden-primary-bind](../config/examples/09-hidden-primary-bind/) | hidden primary with BIND secondaries, zones from `named.conf` included unchanged, UPDATE forwarding |
 | 10 | [10-small-office](../config/examples/10-small-office/) | hybrid box: local zone + reverse, `/etc/hosts`, Active Directory forwarding, DoT upstreams, block list, API only on the control socket |
+| 11 | [11-alias-and-tls-transfers](../config/examples/11-alias-and-tls-transfers/) | ANAME at the zone apex, transfers only over TLS (primary and secondary), DNS Cookies with a common secret, one record updated by a MikroTik with HMAC-MD5 |
 
 ## Using an example
 

@@ -108,7 +108,8 @@ CLI: `easydns run --listen 127.0.0.1:5353 --log-level debug --data-dir /tmp/x`.
 
 TSIG secrets and API tokens are **references**: `env:VAR`, `file:/path` or (discouraged,
 warned) `base64:...`; API tokens may also be `sha256:<hex>` (`easydns hash-token`).
-TSIG keys can also come from BIND key files in `keys.d/` (see above).
+TSIG keys can also come from BIND key files in `keys.d/` (see above); `allow_md5` can only be set in YAML.
+The secret of DNS Cookies (`server.cookies.secret`) is a reference too.
 Secrets are never logged (`TsigKey` redacts itself in debug output).
 
 TSIG keys are **optional** everywhere: zone transfers, NOTIFY and dynamic updates can be
@@ -137,9 +138,17 @@ server:
   max_udp_payload: 1232
   max_inflight: 10000      # server-wide limit of UDP queries being processed at once
   udp_sockets: 0           # UDP sockets per address (SO_REUSEPORT); 0 = one per CPU, max 16
+  extended_errors: true    # say why in SERVFAIL, REFUSED and blocked answers (extended-errors.md)
+  cookies:                 # DNS Cookies (dns-cookies.md)
+    enabled: true
+    secret: null           # shared by servers behind one address: 32 hex digits or base64 of 16 bytes, by reference
+    previous_secrets: []   # accepted during a change of the secret
+    require: false         # true: BADCOOKIE for UDP clients that know cookies but show no valid one
+    upstream: true         # use cookies when asking other servers
   identity: null          # answers id.server/version.bind (CH TXT) only when set
 logging: { level: info, format: text, resolver_query: {enabled: false}, zone_query: {enabled: false} }
-keys:   [ { name, algorithm: hmac-sha256, secret: "env:..." } ]
+keys:   [ { name, algorithm: hmac-sha256, secret: "env:...", allow_md5: false } ]   # hmac-sha256|384|512; hmac-md5 only with allow_md5: true (primary.md)
+alias:  { resolvers: [], min_interval: 60s, max_interval: 1h }   # looking up ANAME targets (aname.md); no resolvers = own resolution
 acls:   { name: ["10.0.0.0/8", "acl:other", "any", "none"] }
 recursion:
   enabled: false
@@ -163,6 +172,8 @@ zones:                    # see primary.md / secondary.md
     file: zones/primary/example.com.zone   # relative to data_dir
     transfer_acl: []               # IPs allowed to AXFR/IXFR
     transfer_tsig_key: null        # optional key for transfers
+    transfer_require_tls: false    # AXFR/IXFR only over TLS or QUIC (needs tls.dot_listen or doq_listen)
+    # secondary: transfer: { tls: { name, ca_file, pin_sha256: [] } }   # fetch over TLS, zone-transfer-variants.md variant 11
     notify: []                     # secondaries to NOTIFY
     notify_tsig_key: null
     update_acl: []                 # alias allow_update; alone = updates by IP without a key

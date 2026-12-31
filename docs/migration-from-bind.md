@@ -42,6 +42,10 @@ rndc zonestatus example.com                      # type, serial, files, signing
 | `allow-update { key ddns; };` | `update_keys: [ddns]`, optional `update_acl` |
 | `update-policy { grant k name x. TXT; ... };` | `update_policy: ["grant k name x. TXT", ...]` - same syntax |
 | `recursion yes; allow-recursion { lan; };` | `recursion: { enabled: true, allowed_clients: ["acl:lan"] }` + `resolution: { default: recursive }` |
+| `cookie-secret "HEX"; cookie-algorithm siphash24;` | `server.cookies.secret`: a reference to the same 32 hex digits ([dns-cookies.md](dns-cookies.md)) |
+| `require-server-cookie yes;` | `server.cookies.require: true` |
+| `primaries { 192.0.2.10 port 853 tls t; };` with `tls t { remote-hostname "ns1"; ca-file "ca.pem"; };` | `primaries: ["192.0.2.10:853"]`, `transfer: { tls: { name: ns1, ca_file: ca.pem } }` |
+| `allow-transfer port 853 transport tls { ... };` | `transfer_acl: [...]`, `transfer_require_tls: true` |
 | `forwarders { 1.1.1.1; }; forward only;` | `upstreams: { servers: ["1.1.1.1"] }` + `resolution: { default: forward }` |
 | `forward first;` | `resolution: { default: forwardthenrecursive }` |
 | `zone "corp" { type forward; forwarders { 10.0.0.53; }; };` | `forward_zones: [ { domain: corp, upstreams: ["10.0.0.53"] } ]` |
@@ -189,7 +193,9 @@ views and include the zone statements without them.
 * `update-policy { ... };` -> `update_policy:` with the rules copied as strings (rule types
   `name`, `subdomain`, `wildcard`, `zonesub`, `self`, `selfsub`; Kerberos identities are not
   supported).
-* Keys: copy `keys.conf` from BIND into `/etc/easydns/keys.d/` unchanged.
+* Keys: copy `keys.conf` from BIND into `/etc/easydns/keys.d/` unchanged. Exception: a key with
+  `algorithm hmac-md5` must be written under `keys` in YAML with `allow_md5: true`
+  ([primary.md](primary.md#clients-that-sign-only-with-hmac-md5-mikrotik-routeros)).
 
 `nsupdate`, DHCP servers and ACME clients (certbot `dns-rfc2136`, acme.sh, lego) work
 unchanged. A complete translated example is in [primary.md](primary.md#example-translating-a-bind-master-zone).

@@ -10,6 +10,9 @@ EasyDNS speaks encrypted DNS in both directions:
 DNS over QUIC (RFC 9250, ALPN `doq`, UDP 853) and DNS over HTTP/3 (ALPN `h3`, UDP 443) are
 supported in both directions too - see [section 4](#4-dns-over-quic-and-http3).
 
+Zone transfers use the DoT and DoQ listeners too (RFC 9103), see
+[zone-transfer-variants.md](zone-transfer-variants.md#variant-11---optional-transfers-over-tls-xot-rfc-9103).
+
 TLS is rustls (TLS 1.2/1.3, no legacy ciphers). Server certificates are reloaded
 automatically within 60 s after the files change (Let's Encrypt renewals need no
 restart; a broken new pair is rejected and the old certificate stays in use).

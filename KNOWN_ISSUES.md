@@ -1,4 +1,4 @@
-# Known issues and limitations (0.1.13)
+# Known issues and limitations (0.1.14)
 
 Items that are **not** implemented are listed explicitly; none of them is faked by a stub.
 
@@ -22,6 +22,10 @@ Items that are **not** implemented are listed explicitly; none of them is faked 
 
 ## Limitations
 
+- ANAME targets are looked up by the server, so a CDN that answers by location sees the server and
+  not the visitor. Targets with addresses that change at every query make a new zone version each time.
+- NOTIFY is not sent over TLS, also for zones that are transferred over TLS.
+- `scripts/test-interop.sh` has been run with BIND 9.20 only; its Knot DNS part is not verified.
 - Zone files changed through the API/DDNS are rewritten in canonical form; comments and
   `$INCLUDE` structure of the original file are not preserved (a backup is advisable).
 - `$INCLUDE` is only read from zone files on disk; zone text sent through the API must not
@@ -65,6 +69,5 @@ Items that are **not** implemented are listed explicitly; none of them is faked 
 - Non-ASCII bytes in TXT data that are not valid UTF-8 are written as `\DDD` escapes and may be
   read back incorrectly by the zone parser (values above 127); valid UTF-8 is written as is.
 - Features new in 0.1.3 (DoQ/DoH3, RPZ feeds, catalog zones, UPDATE forwarding, automated
-  KSK rollover with a real registry) are tested on loopback only; interoperability runs with
-  BIND/Knot are planned for 0.1.4.
+  KSK rollover with a real registry) are tested on loopback only.
 - Full list of missing and partial features: docs/spec-gaps.md.

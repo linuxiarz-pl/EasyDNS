@@ -61,12 +61,16 @@ async fn addresses(shared: &Shared, view: Option<&str>, target: &Name, qtype: Re
 
 /// Ask `alias.resolvers`, or resolve the way queries of clients are resolved.
 async fn outside(rt: &crate::Runtime, name: &Name, qtype: RecordType) -> Result<Addresses, String> {
-    let done = |rcode: ResponseCode, answers: &[Record]| {
+    let done = |rcode: ResponseCode, answers: &[Record], why: Option<dns_core::ede::Ede>| {
         let mut out = BTreeSet::new();
         collect(answers, &mut out);
         match rcode {
             ResponseCode::NoError | ResponseCode::NXDomain => Ok((out, Some(answers.iter().map(|r| r.ttl).min().unwrap_or(0)))),
-            other => Err(format!("{other}")),
+            other => Err(match why {
+                Some(e) if !e.text.is_empty() => e.text,
+                Some(e) => dns_core::ede::name(e.code).into(),
+                None => format!("{other}"),
+            }),
         }
     };
     let servers = rt.cfg.alias.resolver_addrs()?;
@@ -75,13 +79,13 @@ async fn outside(rt: &crate::Runtime, name: &Name, qtype: RecordType) -> Result<
             return Err("no resolver: set alias.resolvers, or enable recursion or upstreams".into());
         }
         let a = rt.router.resolve(name, qtype, IpAddr::V4(Ipv4Addr::LOCALHOST), None, false, false).await;
-        return done(a.rcode, &a.answers);
+        return done(a.rcode, &a.answers, a.ede);
     }
     let opts = QueryOptions { timeout: Duration::from_secs(2), retries: 1, cookies: true, ..Default::default() };
     let mut last = String::new();
     for s in servers {
         match query(s, name, qtype, &opts).await {
-            Ok(ex) => match done(ex.message.metadata.response_code, &ex.message.answers) {
+            Ok(ex) => match done(ex.message.metadata.response_code, &ex.message.answers, dns_core::ede::of(&ex.message)) {
                 Ok(v) => return Ok(v),
                 Err(e) => last = format!("{s}: {e}"),
             },

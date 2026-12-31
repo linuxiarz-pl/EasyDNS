@@ -11,6 +11,10 @@ zones:
     file: null    # snapshot path, default <data_dir>/zones/secondary/<zone>.zone
 ```
 
+Over TLS (RFC 9103): `primaries: ["192.168.1.10:853"]` and `transfer: { tls: { name: ns1.example.net } }`;
+certificates, pins and examples for BIND and Knot are in
+[zone-transfer-variants.md](zone-transfer-variants.md#variant-11---optional-transfers-over-tls-xot-rfc-9103).
+
 Life cycle:
 1. **Startup:** the last persisted snapshot is loaded. It is served only if the last
    successful refresh (from `.meta.json`) is within SOA EXPIRE.

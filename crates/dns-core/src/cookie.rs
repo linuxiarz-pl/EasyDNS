@@ -41,15 +41,15 @@ fn siphash24(key: &[u8; 16], data: &[u8]) -> u64 {
         v[1] = v[1].rotate_left(17) ^ v[2];
         v[2] = v[2].rotate_left(32);
     }
-    let mut chunks = data.chunks_exact(8);
-    for c in &mut chunks {
+    let (chunks, rest) = data.as_chunks::<8>();
+    for c in chunks {
         let m = word(c);
         v[3] ^= m;
         round(&mut v);
         round(&mut v);
         v[0] ^= m;
     }
-    let last = word(chunks.remainder()) | (data.len() as u64) << 56;
+    let last = word(rest) | (data.len() as u64) << 56;
     v[3] ^= last;
     round(&mut v);
     round(&mut v);

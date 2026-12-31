@@ -1,0 +1,17 @@
+# Example 11, second server: fetches example.com over TLS and checks the certificate.
+# It needs no support for ANAME: the zone arrives with A and AAAA records.
+server:
+  mode: secondary
+  listen: ["0.0.0.0:53", "[::]:53"]
+  data_dir: /etc/easydns/data
+  cookies: { secret: "env:EASYDNS_COOKIE_SECRET" }     # the same as on the primary
+resolution: { default: refuse }
+zones:
+  - name: example.com
+    type: secondary
+    primaries: ["192.0.2.1:853"]
+    transfer:
+      tls:
+        name: dns.example.com
+        # ca_file: /etc/easydns/tls/primary-ca.pem     # private CA or self-signed certificate
+        # pin_sha256: ["sha256/<base64>"]              # or the key alone

@@ -1,0 +1,31 @@
+# Example 11 - zone apex at a CDN (ANAME), transfers over TLS, updates from an old router
+#
+# * example.com has the addresses of a name at a CDN, next to MX and TXT (docs/aname.md)
+# * the zone leaves this server only over TLS (RFC 9103); secondary.yaml fetches it
+# * a MikroTik that signs only with HMAC-MD5 may change one record, nothing else
+# * DNS Cookies are on by default; the common secret lets both servers accept each other's
+#
+# secrets: openssl rand -base64 16 > keys/router1.secret ; openssl rand -hex 16 > keys/cookie.secret
+# test:    ed @192.0.2.1 example.com A
+#          ed @192.0.2.1 example.com AXFR +tls +tls-hostname=dns.example.com
+server:
+  mode: primary
+  listen: ["0.0.0.0:53", "[::]:53"]
+  data_dir: /etc/easydns/data
+  cookies: { secret: "env:EASYDNS_COOKIE_SECRET" }
+resolution: { default: refuse }
+alias: { resolvers: ["9.9.9.9", "1.1.1.1"] }     # this server does not resolve, so ask these for the target
+tls:
+  cert_file: /etc/easydns/tls/fullchain.pem
+  key_file: /etc/easydns/tls/privkey.pem
+  dot_listen: ["0.0.0.0:853", "[::]:853"]
+keys:
+  - { name: router1, algorithm: hmac-md5, secret: "env:EASYDNS_ROUTER1_SECRET", allow_md5: true }
+zones:
+  - name: example.com
+    type: primary
+    file: zones/primary/example.com.zone
+    transfer_acl: ["198.51.100.20/32"]
+    transfer_require_tls: true
+    notify: ["198.51.100.20:53"]
+    update_policy: ["grant router1 name office.example.com. A"]

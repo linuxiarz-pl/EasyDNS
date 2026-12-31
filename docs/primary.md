@@ -77,6 +77,16 @@ www.new     IN A      192.0.2.9
 255 octets the answer is YXDOMAIN. The resolver follows DNAME chains and validates them
 in signed zones. Check: `easydig www.old.example.com A`.
 
+### ANAME (ALIAS): the apex as an alias
+
+```
+@  300  IN  ANAME  customer-17.cdn.example.net.
+```
+
+Answered with the A and AAAA records of the target, next to MX, TXT and the rest of the apex.
+The server looks the target up again as its TTL runs out and publishes a new version of the zone
+when the addresses change. Everything about it: [aname.md](aname.md).
+
 ## Dynamic updates (RFC 2136)
 
 Dynamic updates are off until one of three models is configured per zone. They work
@@ -151,6 +161,80 @@ grant|deny <key name> <rule type> [<name>] [<types> ...]
   (`deny` rules can carve out exceptions). Unsigned updates are refused.
 * Not supported: Kerberos/GSS identities (`krb5-*`, `ms-*`), `tcp-self`, `6to4-self`,
   `external` - `check-config` reports them as errors instead of ignoring them.
+
+### Clients that sign only with HMAC-MD5 (MikroTik RouterOS)
+
+HMAC-MD5 is refused by default. Some devices know nothing else: RouterOS `/tool dns-update`, old
+routers, printers and DHCP servers. For them it can be allowed **for one key**:
+
+```yaml
+keys:
+  - { name: router1, algorithm: hmac-md5, secret: "file:/etc/easydns/keys/router1.secret", allow_md5: true }
+zones:
+  - name: example.com
+    type: primary
+    file: zones/primary/example.com.zone
+    update_policy: ["grant router1 name office.example.com. A"]   # this one record, nothing else
+```
+
+* `allow_md5: true` belongs to the key, there is no switch for the whole server. Without it
+  `check-config` reports an error for an MD5 key and the server refuses its signatures.
+* The key must be defined under `keys` in YAML. A key file in BIND format (`keys.d/*.conf`) cannot
+  allow MD5, so that a copied file does not bring it in unnoticed.
+* `check-config` keeps a warning about each such key. No practical forgery of HMAC-MD5 is known, but
+  it is outdated; give the key only the record it needs (`update_policy`), and add `update_acl` when
+  the device has a fixed address. All other clients should get HMAC-SHA256.
+* The names `hmac-md5` and `hmac-md5.sig-alg.reg.int` mean the same.
+
+Create the secret, on the EasyDNS server:
+
+```bash
+install -m 0640 -o root -g easydns /dev/null /etc/easydns/keys/router1.secret
+openssl rand -base64 16 > /etc/easydns/keys/router1.secret
+easydns check-config && easydns reload
+```
+
+On the MikroTik (`name` is relative to `zone`; the router sends to TCP port 53 of the server and
+replaces all A records of the name):
+
+```
+/tool/dns-update dns-server=192.0.2.10 zone=example.com name=office address=198.51.100.20 ttl=300 key-name=router1 key="BASE64-FROM-THE-FILE"
+```
+
+For a changing address, a script run by the scheduler (WAN interface `ether1`):
+
+```
+/system/script/add name=dns-update policy=read,write,test source={
+  :local ip [/ip/address/get [find interface="ether1" disabled=no] address]
+  :set ip [:pick $ip 0 [:find $ip "/"]]
+  :local old ""
+  :do { :set old [:tostr [:resolve "office.example.com" server=192.0.2.10]] } on-error={}
+  :if ($ip != $old) do={
+    /tool/dns-update dns-server=192.0.2.10 zone=example.com name=office address=$ip ttl=300 key-name=router1 key="BASE64-FROM-THE-FILE"
+    :log info "dns-update: office.example.com is now $ip"
+  }
+}
+/system/scheduler/add name=dns-update interval=5m on-event="/system/script/run dns-update"
+```
+
+The script needs one address on the interface. Behind the NAT of a provider the interface has a
+private address; use `[/ip/cloud/get public-address]` there.
+
+The same update by hand, to test the key without the router:
+
+```bash
+nsupdate -y "hmac-md5:router1:$(cat /etc/easydns/keys/router1.secret)" <<'EOF'
+server 192.0.2.10
+zone example.com
+update delete office.example.com A
+update add office.example.com 300 A 198.51.100.20
+send
+EOF
+```
+
+A refused update answers REFUSED (the rule does not cover the record), or NOTAUTH: BADKEY means that
+the key name or algorithm is not known here, BADSIG a different secret, BADTIME clocks more than 300 s
+apart (set NTP on the router). Each update is in the audit log as `dns-update` by `tsig:router1`.
 
 #### Example: translating a BIND master zone
 

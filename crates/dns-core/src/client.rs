@@ -156,6 +156,10 @@ async fn cookie_exchange(server: SocketAddr, bytes: &[u8], query: &Message, time
                 crate::cookie::skip(server);
                 break;
             }
+            // it gave a cookie before and shows none now: perhaps somebody else's answer
+            Ok((_, m)) if sent.len() > 8 && crate::cookie::option_of(&m).is_none() => {
+                return tcp_exchange(server, bytes, query, timeout).await;
+            }
             Err(e @ CoreError::Timeout(_)) => {
                 crate::cookie::skip(server);
                 return Err(e);
@@ -484,4 +488,51 @@ pub async fn notify(
     let opts = QueryOptions { timeout, retries: 2, edns: false, recursion_desired: false, tsig: tsig.cloned(), ..Default::default() };
     let ex = exchange(server, m, &opts).await?;
     Ok(ex.message.metadata.response_code)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use hickory_proto::rr::rdata::A;
+    use hickory_proto::rr::rdata::opt::EdnsOption;
+    use hickory_proto::rr::{RData, Record};
+
+    fn answer(q: &Message, last: u8, cookie: Option<Vec<u8>>) -> Vec<u8> {
+        let mut m = crate::wire::response_for(q);
+        m.answers.push(Record::from_rdata(q.queries[0].name().clone(), 60, RData::A(A::new(192, 0, 2, last))));
+        if let Some(c) = cookie {
+            m.edns.as_mut().unwrap().options_mut().insert(EdnsOption::Unknown(crate::cookie::OPTION, c));
+        }
+        m.to_vec().unwrap()
+    }
+
+    /// Once a server gave a cookie, an answer without one is asked for again over TCP.
+    #[tokio::test]
+    async fn answer_without_the_known_cookie_is_not_believed() {
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let tcp = tokio::net::TcpListener::bind(addr).await.unwrap();
+        tokio::spawn(async move {
+            let mut b = [0u8; 1500];
+            for forged in [false, true] {
+                let (n, from) = udp.recv_from(&mut b).await.unwrap();
+                let q = Message::from_vec(&b[..n]).unwrap();
+                let mut c = crate::cookie::option_of(&q).unwrap()[..8].to_vec();
+                c.extend_from_slice(&[7; 16]);
+                let r = if forged { answer(&q, 66, None) } else { answer(&q, 1, Some(c)) };
+                udp.send_to(&r, from).await.unwrap();
+            }
+        });
+        tokio::spawn(async move {
+            let (mut s, _) = tcp.accept().await.unwrap();
+            let q = Message::from_vec(&read_tcp_msg(&mut s).await.unwrap()).unwrap();
+            write_tcp_msg(&mut s, &answer(&q, 2, None)).await.unwrap();
+        });
+        let opts = QueryOptions { cookies: true, retries: 0, ..Default::default() };
+        for want in ["192.0.2.1", "192.0.2.2"] {
+            let ex = query(addr, &"a.test.".parse().unwrap(), RecordType::A, &opts).await.unwrap();
+            assert_eq!(ex.message.answers[0].data.to_string(), want);
+        }
+    }
 }
