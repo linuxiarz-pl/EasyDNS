@@ -301,8 +301,8 @@ Every item of the previous roadmap except the API and benchmark items below - de
 * database backends (PostgreSQL/SQLite) for very large or multi-tenant deployments
 * clustering helpers (multi-primary with catalog zones), anycast health integration
 
-The web panel is developed as a separate project on top of the REST API; a mockup is in
-[`easydns-web/`](easydns-web/README.md) and is not part of the packages.
+The web panel is a project of its own on top of the REST API,
+[EasyDNS-Web](https://git.linuxiarz.pl/gru/EasyDNS-Web), with its own package `easydns-ui`.
 
 ## Query flow
 
@@ -372,7 +372,7 @@ restricted permissions, runs unprivileged with `CAP_NET_BIND_SERVICE`. Details: 
 [troubleshooting](docs/troubleshooting.md) - [testing](docs/testing.md) -
 [**migration from BIND**](docs/migration-from-bind.md) - [feature status](docs/spec-gaps.md) -
 [**operations: master & resolution**](docs/operations.md) - [**zone transfer variants**](docs/zone-transfer-variants.md) -
-[**performance vs BIND (estimates)**](docs/performance.md) -
+[**performance vs BIND (measurements)**](docs/performance.md) -
 [**encrypted DNS: DoT/DoH**](docs/secure-dns.md) -
 [**local names from /etc/hosts (dnsmasq style)**](docs/hosts.md)
 

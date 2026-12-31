@@ -1,4 +1,69 @@
-# Performance: EasyDNS vs BIND 9 (estimates and measurements)
+# Performance: EasyDNS vs BIND 9 (measurements and estimates)
+
+## Measured: EasyDNS 0.1.15 (package with PGO) vs BIND 9.20
+
+`scripts/bench-typical.py`, 2026-12-31. "Package" is `easydns_0.1.15-1_amd64.deb` from
+repo.linuxiarz.pl, which is built with profile-guided optimization (PGO). "Own build" is
+`cargo build --release` of the same source without it. BIND is 9.20.31 from Arch Linux.
+Desktop with an Intel Core Ultra 5 225U; the server ran on one performance core (4.8 GHz), five query generators
+on other cores, all over loopback. Medians of three runs of 3 seconds, servers taking turns.
+Both servers gave the same answers (response codes compared; sizes differ by a few bytes).
+
+### One core, kept full
+
+| Work | Package | Own build | BIND | CPU per query: package / own build / BIND |
+|---|---:|---:|---:|---:|
+| Own zone, 10 000 names: 80 % A, 10 % MX, 10 % NXDOMAIN | **505 k/s** | 462 k/s | 291 k/s | 1.55 / 1.71 / 2.94 us |
+| The same zone signed (ECDSA, NSEC3), DO bit set | **271 k/s** | 296 k/s | 238 k/s | 3.24 / 2.92 / 3.72 us |
+| 1000 small zones: A, MX, TXT, NS | **537 k/s** | 541 k/s | 256 k/s | 1.41 / 1.42 / 3.40 us |
+| Names that do not exist, each only once | **305 k/s** | 288 k/s | 262 k/s | 2.86 / 3.07 / 3.32 us |
+| Forwarder, warm cache, 100 000 names by popularity | 275 k/s | 238 k/s | 277 k/s | 2.99 / 3.56 / 3.13 us |
+| The same with a block list of 100 000 domains, 20 % blocked | 223 k/s | 190 k/s | 232 k/s | 3.84 / 4.59 / 3.82 us |
+| Forwarder, every name new (cache miss) | 41 k/s | 37 k/s | **54 k/s** | 22.2 / 24.8 / 16.9 us |
+
+### Two cores
+
+| Work | Package | Own build | BIND |
+|---|---:|---:|---:|
+| Own zone, 10 000 names | **661 k/s** | 554 k/s | 406 k/s |
+| Forwarder, warm cache | 423 k/s | 352 k/s | 394 k/s |
+| Forwarder with the block list | 332 k/s | 268 k/s | 314 k/s |
+
+Medians of two runs. Seven generators do not fill two cores completely, so these are lower bounds.
+
+### Response time and memory
+
+| | Package | BIND |
+|---|---:|---:|
+| 5000 queries/s, own zone, median | 10 us | 12 us |
+| 5000 queries/s, warm cache, median | 12 us | 12 us |
+| 5000 queries/s, cache miss (upstream on the same machine), median | 30 us | 35 us |
+| Full core, own zone, p99 | 0.7 ms | 0.8 ms |
+| Full core, warm cache, p99 | **23 ms** | 0.7 ms |
+| Memory: zone of 10 000 names | 16 MB | 30 MB |
+| Memory: 1000 small zones | 15 MB | 40 MB |
+| Memory: signed zone | 40 MB | 40 MB |
+| Memory: warm cache | 64 MB | 57 MB |
+| Memory: block list of 100 000 domains | 74 MB | 149 MB |
+
+How to read it:
+
+* **Own zones**: EasyDNS answers 1.1 to 2.1 times as many queries per core as BIND.
+* **Resolver with a warm cache, also with a block list**: equal within the spread of the runs. With
+  far fewer different names (they all fit into `cache.answer_entries`) EasyDNS is ahead, see
+  the table for 0.1.15 and 0.1.10 below.
+* **Cache misses are the weak point**: a forwarded question costs EasyDNS about 30 % more CPU time than
+  BIND. This only matters far above usual loads; the wait for the upstream is much longer.
+* **Overload**: when a core is full, answers from the encoded-answer cache go first and the others wait, up
+  to 23 ms in the slowest 1 %. BIND keeps a shorter queue and loses about 0.3 % of the queries instead;
+  EasyDNS lost none. At 5000 queries/s there is no such difference.
+* **PGO** saves up to 16 % of the CPU time per query, most in the resolver. It makes no difference with many small zones.
+  With the signed zone the own build was even 10 % faster. The two builds also used different compiler versions
+  (1.101 and 1.100), so not all of the difference is due to PGO.
+* Differences below about 10 % are within the spread of the runs. The p99 at 5000 queries/s is not given, because
+  other programs on the desktop disturbed it for all three servers.
+* **Limits**: loopback without a network card, one or two cores, a notebook processor. The upstream was another
+  EasyDNS on the same machine. Recursion from the root servers and DNSSEC validation were not measured.
 
 ### 0.1.15 compared with 0.1.10 and 0.1.14
 
@@ -284,7 +349,7 @@ gap instead of one per name; the rest is answered from validated proofs at cache
 
 | Workload | Comparison | Reason |
 |---|---|---|
-| Recursive, **cache hit** | 0.1.0: ~50-70 % of BIND on 1-4 cores, falling behind on more cores. 0.1.1: sharded cache, expected to scale with cores | 0.1 had a single-lock cache |
+| Recursive, **cache hit** | **measured** for 0.1.15 (above): equal to BIND 9.20. 0.1.0: ~50-70 % of BIND on 1-4 cores, falling behind on more cores. 0.1.1: sharded cache, expected to scale with cores | 0.1 had a single-lock cache |
 | Recursive, **cache miss** | latency similar (dominated by network RTT); EasyDNS sends more upstream queries (0.1.0: ~10-30 %; coalescing removes duplicates for identical concurrent questions, RFC 8198 removes most queries for non-existent names in signed zones) | simpler server selection; coalescing covers whole client questions, not the resolver's internal NS-address lookups |
 | DNSSEC validation | similar per-signature cost (ring); EasyDNS caches zone key states 300 s | key cache with fixed TTL |
 | Zone transfers (AXFR/IXFR) | comparable for small and medium zones | 16 KiB messages, journal-based IXFR on both sides |
@@ -309,8 +374,11 @@ prefetch (round 2); cache-miss fast path, chunked zone loading, RFC 8198 (round 
 
 ## How to measure
 
-Automated comparison on one machine (needs `dnsperf`, `bind9`, a release build):
+Automated comparison on one machine. `bench-typical.py` needs `gcc` and `bind9`; the other two need `dnsperf` too:
 ```bash
+scripts/bench-typical.py --easydns package=/usr/bin/easydns --easydns own=target/release/easydns
+# seven kinds of typical work, table at the end; --light: response time at 5000 queries/s,
+# --cores 0,2 --upstream 10 --generators 4,5,6,7,8,9,11: two cores, --only mix,popular: some of them
 scripts/bench-vs-bind.sh --cores 8 --duration 30 --clients 200
 # -> bench-results/bench-<date>.md: BIND / EasyDNS / EasyDNS without answer cache
 scripts/bench-scenarios.sh --cores 1 --duration 15

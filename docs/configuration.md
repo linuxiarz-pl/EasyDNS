@@ -184,7 +184,8 @@ zones:                    # see primary.md / secondary.md
     serial_strategy: increment
     journal_size: 100
     views: []
-    dnssec: null
+    dnssec: null                   # sign the zone: { keys_dir, algorithm: ed25519|ecdsap256|ecdsap384|ed448, denial: nsec|nsec3,
+                                   #   split_keys, zsk_lifetime, ksk_lifetime, parental_agents, algorithm_rollover: false }, all keys in dnssec.md
 forward_zones: [ { domain, upstreams, strategy, clients, fallback_recursion } ]
 upstreams: { strategy: failover, servers: [], timeout: 2s, health_check_interval: 30s, tls_ca_file: null }
 resolution: { default: refuse|recursive|forward|forwardthenrecursive,

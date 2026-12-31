@@ -61,7 +61,7 @@ Status: **missing** - not implemented; **partial** - implemented with the limits
 | API | token revocation/rotation | partial | via configuration change + reload; no endpoint; no JWT/mTLS |
 | API | users with roles | partial | tokens with admin/read-only roles; no user accounts |
 | API | path aliases | by design | only `/api/v1` |
-| API | web panel | by design | out of scope for now |
+| API | web panel | done | a project of its own, [EasyDNS-Web](https://git.linuxiarz.pl/gru/EasyDNS-Web), on top of the REST API |
 | CLI | access over a UNIX socket | done | `<data_dir>/control.sock` (0.1.4): no port, no token, file permissions + audited UID |
 | Tools | `ed`: `ixfr=SERIAL`, several queries per invocation, `+multiline` | missing | `+multiline` is accepted and ignored |
 | Tools | full nslookup compatibility in `ens` | partial | the most common arguments and interactive commands |
@@ -72,7 +72,7 @@ Status: **missing** - not implemented; **partial** - implemented with the limits
 
 | Area | What | Status |
 |---|---|---|
-| Tools | comparison with real `dig`/`host`/`nslookup` (`scripts/e2e.sh`) | untested; the `e*` tools are covered by their own integration tests |
+| Tools | comparison with real `dig`/`host`/`nslookup` (`scripts/e2e.sh`) | done with BIND 9.20 tools (0.1.15, 33 checks); the `e*` tools have their own integration tests too |
 | Interoperability | BIND as primary/secondary of EasyDNS | partial: zone data of a production BIND setup (10 zones, DDNS with `update-policy` and TSIG) compared record by record after migration; AXFR, IXFR, NOTIFY, transfers over TLS, signed zones and cookies tested with BIND 9.20 in both directions by `scripts/test-interop.sh`; the Knot DNS part of the script not run yet |
 | Robustness | cargo-fuzz | untested: targets in `fuzz/` are not run in CI; the stable robustness test (30 000 packets) runs with every `cargo test` |
 | Performance | 100k+ QPS, long-running test (leaks, tasks, descriptors) | partial: ~60k QPS measured for authoritative answers on 2 vCPU; no soak test; estimates vs BIND in [performance.md](performance.md) |

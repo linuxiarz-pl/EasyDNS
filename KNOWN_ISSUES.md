@@ -19,6 +19,9 @@ Items that are **not** implemented are listed explicitly; none of them is faked 
 
 ## Limitations
 
+- A forwarded question that is not in the cache costs about 30 % more CPU time than in BIND 9.20, and on a full
+  core answers that need more than the encoded-answer cache wait up to 23 ms (p99); see
+  [docs/performance.md](docs/performance.md#measured-easydns-0115-package-with-pgo-vs-bind-920).
 - ANAME targets are looked up by the server, so a CDN that answers by location sees the server and
   not the visitor. Targets with addresses that change at every query make a new zone version each time.
 - NOTIFY is not sent over TLS, also for zones that are transferred over TLS.
