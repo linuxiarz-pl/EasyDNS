@@ -1,4 +1,90 @@
-# Performance: EasyDNS vs BIND 9 (measurements and estimates)
+# Performance: EasyDNS and other DNS servers (measurements and estimates)
+
+## Measured: EasyDNS 0.1.16 vs eight other DNS servers
+
+`scripts/bench-typical.py`, 2026-12-31. EasyDNS is `cargo build --release` **without** profile-guided optimization (PGO);
+the packages have it. The others are the packages of Arch Linux / CachyOS: BIND 9.20.31, NSD 4.15.4, Knot DNS 3.6.3,
+PowerDNS Authoritative 5.1.8, PowerDNS Recursor 5.4.9, Unbound 1.26.3, dnsmasq 2.93 and AdGuard Home 1.0.3.
+Desktop with an Intel Core Ultra 5 225U; every server had the same single performance core, five query
+generators ran on other cores, all over loopback. Medians of three runs of 3 seconds, servers taking turns.
+The response codes were the same for all servers; the sizes of the answers differ by a few bytes.
+
+Thousands of queries per second, more is better. The best result of a line, and those within 3 % of it, are bold.
+
+### Own zones (authoritative)
+
+| Work | EasyDNS | NSD | Knot DNS | PowerDNS | BIND |
+|---|---:|---:|---:|---:|---:|
+| 10 000 names: 80 % A, 10 % MX, 10 % NXDOMAIN | **558** | **564** | 471 | 361 | 289 |
+| The same zone signed (ECDSA, NSEC3), DO bit set | 462 | **508** | 424 | 345 | 236 |
+| 1 000 000 names, 10 % NXDOMAIN | **460** | 436 | 369 | 140 | 239 |
+| 300 000 names signed (1.8 million records), DO bit set | **415** | 357 | 304 | 82 | 189 |
+| 1000 small zones: A, MX, TXT, NS | **554** | **558** | 502 | 363 | 266 |
+| Names that do not exist, each only once | **575** | **567** | 470 | 110 | 275 |
+
+CPU time per query in microseconds, less is better:
+
+| Work | EasyDNS | NSD | Knot DNS | PowerDNS | BIND |
+|---|---:|---:|---:|---:|---:|
+| 10 000 names | 1.34 | 1.29 | 1.63 | 2.27 | 2.97 |
+| The same signed | 1.68 | 1.49 | 1.85 | 2.38 | 3.74 |
+| 1 000 000 names | 1.71 | 1.87 | 2.23 | 6.58 | 3.70 |
+| 300 000 names signed | 1.94 | 2.33 | 2.72 | 11.72 | 4.86 |
+| 1000 small zones | 1.36 | 1.32 | 1.52 | 2.23 | 3.25 |
+| Names that do not exist | 1.31 | 1.32 | 1.66 | 8.72 | 3.17 |
+
+Memory in MB:
+
+| Zone | EasyDNS | NSD | Knot DNS | PowerDNS | BIND |
+|---|---:|---:|---:|---:|---:|
+| 10 000 names | **9** | 46 | 12 | 75 | 30 |
+| The same signed | **21** | 59 | **21** | 103 | 40 |
+| 1 000 000 names | 422 | **285** | 289 | 563 | 371 |
+| 300 000 names signed | **336** | 510 | 363 | 718 | 523 |
+| 1000 small zones | **11** | 49 | 12 | 65 | 40 |
+
+### Resolver (forwarding to an upstream on the same machine)
+
+| Work | EasyDNS | Unbound | PowerDNS Recursor | dnsmasq | BIND | AdGuard Home |
+|---|---:|---:|---:|---:|---:|---:|
+| Warm cache, 100 000 names by popularity | **498** | 443 | 408 | 299 | 269 | 44 |
+| The same with a block list of 100 000 domains, 20 % blocked | **492** | 394 | 389 | 272 | 225 | 34 |
+| Every name new (cache miss) | 65 | **73** | 31 | 50 | 55 | 26 |
+| CPU per query, warm cache | 1.54 us | 1.75 us | 1.96 us | 2.86 us | 3.19 us | 21.5 us |
+| CPU per query, block list | 1.58 us | 2.02 us | 2.08 us | 3.15 us | 3.97 us | 28.0 us |
+| CPU per query, cache miss | 13.3 us | **11.9 us** | 29.8 us | 18.1 us | 16.1 us | 36.5 us |
+| Memory, warm cache | 70 MB | 53 MB | 82 MB | **26 MB** | 56 MB | 101 MB |
+| Memory, block list | 81 MB | 80 MB | 116 MB | **33 MB** | 149 MB | 588 MB |
+
+### Response time
+
+At 5000 queries/s, a usual load, all servers but AdGuard Home answer equally fast: the median is 9 to 11 us from zones and
+from the cache (AdGuard Home 21 us). A cache miss takes 22 us with dnsmasq, 23 us with Unbound, 27 us with EasyDNS, 30 us with
+BIND and PowerDNS and 41 us with AdGuard Home. EasyDNS then uses more CPU time per query than NSD, Knot DNS, PowerDNS and Unbound
+(5.3 to 6.0 us against 3.3 to 4.7 us); that is less than 3 % of the core.
+
+Except at cache misses, the median wait on a full core is 0.55-0.75 ms with EasyDNS and 0.3-0.5 ms with NSD, Knot DNS and Unbound. EasyDNS and
+PowerDNS Recursor lost no query; the others dropped 0.1-0.9 % (AdGuard Home up to 1.6 %, dnsmasq 2.1 % at cache misses) and so
+kept a shorter queue.
+
+### How to read it
+
+* **Against BIND**, EasyDNS answers 1.8 to 2.2 times as many queries from own zones and from the cache, and 1.2 times as
+  many at cache misses.
+* **Against NSD**, the fastest of the others for own zones: equal for small zones and names that do not exist, 6 % faster with a
+  million names and 16 % faster with a large signed zone. NSD is 10 % faster with the small signed zone.
+* **Against Knot DNS and PowerDNS**: faster in every kind of work.
+* **Against other resolvers**: the fastest with a warm cache (12 % before Unbound) and with a block list (25 %).
+* **Where EasyDNS loses**: cache misses (Unbound needs 10 % less CPU time), the small signed zone (NSD), memory of a very large
+  unsigned zone (NSD and Knot DNS need a third less, BIND 12 % less) and memory of the resolver (dnsmasq, Unbound and BIND).
+  EasyDNS opens a new socket with a random port for every question to an upstream, as protection against forged answers.
+* Differences below about 10 % are within the spread of the runs.
+* **Settings**: one thread each, minimal answers, no query log, no rate limit and no DNSSEC validation. Caches were
+  large enough for all names. The block list was a local zone list in Unbound, an RPZ zone in BIND and PowerDNS Recursor,
+  `address=` lines in dnsmasq and user rules in AdGuard Home. PowerDNS Authoritative used its `bind` backend.
+  The complete configurations are in the script.
+* **Limits**: loopback without a network card, one core, a notebook processor. Recursion from the root servers, DNSSEC
+  validation, encrypted transports and many cores were not measured.
 
 ## Measured: EasyDNS 0.1.15 (package with PGO) vs BIND 9.20
 
@@ -106,7 +192,7 @@ Linux / Intel Core Ultra 5 225U, `easybench` on loopback (server and generator s
 The query logger adds event creation and one bounded `try_send` to the DNS hot path. DNS threads never write files or wait for log rotation; under saturation events are dropped (counter exposed) rather than blocking queries. The logger preserves the UDP authoritative fast path and packet-cache handling. File reads for the API query tail run on a blocking worker, scan at most 4 MiB and return at most 200 matching events per call. Enabling logging still has CPU, memory, storage and privacy costs. Use `easydns logging resolver-query stats` to monitor pressure. See [query-logging.md](query-logging.md).
 
 
-> The first two sections have **measurements of both servers on the same machine**
+> The two sections below have **measurements of both servers on the same machine**
 > (0.1.4 and 0.1.3, one server core). Everything after it is older material: single EasyDNS measurements
 > and estimates derived from ISC's published Perflab results. Measure on your own hardware
 > before sizing production (see "How to measure").
@@ -266,7 +352,7 @@ limits; latency at low load is similar (sub-millisecond on a LAN).
 
 | Change | What it does |
 |---|---|
-| **Encoded-answer cache** (`cache.answer_entries`, default 20 000) | identical queries are answered by copying stored response bytes and patching ID, question case and (for resolved data) TTLs - no parsing, policy, lookup or encoding. Invalidated at once by any zone change, reload or cache flush; client profile (view, ACL, block-list exemption, forward rules, transport) is part of the key. See [configuration.md](configuration.md#encoded-answer-cache-cacheanswer_entries). |
+| **Encoded-answer cache** (`cache.answer_entries`, default 100 000; 20 000 before 0.1.16) | identical queries are answered by copying stored response bytes and patching ID, question case and (for resolved data) TTLs - no parsing, policy, lookup or encoding. Invalidated at once by any zone change, reload or cache flush; client profile (view, ACL, block-list exemption, forward rules, transport) is part of the key. See [configuration.md](configuration.md#encoded-answer-cache-cacheanswer_entries). |
 | **UDP fast path** | cache hits are answered inside the receive loop - no task spawned per packet |
 | **Batched UDP on Linux** (`recvmmsg`/`sendmmsg`, 32 packets per call) | fewer system calls when packets queue up under heavy load |
 | **Resolver prefetch** (`cache.prefetch`, default on) | popular entries (>= 2 hits, TTL >= 20 s) are refreshed in the background in the last 10 % of their TTL, so clients do not wait for re-resolution of popular names; for recursion and forwarding |
@@ -377,8 +463,11 @@ prefetch (round 2); cache-miss fast path, chunked zone loading, RFC 8198 (round 
 Automated comparison on one machine. `bench-typical.py` needs `gcc` and `bind9`; the other two need `dnsperf` too:
 ```bash
 scripts/bench-typical.py --easydns package=/usr/bin/easydns --easydns own=target/release/easydns
-# seven kinds of typical work, table at the end; --light: response time at 5000 queries/s,
+# nine kinds of work (own zones, also large and signed ones, and a forwarder), table at the end; --light: response time at 5000 queries/s,
 # --cores 0,2 --upstream 10 --generators 4,5,6,7,8,9,11: two cores, --only mix,popular: some of them
+scripts/bench-typical.py --other nsd=/usr/bin/nsd --other knot=/usr/bin/knotd --other unbound=/usr/bin/unbound
+# other servers: also dnsmasq, recursor, pdns, adguardhome; each runs the work that is made for its kind of server.
+# The configuration that each one gets is written out in the script.
 scripts/bench-vs-bind.sh --cores 8 --duration 30 --clients 200
 # -> bench-results/bench-<date>.md: BIND / EasyDNS / EasyDNS without answer cache
 scripts/bench-scenarios.sh --cores 1 --duration 15

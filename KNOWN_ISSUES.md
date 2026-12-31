@@ -6,8 +6,8 @@ Items that are **not** implemented are listed explicitly; none of them is faked 
 
 - **Catalog zone properties** (`group`, `coo`) - producers do not write them, consumers
   ignore them; every member is provisioned with the consumer's template.
-- **Memory of large zones** - about 10-30 % above BIND 9.18 (1 M records: 350 MB vs 311 MB;
-  100 000 signed names: 220 MB vs 172 MB). The first signing of a large zone needs about
+- **Memory of large zones** - a zone of 1 000 000 names takes 422 MB (BIND 9.20: 371 MB, NSD: 285 MB). A large
+  signed zone takes less than in the other servers. The first signing of a large zone needs about
   20 % more memory than serving it (100 000 names: ~260 MB while signing).
 - `update_policy` rule types for Kerberos/GSS identities (`krb5-*`, `ms-*`), `tcp-self`,
   `6to4-self`, `external` - reported as configuration errors.
@@ -19,13 +19,11 @@ Items that are **not** implemented are listed explicitly; none of them is faked 
 
 ## Limitations
 
-- A forwarded question that is not in the cache costs about 30 % more CPU time than in BIND 9.20, and on a full
-  core answers that need more than the encoded-answer cache wait up to 23 ms (p99); see
-  [docs/performance.md](docs/performance.md#measured-easydns-0115-package-with-pgo-vs-bind-920).
+- A forwarded question that is not in the cache costs about 11 % more CPU time than in Unbound (18 % less than in BIND); see
+  [docs/performance.md](docs/performance.md#measured-easydns-0116-vs-eight-other-dns-servers).
 - ANAME targets are looked up by the server, so a CDN that answers by location sees the server and
   not the visitor. Targets with addresses that change at every query make a new zone version each time.
 - NOTIFY is not sent over TLS, also for zones that are transferred over TLS.
-- `scripts/test-interop.sh` has been run with BIND 9.20 only; its Knot DNS part is not verified.
 - Zone files changed through the API/DDNS are rewritten in canonical form; comments and
   `$INCLUDE` structure of the original file are not preserved (a backup is advisable).
 - `$INCLUDE` is only read from zone files on disk; zone text sent through the API must not

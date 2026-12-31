@@ -15,8 +15,10 @@ resolver**, a **Forwarder** and any **Hybrid** combination of them - and comes w
 All DNS roles listed below are implemented. The repository includes unit and loopback
 integration tests for DNS, transfers, DNSSEC and the REST API.
 
-Version **0.1.16** makes the resolver, block lists and forwarded queries faster; see
-[docs/performance.md](docs/performance.md) for measurements against other DNS servers.
+Version **0.1.16** makes zones, the resolver and block lists faster. On one core it answers 558 000 queries/s from
+an own zone (NSD 564 000, Knot DNS 471 000, PowerDNS 361 000, BIND 289 000) and 498 000 from the resolver cache (Unbound 443 000,
+BIND 269 000, AdGuard Home 44 000). All results, also those where others are ahead, are in
+[docs/performance.md](docs/performance.md#measured-easydns-0116-vs-eight-other-dns-servers).
 
 Version **0.1.15** adds an automatic change of the DNSSEC algorithm, exceptions from DNSSEC validation
 (negative trust anchors), DNS64, RPZ rules by name server, the real client address for DoH behind a
@@ -273,7 +275,7 @@ Every item of the previous roadmap except the API and benchmark items below - de
 
 * run `scripts/bench-vs-bind.sh` and `bench-scenarios.sh` on 8+ cores (0.1.3/0.1.4 measured
   one core against BIND 9.18) and against BIND 9.20
-* remaining interoperability: Knot, BIND 9.20, BIND-signed zones served by an EasyDNS
+* remaining interoperability: BIND-signed zones served by an EasyDNS
   secondary, catalog zones with BIND as producer (0.1.3 covered EasyDNS -> BIND transfers,
   catalog consumer, UPDATE forwarding to BIND, validation of BIND-signed zones)
 * validating resolver on the real Internet (DNSSEC test domains, broken chains, NSEC3 zones,
@@ -290,7 +292,7 @@ Every item of the previous roadmap except the API and benchmark items below - de
 
 ### 0.1.X - completing partial features
 
-* the last memory gap for large zones (~10 % above BIND): one allocation per name instead of
+* the last memory gap for large unsigned zones (~14 % above BIND): one allocation per name instead of
   one per RRset; signing large zones in place instead of from a list of records (the first
   signing of 100 000 names peaks at ~260 MB)
 * catalog zone properties (`group`, `coo` change of ownership) - members are provisioned
@@ -375,7 +377,7 @@ restricted permissions, runs unprivileged with `CAP_NET_BIND_SERVICE`. Details: 
 [troubleshooting](docs/troubleshooting.md) - [testing](docs/testing.md) -
 [**migration from BIND**](docs/migration-from-bind.md) - [feature status](docs/spec-gaps.md) -
 [**operations: master & resolution**](docs/operations.md) - [**zone transfer variants**](docs/zone-transfer-variants.md) -
-[**performance vs BIND (measurements)**](docs/performance.md) -
+[**performance vs other DNS servers (measurements)**](docs/performance.md) -
 [**encrypted DNS: DoT/DoH**](docs/secure-dns.md) -
 [**local names from /etc/hosts (dnsmasq style)**](docs/hosts.md)
 

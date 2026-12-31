@@ -53,12 +53,12 @@ upstream query and that every socket of the UDP group answers.
 10k/50k QPS targets are reached for authoritative traffic on this hardware; 100k+ and
 long-running soak tests (leaks, task/FD growth) have not been run yet - see KNOWN_ISSUES.md.
 
-## Interoperability script (0.1.14)
+## Interoperability script
 
 `BIN=target/release ./scripts/test-interop.sh` starts EasyDNS and BIND (and Knot DNS, when installed) on
 loopback and exchanges zones in both directions: AXFR, IXFR, NOTIFY, transfers over TLS, a signed zone,
-ANAME, cookies with a common secret, BADCOOKIE, updates signed with HMAC-MD5. Result with BIND 9.20.31:
-29 checks passed. The Knot part has not been run yet.
+ANAME, cookies with a common secret, BADCOOKIE, updates signed with HMAC-MD5. Result of
+0.1.16 with BIND 9.20.31 and Knot DNS 3.6.3: 41 checks passed.
 
 ## Interoperability with BIND and independent clients (0.1.3)
 
