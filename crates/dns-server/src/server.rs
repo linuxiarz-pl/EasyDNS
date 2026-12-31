@@ -35,6 +35,8 @@ pub struct ServerHandle {
     pub bound: Bound,
     shutdown_tx: watch::Sender<bool>,
     tasks: std::sync::Mutex<Vec<JoinHandle<()>>>,
+    /// Reloads come from the API, SIGHUP and catalog zones: one at a time.
+    reloading: std::sync::Mutex<()>,
 }
 
 /// What a reload changed.
@@ -405,7 +407,7 @@ impl Server {
                 }
             }));
         }
-        Ok(ServerHandle { shared, bound, shutdown_tx: tx, tasks: std::sync::Mutex::new(tasks) })
+        Ok(ServerHandle { shared, bound, shutdown_tx: tx, tasks: std::sync::Mutex::new(tasks), reloading: std::sync::Mutex::new(()) })
     }
 }
 
@@ -420,6 +422,7 @@ impl ServerHandle {
 
     /// Apply an already-loaded configuration.
     pub fn reload_with(&self, cfg: Config) -> Result<ReloadReport, String> {
+        let _one = self.reloading.lock().unwrap_or_else(|e| e.into_inner());
         let old = self.shared.rt();
         let mut report = ReloadReport::default();
         if cfg.server.listen != old.cfg.server.listen || cfg.server.udp != old.cfg.server.udp || cfg.server.tcp != old.cfg.server.tcp {

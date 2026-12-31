@@ -384,10 +384,13 @@ pub fn check_nsec(records: &[Record], qname: &Name, qtype: RecordType, zone: &Na
     let Ok(wc) = Name::from_ascii("*").and_then(|w| w.append_domain(&ce)) else {
         return Denial::Unproven("bad wildcard".into());
     };
-    let wc_denied = nsecs.iter().any(|(r, n)| {
-        nsec_covers(&r.name, n.next_domain_name(), &wc) || (r.name.eq_ignore_root_case(&wc) && !n.type_bit_maps().any(|t| t == qtype))
-    });
-    if wc_denied || wc.eq_ignore_root_case(qname) { Denial::NxDomain } else { Denial::Unproven("wildcard not denied".into()) }
+    // The wildcard exists but not with this type: NODATA (RFC 4035 section 3.1.3.4).
+    if let Some((_, n)) = nsecs.iter().find(|(r, _)| r.name.eq_ignore_root_case(&wc)) {
+        let denied = !n.type_bit_maps().any(|t| t == qtype || t == RecordType::CNAME);
+        return if denied { Denial::NoData } else { Denial::Unproven("wildcard not denied".into()) };
+    }
+    let wc_denied = nsecs.iter().any(|(r, n)| nsec_covers(&r.name, n.next_domain_name(), &wc));
+    if wc_denied { Denial::NxDomain } else { Denial::Unproven("wildcard not denied".into()) }
 }
 
 /// RFC 5155 hash of a name, base32hex (lowercase) label.
@@ -466,7 +469,10 @@ pub fn check_nsec3(records: &[Record], qname: &Name, qtype: RecordType, zone: &N
         return Denial::InsecureDelegation;
     }
     let Ok(wc) = Name::from_ascii("*").and_then(|w| w.append_domain(&ce)) else { return Denial::Unproven("bad wildcard".into()) };
-    if covering(&hash(&wc)).is_some() {
+    let wh = hash(&wc);
+    if matching(&wh).is_some_and(|m| !m.type_bit_maps().any(|t| t == qtype || t == RecordType::CNAME)) {
+        Denial::NoData // RFC 5155 section 8.7
+    } else if matching(&wh).is_none() && covering(&wh).is_some() {
         Denial::NxDomain
     } else {
         Denial::Unproven("wildcard not denied".into())
@@ -584,6 +590,45 @@ mod tests {
         assert!(matches!(check_nsec(&recs, &n("a.example."), RecordType::A, &z), Denial::Unproven(_)));
         let deleg = vec![nsec_record(&n("sub.example."), &n("example."), [RecordType::NS], 300)];
         assert_eq!(check_nsec(&deleg, &n("sub.example."), RecordType::DS, &z), Denial::InsecureDelegation);
+    }
+
+    #[test]
+    fn proofs_stop_at_delegations_and_know_empty_names_and_wildcards() {
+        let z = n("example.");
+        let rec = |o: &str, next: &str, t: &[RecordType]| nsec_record(&n(o), &n(next), t.iter().copied(), 300);
+        use RecordType::{A, DNAME, DS, MX, NS, SOA};
+        let deleg = [rec("sub.example.", "tub.example.", &[NS, DS])];
+        for t in [A, DS] {
+            assert!(matches!(check_nsec(&deleg, &n("www.sub.example."), t, &z), Denial::Unproven(_)), "{t} below a delegation");
+        }
+        let dname = [rec("old.example.", "z.example.", &[DNAME])];
+        assert!(matches!(check_nsec(&dname, &n("www.old.example."), A, &z), Denial::Unproven(_)));
+        // empty non-terminal: the next name is below the one asked for
+        let ent = [rec("example.", "a.example.", &[SOA, NS]), rec("a.example.", "x.ent.example.", &[A])];
+        assert_eq!(check_nsec(&ent, &n("ent.example."), A, &z), Denial::NoData);
+        assert_eq!(check_nsec(&ent, &n("b.example."), A, &z), Denial::NxDomain);
+        // wildcard without the type
+        let wild = [rec("*.w.example.", "z.example.", &[A]), rec("example.", "*.w.example.", &[SOA, NS])];
+        assert_eq!(check_nsec(&wild, &n("x.w.example."), MX, &z), Denial::NoData);
+        assert!(matches!(check_nsec(&wild, &n("x.w.example."), A, &z), Denial::Unproven(_)));
+    }
+
+    #[test]
+    fn signature_checks_are_bounded() {
+        let z = n("example.");
+        let (_, key) = ZoneKey::generate(KeyAlgorithm::Ed25519, false).unwrap();
+        let dk = dnskey_of(&key.dnskey_record(&z, 60)).unwrap().clone();
+        let set = [Record::from_rdata(z.clone(), 60, RData::A(crate::proto::rr::rdata::A::new(192, 0, 2, 1)))];
+        let good = key.sign(&z, &set, 1000, 5000).unwrap();
+        let bad = {
+            let other = [Record::from_rdata(z.clone(), 60, RData::A(crate::proto::rr::rdata::A::new(192, 0, 2, 2)))];
+            key.sign(&z, &other, 1000, 5000).unwrap()
+        };
+        let few: Vec<Record> = std::iter::repeat_n(bad.clone(), 3).chain([good.clone()]).collect();
+        assert!(verify_rrset(&z, &set, &few, std::slice::from_ref(&dk), &z, 2000).is_ok());
+        let many: Vec<Record> = std::iter::repeat_n(bad, 500).chain([good]).collect();
+        let e = verify_rrset(&z, &set, &many, &[dk], &z, 2000).unwrap_err();
+        assert!(e.contains("signature checks"), "{e}");
     }
 
     #[test]

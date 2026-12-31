@@ -20,7 +20,8 @@ const PARSE_CHUNK_LINES: usize = 20_000;
 /// Maximum accepted zone file size (bytes) to protect against resource exhaustion.
 pub const MAX_ZONE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Parse zone file text. `path` is used to resolve relative `$INCLUDE`s.
+/// Parse zone file text. `path` is used to resolve relative `$INCLUDE`s; without it (text
+/// from the API) `$INCLUDE` is an error, or a request could read any file of the service.
 ///
 /// When the file has no `$TTL` directive, records without an explicit TTL get
 /// [`DEFAULT_TTL`] (BIND would use the SOA MINIMUM field and warn).
@@ -68,6 +69,9 @@ pub fn parse_str_with(text: &str, origin: &Name, path: Option<&Path>, sink: &mut
     };
     let mut chunk_origin = cur_origin.clone();
     for line in pass.lines() {
+        if path.is_none() && line.trim_start().get(..8).is_some_and(|d| d.eq_ignore_ascii_case("$INCLUDE")) {
+            return Err(CoreError::ZoneFile("<text>: $INCLUDE is only allowed in zone files on disk".into()));
+        }
         if let Some(o) = line.strip_prefix("$ORIGIN ") {
             cur_origin = o.trim().to_string();
         }

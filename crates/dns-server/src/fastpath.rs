@@ -8,6 +8,8 @@
 //! files ...) falls back to the full path, which remains the reference: a
 //! differential test checks that both produce the same message.
 use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dns_authoritative::zone::Lookup;
 use dns_core::proto::op::{Query, ResponseCode};
@@ -94,9 +96,9 @@ pub fn parse(raw: &[u8]) -> Option<Parsed> {
     Some(Parsed { id: u16::from_be_bytes([raw[0], raw[1]]), rd: f1 & 0x01 != 0, cd: f2 & 0x10 != 0, qname, qname_end, qtype, edns })
 }
 
-/// Answer `p` from a local zone, or `None` to use the full path. Returns the response and
-/// its RCODE name (for metrics and the packet cache).
-pub fn answer(rt: &Runtime, p: &Parsed, client: IpAddr, udp_limit: Option<usize>) -> Option<(Vec<u8>, &'static str)> {
+/// Answer `p` from a local zone, or `None` to use the full path. Returns the response,
+/// its RCODE name (for metrics and the packet cache) and the zone's query counter.
+pub fn answer(rt: &Runtime, p: &Parsed, client: IpAddr, udp_limit: Option<usize>) -> Option<(Vec<u8>, &'static str, Arc<AtomicU64>)> {
     if !rt.cfg.server.authoritative_fast_path || (rt.hosts.enabled() && rt.recursion_acl.contains(client)) {
         return None;
     }
@@ -124,7 +126,8 @@ pub fn answer(rt: &Runtime, p: &Parsed, client: IpAddr, udp_limit: Option<usize>
         return None; // the full path truncates
     }
     let rc = if rcode == ResponseCode::NXDomain { "NXDOMAIN" } else { "NOERROR" };
-    Some((bytes, rc))
+    entry.queries.fetch_add(1, Ordering::Relaxed);
+    Some((bytes, rc, Arc::clone(&entry.queries)))
 }
 
 fn encode(p: &Parsed, rcode: ResponseCode, ra: bool, an: &[Record], ns: &[Record], ar: &[Record]) -> Option<Vec<u8>> {

@@ -1,5 +1,46 @@
 # Changelog
 
+## [0.1.11] - Security audit, zone history and batch changes
+
+### Security
+
+- DNSSEC validation decided which zone signs an answer from the answer itself. A forged response
+  naming an unsigned zone as signer (or as owner of the SOA) was accepted as "insecure" for names of
+  a signed zone. The signing zone now comes from the chain of trust built from the anchor down.
+- NSEC/NSEC3 records of a parent zone no longer deny names below a delegation or DNAME. With
+  aggressive use of NSEC (RFC 8198) one query for a missing neighbour could make an existing
+  delegated domain resolve to NXDOMAIN.
+- At most 8 signature checks per RRset (KeyTrap, CVE-2023-50387); a "bogus" result is kept for 30 s
+  only.
+- `$INCLUDE` in zone text sent through the API is refused. It let an API administrator read files
+  accessible to the service.
+- A TCP or DoT client that never reads its answers is disconnected after `tcp_idle_timeout`; it could
+  hold a connection slot for ever.
+- Dynamic updates check their prerequisites against the version they change (RFC 2136 section 3.7);
+  two concurrent clients could both claim a name.
+
+### Fixed
+
+- Names in MX, NS, SRV, PTR, NAPTR, SVCB and HTTPS data given to the API without a final dot belong
+  to the zone. They were served as they were and changed their meaning at the next restart.
+- DS queries are answered from the parent zone when the server hosts parent and child.
+- Empty non-terminals, wildcards without the requested type and wildcard CNAMEs leaving the zone
+  validate, and carry the proofs other validators need.
+- An up-to-date IXFR client asking over UDP gets its answer.
+- Reloads from the API, SIGHUP and catalog zones run one at a time; list refresh jobs too.
+- `GET /audit` reads the end of the log instead of the whole file; `GET /query` refuses an unknown
+  record type instead of asking for A; blocklist URLs with spaces or control characters are refused.
+
+### Added
+
+- `POST /zones/{zone}/records/batch`: many record changes as one version of the zone.
+- `GET /zones/{zone}/history` and `POST /zones/{zone}/restore`: what changed and when, and the way
+  back.
+- `GET /stats`: record types, transports, all response codes, answer cache, DNSSEC results,
+  upstream errors and latency, transfers, NOTIFY, updates, rate limiting, memory.
+- Queries per zone in `GET /zones` and as the metric `dns_zone_queries_total`.
+- The OpenAPI description lists the filtering and query log routes.
+
 ## [0.1.10] - FreeBSD build fix
 
 ### Fixed

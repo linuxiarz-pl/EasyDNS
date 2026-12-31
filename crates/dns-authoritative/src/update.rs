@@ -304,27 +304,42 @@ pub fn apply(entry: &ZoneEntry, msg: &Message, who: Requester<'_>) -> UpdateOutc
     if let Err(o) = authorize(entry, msg, who) {
         return o;
     }
+    // The prerequisites have to hold for the version that is changed (RFC 2136 section 3.7),
+    // so a zone modified in between is checked again.
+    for _ in 0..MAX_ATTEMPTS {
+        if let Some(o) = attempt(entry, msg) {
+            return o;
+        }
+    }
+    fail(ResponseCode::ServFail, "zone keeps changing; try again")
+}
+
+const MAX_ATTEMPTS: usize = 10;
+
+/// One try; `None` when somebody else changed the zone meanwhile.
+fn attempt(entry: &ZoneEntry, msg: &Message) -> Option<UpdateOutcome> {
     let Some(zone) = entry.current() else {
-        return fail(ResponseCode::ServFail, "zone not loaded");
+        return Some(fail(ResponseCode::ServFail, "zone not loaded"));
     };
     if let Err(o) = check_prereqs(&zone, &msg.answers) {
-        return o;
+        return Some(o);
     }
     let (removed, added) = match plan(&zone, &msg.authorities) {
         Ok(p) => p,
-        Err(o) => return o,
+        Err(o) => return Some(o),
     };
     if removed.is_empty() && added.is_empty() {
-        return UpdateOutcome {
+        return Some(UpdateOutcome {
             rcode: ResponseCode::NoError,
             new_serial: Some(zone.serial()),
             added: 0,
             removed: 0,
             reason: "no changes".into(),
-        };
+        });
     }
-    match entry.modify(&removed, &added) {
-        Ok(serial) => UpdateOutcome {
+    Some(match entry.modify_if_serial(zone.serial(), &removed, &added) {
+        Ok(None) => return None,
+        Ok(Some(serial)) => UpdateOutcome {
             rcode: ResponseCode::NoError,
             new_serial: Some(serial),
             added: added.len(),
@@ -332,7 +347,7 @@ pub fn apply(entry: &ZoneEntry, msg: &Message, who: Requester<'_>) -> UpdateOutc
             reason: "applied".into(),
         },
         Err(e) => fail(ResponseCode::Refused, format!("update rejected: {e}")),
-    }
+    })
 }
 
 /// Helper used by tools and tests: build an UPDATE message for `zone`.

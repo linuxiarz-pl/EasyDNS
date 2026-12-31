@@ -247,7 +247,8 @@ async fn serve_udp_simple(shared: Arc<Shared>, sock: Arc<UdpSocket>, inflight: A
     }
 }
 
-/// Handle one stream connection (TCP or TLS): length-prefixed messages, idle timeout.
+/// Handle one stream connection (TCP or TLS): length-prefixed messages. The idle timeout
+/// also bounds each write, so a client that never reads cannot hold its connection slot.
 pub async fn serve_stream<S>(shared: Arc<Shared>, mut stream: S, peer: SocketAddr, transport: Transport, idle: Duration)
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -261,11 +262,11 @@ where
         let reply = handle(&shared, &msg, peer, transport).await;
         let ok = match reply {
             Reply::None => true,
-            Reply::One(b) => dns_core::client::write_tcp_msg(&mut stream, &b).await.is_ok(),
+            Reply::One(b) => write_in_time(&mut stream, &b, idle).await,
             Reply::Many(v) => {
                 let mut ok = true;
                 for b in v {
-                    if dns_core::client::write_tcp_msg(&mut stream, &b).await.is_err() {
+                    if !write_in_time(&mut stream, &b, idle).await {
                         ok = false;
                         break;
                     }
@@ -278,6 +279,10 @@ where
         }
     }
     shared.metrics.tcp_connections.fetch_sub(1, Ordering::Relaxed);
+}
+
+async fn write_in_time<S: AsyncWrite + Unpin>(stream: &mut S, msg: &[u8], limit: Duration) -> bool {
+    matches!(tokio::time::timeout(limit, dns_core::client::write_tcp_msg(stream, msg)).await, Ok(Ok(())))
 }
 
 /// Serve TCP until shutdown.

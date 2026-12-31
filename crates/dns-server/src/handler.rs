@@ -63,6 +63,8 @@ struct CacheSlot {
     info: std::sync::OnceLock<(Source, &'static str)>,
     /// Data from resolution was mixed into an authoritative answer (CNAME leaving a zone).
     resolved: std::sync::atomic::AtomicBool,
+    /// Query counter of the local zone that answered.
+    zone: std::sync::OnceLock<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 struct Ctx<'a> {
@@ -198,7 +200,7 @@ pub fn udp_fast_path(shared: &Shared, raw: &[u8], client: SocketAddr) -> FastPat
         if let Some(p) = crate::fastpath::parse(raw) {
             let generation = shared.packet_cache.current_generation();
             let limit = p.edns.map_or(512, |(payload, _)| payload.max(512)).min(rt.cfg.server.max_udp_payload.max(512)) as usize;
-            if let Some((bytes, rcode)) = crate::fastpath::answer(&rt, &p, dns_policy::canonical_ip(client.ip()), Some(limit)) {
+            if let Some((bytes, rcode, zone_queries)) = crate::fastpath::answer(&rt, &p, dns_policy::canonical_ip(client.ip()), Some(limit)) {
                 let qtype: &'static str = p.qtype.into();
                 shared.metrics.query(Transport::Udp.as_str(), qtype);
                 shared.metrics.response(rcode, Source::Authoritative.as_str(), start.elapsed());
@@ -212,6 +214,7 @@ pub fn udp_fast_path(shared: &Shared, raw: &[u8], client: SocketAddr) -> FastPat
                     generation,
                     rcode,
                     source: Source::Authoritative.as_str(),
+                    zone: Some(zone_queries),
                 };
                 shared.packet_cache.store(raw, profile, &bytes, meta);
                 return FastPath::Hit(bytes);
@@ -273,7 +276,7 @@ pub async fn handle_with(shared: &Shared, raw: &[u8], client: SocketAddr, transp
         };
         // resolved data only when caching is enabled at all
         if kind == crate::packet_cache::Kind::Authoritative || rt.cfg.cache.enabled {
-            pc.store(raw, profile, bytes, crate::packet_cache::StoreMeta { kind, generation, rcode, source: source.as_str() });
+            pc.store(raw, profile, bytes, crate::packet_cache::StoreMeta { kind, generation, rcode, source: source.as_str(), zone: slot.zone.get().cloned() });
         }
     }
     reply
@@ -300,7 +303,8 @@ async fn handle_inner(
             let client_max = p.edns.map_or(512, |(payload, _)| payload.max(512));
             client_max.min(rt.cfg.server.max_udp_payload.max(512)) as usize
         });
-        if let Some((bytes, rcode)) = crate::fastpath::answer(&rt, &p, ip, limit) {
+        if let Some((bytes, rcode, zone_queries)) = crate::fastpath::answer(&rt, &p, ip, limit) {
+            let _ = slot.zone.set(zone_queries);
             let qtype: &'static str = p.qtype.into();
             shared.metrics.query(transport.as_str(), qtype);
             shared.metrics.response(rcode, Source::Authoritative.as_str(), start.elapsed());
@@ -434,6 +438,8 @@ async fn handle_query(ctx: &Ctx<'_>, req: &Message, mut resp: Message) -> Reply 
 
     // 1. Local authoritative data.
     if let Some(entry) = rt.zones.find_for(&LowerName::new(&qname), q.query_type, view) {
+        entry.queries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = ctx.slot.zone.set(Arc::clone(&entry.queries));
         let Some(zone) = entry.current() else {
             resp.metadata.response_code = ResponseCode::ServFail;
             return ctx.finish(req, resp, Source::Authoritative, Some("zone not loaded or expired"));
@@ -795,6 +801,10 @@ fn handle_xfr(ctx: &Ctx<'_>, req: &Message, mut resp: Message) -> Reply {
         error: None,
         duration_ms: start.elapsed().as_millis() as u64,
     });
+    // an up-to-date IXFR client asks over UDP and expects its answer there
+    if ctx.transport == Transport::Udp && out.len() == 1 {
+        return Reply::One(out.remove(0));
+    }
     Reply::Many(out)
 }
 

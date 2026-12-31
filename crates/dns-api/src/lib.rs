@@ -9,6 +9,7 @@
 #![allow(clippy::result_large_err)]
 
 mod auth;
+mod changes;
 mod handlers;
 
 use std::net::SocketAddr;
@@ -42,6 +43,7 @@ pub fn unix_router(state: Arc<ApiState>) -> Router {
 }
 
 fn routes() -> Router<Arc<ApiState>> {
+    use changes::*;
     use handlers::*;
     let v1 = Router::new()
         .route("/status", get(status))
@@ -53,6 +55,9 @@ fn routes() -> Router<Arc<ApiState>> {
         .route("/zones/{zone}/file", get(zone_file))
         .route("/zones/{zone}/settings", put(zone_settings))
         .route("/zones/{zone}/records", get(records_list).post(record_add))
+        .route("/zones/{zone}/records/batch", post(records_batch))
+        .route("/zones/{zone}/history", get(zone_history))
+        .route("/zones/{zone}/restore", post(zone_restore))
         .route("/zones/{zone}/records/{id}", get(record_show).put(record_update).delete(record_delete))
         .route("/zones/{zone}/notify", post(zone_notify))
         .route("/zones/{zone}/sync", post(zone_sync))

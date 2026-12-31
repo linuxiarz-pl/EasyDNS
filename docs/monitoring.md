@@ -22,6 +22,7 @@ Use `easydns logging resolver-query stats` or `GET /api/v1/logging/resolver-quer
 | `dns_dnssec_secure_total`, `dns_dnssec_insecure_total`, `dns_dnssec_bogus_total` | |
 | `dns_recursion_queries_sent_total`, `dns_resolver_aggressive_answers_total` (RFC 8198) | |
 | `dns_rrl_dropped_total`, `dns_rrl_slipped_total` | response rate limiting |
+| `dns_zone_queries_total` | zone, views (queries answered from a local zone) |
 | `dns_zone_serial`, `dns_zone_expired`, `dns_zone_last_sync_timestamp_seconds` | zone (bounded by configured zones) |
 | `dns_tcp_connections`, `dns_inflight_queries`, `process_resident_memory_bytes`, `process_start_time_seconds` | |
 

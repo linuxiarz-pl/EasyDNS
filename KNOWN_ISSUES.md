@@ -1,4 +1,4 @@
-# Known issues and limitations (0.1.10)
+# Known issues and limitations (0.1.11)
 
 Items that are **not** implemented are listed explicitly; none of them is faked by a stub.
 
@@ -24,6 +24,10 @@ Items that are **not** implemented are listed explicitly; none of them is faked 
 
 - Zone files changed through the API/DDNS are rewritten in canonical form; comments and
   `$INCLUDE` structure of the original file are not preserved (a backup is advisable).
+- `$INCLUDE` is only read from zone files on disk; zone text sent through the API must not
+  contain it.
+- The change history of a zone is its IXFR journal: at most `journal_size` versions. Changes
+  made before 0.1.11 have no time. The per-zone query counters start at zero after a restart.
 - `$INCLUDE`d files are parsed by the base parser only: DNSKEY/RRSIG/NSEC*/RFC 3597 records
   must be in the main zone file.
 - Changes of listen addresses, TLS settings, API/metrics listen and cache size need a

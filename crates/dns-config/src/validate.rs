@@ -465,6 +465,9 @@ pub(crate) fn validate(c: &Config) -> Vec<ValidationIssue> {
         {
             v.err(format!("{p}.url"), "only https:// URLs are allowed");
         }
+        if b.url.as_ref().is_some_and(|u| !u.bytes().all(|c| c.is_ascii_graphic())) {
+            v.err(format!("{p}.url"), "spaces, control and non-ASCII characters must be percent-encoded");
+        }
     }
     if c.hosts.enabled() {
         let (_, missing) = c.hosts_file_paths();

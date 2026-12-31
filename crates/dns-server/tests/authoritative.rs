@@ -694,3 +694,85 @@ zones:
     assert!(entry.snapshot_any().is_some(), "durable snapshot should be loaded on restart");
     recovered.shutdown().await;
 }
+
+/// RFC 2136 section 3.7: prerequisites and changes are one step, also for concurrent clients.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_updates_cannot_both_claim_a_name() {
+    let dir = tmpdir("ddns-race");
+    let h = start(&dir, &primary_yaml(&dir, "")).await;
+    let entry = h.shared.rt().zones.get(&n("example.com.")).unwrap();
+    for round in 0..20 {
+        let name = n(&format!("claim{round}.example.com."));
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8u8)
+            .map(|i| {
+                let (entry, gate, name) = (std::sync::Arc::clone(&entry), std::sync::Arc::clone(&gate), name.clone());
+                std::thread::spawn(move || {
+                    use dns_core::proto::op::{Message, MessageType, OpCode, Query};
+                    let mut m = Message::new(1, MessageType::Query, OpCode::Update);
+                    m.add_query(Query::query(n("example.com."), RecordType::SOA));
+                    let mut free = Record::update0(name.clone(), 0, RecordType::ANY);
+                    free.dns_class = DNSClass::NONE;
+                    m.add_answer(free);
+                    m.add_authority(Record::from_rdata(name, 60, RData::A(A::new(192, 0, 2, i))));
+                    let key = n("ddns-key.");
+                    let who = dns_authoritative::update::Requester { signer: Some(&key), addr_ok: true };
+                    gate.wait();
+                    dns_authoritative::update::apply(&entry, &m, who).rcode
+                })
+            })
+            .collect();
+        let codes: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(codes.iter().filter(|c| **c == ResponseCode::NoError).count(), 1, "{codes:?}");
+        assert_eq!(codes.iter().filter(|c| **c == ResponseCode::YXDomain).count(), 7, "{codes:?}");
+    }
+    h.shutdown().await;
+}
+
+/// RFC 1995 section 2: a client that is up to date gets the SOA in the UDP answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn ixfr_over_udp_is_answered() {
+    use dns_core::proto::op::{Message, MessageType, OpCode, Query};
+    let dir = tmpdir("ixfr-udp");
+    let yaml = primary_yaml(&dir, "").replace("    transfer_tsig_key: xfr-key\n", "    transfer_acl: [\"127.0.0.0/8\"]\n");
+    let h = start(&dir, &yaml).await;
+    let soa = h.shared.rt().zones.get(&n("example.com.")).unwrap().current().unwrap().soa().clone();
+    let mut m = Message::new(9, MessageType::Query, OpCode::Query);
+    m.add_query(Query::query(n("example.com."), RecordType::IXFR));
+    m.add_authority(soa.clone());
+    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    sock.send_to(&m.to_vec().unwrap(), h.bound.dns[0]).await.unwrap();
+    let mut buf = [0u8; 4096];
+    let (len, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf)).await.expect("an answer").unwrap();
+    let r = Message::from_vec(&buf[..len]).unwrap();
+    assert_eq!((r.metadata.response_code, &r.answers[..]), (ResponseCode::NoError, &[soa][..]));
+    h.shutdown().await;
+}
+
+/// A client that sends queries and never reads the answers must not keep its connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tcp_client_that_never_reads_is_dropped() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tmpdir("tcp-stuck");
+    let yaml = primary_yaml(&dir, "").replace("data_dir: data", "data_dir: data, tcp_idle_timeout: 1s");
+    let mut zone = ZONE.to_string();
+    for i in 0..200 {
+        zone.push_str(&format!("big IN TXT \"{i} {}\"\n", "x".repeat(240)));
+    }
+    write(&dir, "example.com.zone", &zone);
+    let h = start(&dir, &yaml).await;
+    let query = dns_core::client::build_query(&n("big.example.com."), RecordType::TXT, &QueryOptions::default()).to_vec().unwrap();
+    let mut s = tokio::net::TcpStream::connect(h.bound.dns[0]).await.unwrap();
+    // 50 kB per answer: far more than both socket buffers hold
+    let sent = tokio::time::timeout(Duration::from_secs(3), async {
+        for _ in 0..2000 {
+            if dns_core::client::write_tcp_msg(&mut s, &query).await.is_err() {
+                break;
+            }
+        }
+    });
+    let _ = sent.await;
+    eventually("the connection is closed", || async { h.shared.metrics.tcp_connections.load(Relaxed) == 0 }).await;
+    drop(s);
+    h.shutdown().await;
+}

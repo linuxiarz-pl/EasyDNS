@@ -132,7 +132,7 @@ pub fn apply_transfer(origin: &Name, current: Option<&Zone>, records: &[Record],
             i += 1;
         }
         zone = zone.apply(&removed, &added, to.clone(), limit).map_err(|e: ZoneError| e.to_string())?;
-        diffs.push(Diff { from_soa: from.clone(), to_soa: to, removed, added });
+        diffs.push(Diff::new(from.clone(), to, removed, added));
     }
     if zone.serial() != final_serial || records[body_end].data != records[0].data {
         return Err("IXFR did not end at the announced serial".into());
@@ -182,7 +182,7 @@ mod tests {
         let mut j = Journal::in_memory(10);
         for (a, b) in [(&z1, &z2), (&z2, &z3)] {
             let (rm, add) = a.diff(b);
-            j.push(Diff { from_soa: a.soa().clone(), to_soa: b.soa().clone(), removed: rm, added: add });
+            j.push(Diff::new(a.soa().clone(), b.soa().clone(), rm, add));
         }
         let (recs, incr) = ixfr_records(&z3, &j, 1);
         assert!(incr);

@@ -109,6 +109,8 @@ pub struct ZoneEntry {
     /// Primary: zone file. Secondary: snapshot file.
     pub file: PathBuf,
     pub notify_count: AtomicU64,
+    /// Queries answered from this zone since the server started (kept across reloads).
+    pub queries: Arc<AtomicU64>,
     pub max_records: usize,
     /// DNSSEC signer (primary zones with `dnssec:`).
     signer: Mutex<Option<crate::signing::ZoneSigner>>,
@@ -265,6 +267,7 @@ impl ZoneEntry {
             update_policy: crate::update::compile_policy(&zc.update_policy).map_err(|e| format!("zone {}: update_policy: {e}", zc.name))?,
             file,
             notify_count: AtomicU64::new(0),
+            queries: Arc::default(),
             max_records: zc.transfer.max_records,
         })
     }
@@ -439,11 +442,11 @@ impl ZoneEntry {
 
         if let Some(signed) = signed {
             let (removed, added) = cur.diff(&signed);
-            let diff = Diff { from_soa: cur.soa().clone(), to_soa: signed.soa().clone(), removed, added };
+            let diff = Diff::new(cur.soa().clone(), signed.soa().clone(), removed, added);
             self.install(signed, vec![diff]);
             *lock(&self.source) = Some(new_src);
         } else {
-            let diff = Diff { from_soa: cur.soa().clone(), to_soa: new_src.soa().clone(), removed: rm.clone(), added: add.clone() };
+            let diff = Diff::new(cur.soa().clone(), new_src.soa().clone(), rm.clone(), add.clone());
             self.install(new_src, vec![diff]);
         }
         Ok(Some(ReplaceOutcome { serial: new_serial, removed: rm.len(), added: add.len(), unchanged: false }))
@@ -515,7 +518,7 @@ impl ZoneEntry {
         let diffs = match self.snapshot_any() {
             Some(old) => {
                 let (rm, add) = old.diff(&signed);
-                vec![Diff { from_soa: old.soa().clone(), to_soa: signed.soa().clone(), removed: rm, added: add }]
+                vec![Diff::new(old.soa().clone(), signed.soa().clone(), rm, add)]
             }
             None => Vec::new(),
         };
@@ -553,7 +556,7 @@ impl ZoneEntry {
                         old.serial()
                     ));
                 } else {
-                    let diff = Diff { from_soa: old.soa().clone(), to_soa: new.soa().clone(), removed: rm, added: add };
+                    let diff = Diff::new(old.soa().clone(), new.soa().clone(), rm, add);
                     self.install(new, vec![diff]);
                     true
                 }
@@ -698,11 +701,11 @@ impl ZoneEntry {
         dns_core::zonefile::atomic_write(&self.file, text.as_bytes()).map_err(|e| e.to_string())?;
         if let Some(signed) = signed {
             let (removed, added) = cur.diff(&signed);
-            let diff = Diff { from_soa: cur.soa().clone(), to_soa: signed.soa().clone(), removed, added };
+            let diff = Diff::new(cur.soa().clone(), signed.soa().clone(), removed, added);
             self.install(signed, vec![diff]);
             *lock(&self.source) = Some(new_src);
         } else {
-            let diff = Diff { from_soa: cur.soa().clone(), to_soa: new_src.soa().clone(), removed: rm, added: add };
+            let diff = Diff::new(cur.soa().clone(), new_src.soa().clone(), rm, add);
             self.install(new_src, vec![diff]);
         }
         Ok(Some(new_serial))
@@ -771,7 +774,11 @@ impl ZoneStore {
                     zones.push(Arc::clone(e));
                 }
                 None => {
-                    let e = Arc::new(ZoneEntry::new(cfg, zc, ring, Arc::clone(&generation))?);
+                    let mut e = ZoneEntry::new(cfg, zc, ring, Arc::clone(&generation))?;
+                    if let Some(old) = previous.and_then(|p| p.zones.iter().find(|z| z.lname == e.lname && z.views == e.views)) {
+                        e.queries = Arc::clone(&old.queries);
+                    }
+                    let e = Arc::new(e);
                     match e.kind {
                         ZoneKind::Primary => {
                             e.load_primary_file().map_err(|err| format!("zone {}: {err}", e.name))?;

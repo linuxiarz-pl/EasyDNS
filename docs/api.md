@@ -27,12 +27,15 @@ Errors: `{"error": {"status": 403, "message": "..."}}`. Machine-readable descrip
 | --- | --- | --- |
 | GET | `/api/v1/health`, `/healthz`, `/readyz` | public |
 | GET | `/api/v1/status` | version, mode, roles, listeners, zone states |
-| GET | `/api/v1/stats` | counters, latency quantiles, cache hit rate |
+| GET | `/api/v1/stats` | totals by response code, record type, transport and source; latency; both caches; DNSSEC results; upstreams; transfers, NOTIFY, updates; rate limiting; memory |
 | GET/POST | `/api/v1/zones` | list (`?page&per_page&name&kind`) / create Primary (`zone_file` or `ns` + `hostmaster`) or Secondary (`kind: secondary`, `primaries: ["IP:port"]`) |
 | GET/PUT/DELETE | `/api/v1/zones/{zone}` | details + SOA-serial ETag / replace complete Primary zone (`zone_file`, `If-Match`, maximum 8 MiB): saves record **and SOA** edits atomically, returns `unchanged` on no-op, bumps unchanged serial automatically or accepts an explicitly newer RFC 1982 serial; 412 stale ETag, 422 invalid zone, 500 storage failure / delete API-created zone (409 for config zones; generated primary file archived under `data/zones/deleted/`) |
 | GET | `/api/v1/zones/{zone}/file` | Normalized editable zone and serial + ETag; unsigned source for DNSSEC-signed Primary zones (signatures regenerated during PUT), current snapshot for Secondary zones. Never returns original comments or `$INCLUDE` directives. |
 | PUT | `/api/v1/zones/{zone}/settings` | Update API-owned ACL/NOTIFY/views; Secondary `transfer` (preferred AXFR/IXFR, fallback, timeout, max records, outgoing TSIG key); Primary `journal_size`, `update_keys` and `update_acl`; optional `If-Match` with `settings_etag` from GET zone -> 412 on conflict; 409 for file-owned zone |
 | GET/POST | `/api/v1/zones/{zone}/records` | list (`?name&type&page&per_page`) / add `{name,type,ttl,data}` |
+| POST | `/api/v1/zones/{zone}/records/batch` | up to 1000 changes as one new version of the zone (one serial, one NOTIFY), or none: `{"changes": [{"op":"add","name","type","ttl","data"}, {"op":"update","id",...}, {"op":"delete","id"}]}`; an error names the change by its position; `If-Match` as above |
+| GET | `/api/v1/zones/{zone}/history` | versions kept in the zone journal, newest first (`?limit`, at most 200): serials, `time_unix`, `added`, `removed` (200 records listed per side, totals given); generated DNSSEC records are only counted |
+| POST | `/api/v1/zones/{zone}/restore` | `{"serial": N}` brings back the records of a version in the journal as a new version with a higher serial; SOA timers stay; 404 if the journal no longer has it |
 | GET/PUT/DELETE | `/api/v1/zones/{zone}/records/{id}` | replace / delete; `If-Match: "<serial>"` -> 412 on conflict |
 | POST | `/api/v1/zones/{zone}/notify` | send NOTIFY |
 | POST | `/api/v1/zones/{zone}/sync` | refresh a secondary now |
@@ -51,6 +54,10 @@ Errors: `{"error": {"status": 403, "message": "..."}}`. Machine-readable descrip
 | POST | `/api/v1/config/reload` | hot reload with rollback; returns `zone_errors` (rejected zone file) and `restart_required` (pending restart), with partial status in audit |
 | GET | `/api/v1/audit` | audit log tail (`?n=`) |
 | GET | `/api/v1/query?name=&type=` | resolve through this server |
+
+Names inside record data (`MX`, `NS`, `CNAME`, `SRV`, `PTR`, `NAPTR`, `SVCB`, `HTTPS`) that do not
+end with a dot belong to the zone, as in a zone file: `10 mail` in `example.com` is
+`10 mail.example.com.` Zone text sent to the API must not contain `$INCLUDE`.
 
 All state-changing calls are audited (`<data_dir>/audit.log`, JSON lines). Record IDs are
 stable hashes of (name, type, data). Changes made via the API persist in the zone files

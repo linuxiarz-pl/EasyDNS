@@ -287,9 +287,9 @@ async fn forged_signers_and_parent_proofs_do_not_bypass_validation() {
     let tld = server(&dir, "tld", "127.0.0.3", port, &[("zz.", format!(
         "$TTL 3600\n@ IN SOA ns hm 1 3600 600 86400 300\n@ IN NS ns\nns IN A 127.0.0.3\nauth IN A 127.0.0.4\nexample IN NS auth\n{ex_ds}\ninsecure IN NS auth\nopt IN NS auth\n{opt_ds}\n"), true)]).await;
     let auth = server(&dir, "auth", "127.0.0.4", port, &[
-        ("example.zz.", "$TTL 300\n@ IN SOA auth.zz. hm 1 3600 600 86400 120\n@ IN NS auth.zz.\nwww IN A 192.0.2.1\nalias IN CNAME www\n*.w IN CNAME www.insecure.zz.\na.ent IN A 192.0.2.3\n".into(), true),
+        ("example.zz.", "$TTL 300\n@ IN SOA auth.zz. hm 1 3600 600 86400 120\n@ IN NS auth.zz.\nwww IN A 192.0.2.1\nalias IN CNAME www\n*.w IN CNAME www.insecure.zz.\n*.v IN A 192.0.2.8\na.ent IN A 192.0.2.3\n".into(), true),
         ("insecure.zz.", "$TTL 300\n@ IN SOA auth.zz. hm 1 3600 600 86400 120\n@ IN NS auth.zz.\nwww IN A 192.0.2.2\nalias IN CNAME www.example.zz.\n".into(), false),
-        ("opt.zz.", format!("$TTL 300\n@ IN SOA auth.zz. hm 1 3600 600 86400 120\n@ IN NS auth.zz.\nwww IN A 192.0.2.4\nplain IN NS auth.zz.\nsigned IN NS auth.zz.\n{sub_ds}\n"), true),
+        ("opt.zz.", format!("$TTL 300\n@ IN SOA auth.zz. hm 1 3600 600 86400 120\n@ IN NS auth.zz.\nwww IN A 192.0.2.4\n*.v IN A 192.0.2.8\nplain IN NS auth.zz.\nsigned IN NS auth.zz.\n{sub_ds}\n"), true),
         ("signed.opt.zz.", "$TTL 300\n@ IN SOA auth.zz. hm 1 3600 600 86400 120\n@ IN NS auth.zz.\nwww IN A 192.0.2.5\n".into(), true),
         ("plain.opt.zz.", "$TTL 300\n@ IN SOA auth.zz. hm 1 3600 600 86400 120\n@ IN NS auth.zz.\nwww IN A 192.0.2.6\n".into(), false),
     ]).await;
@@ -325,6 +325,8 @@ resolution: {{ default: recursive }}
         ("alias.example.zz.", RecordType::CNAME, ResponseCode::NoError, true),
         ("x.w.example.zz.", RecordType::A, ResponseCode::NoError, false),
         ("x.w.example.zz.", RecordType::CNAME, ResponseCode::NoError, true),
+        ("x.v.example.zz.", RecordType::MX, ResponseCode::NoError, true),
+        ("x.v.opt.zz.", RecordType::MX, ResponseCode::NoError, false),
         ("ent.example.zz.", RecordType::A, ResponseCode::NoError, true),
         ("www.insecure.zz.", RecordType::A, ResponseCode::NoError, false),
         ("alias.insecure.zz.", RecordType::A, ResponseCode::NoError, false),

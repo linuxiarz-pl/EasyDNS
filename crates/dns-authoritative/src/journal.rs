@@ -15,9 +15,15 @@ pub struct Diff {
     pub to_soa: Record,
     pub removed: Vec<Record>,
     pub added: Vec<Record>,
+    /// When this server got the change; unknown for entries written before 0.1.11.
+    pub time_unix: Option<u64>,
 }
 
 impl Diff {
+    pub fn new(from_soa: Record, to_soa: Record, removed: Vec<Record>, added: Vec<Record>) -> Self {
+        Self { from_soa, to_soa, removed, added, time_unix: Some(dns_core::tsig::now()) }
+    }
+
     pub fn from_serial(&self) -> u32 {
         soa_serial(&self.from_soa)
     }
@@ -39,6 +45,8 @@ struct Line {
     to: String,
     del: Vec<String>,
     add: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    time: Option<u64>,
 }
 
 fn enc(r: &Record) -> Option<String> {
@@ -95,6 +103,7 @@ impl Journal {
             to_soa: dec(&l.to)?,
             removed: l.del.iter().map(|s| dec(s)).collect::<Option<_>>()?,
             added: l.add.iter().map(|s| dec(s)).collect::<Option<_>>()?,
+            time_unix: l.time,
         })
     }
 
@@ -104,6 +113,7 @@ impl Journal {
             to: enc(&d.to_soa)?,
             del: d.removed.iter().map(enc).collect::<Option<_>>()?,
             add: d.added.iter().map(enc).collect::<Option<_>>()?,
+            time: d.time_unix,
         };
         serde_json::to_string(&l).ok()
     }
@@ -159,6 +169,10 @@ impl Journal {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
+    /// All remembered changes, newest first.
+    pub fn newest_first(&self) -> impl Iterator<Item = &Diff> {
+        self.entries.iter().rev()
+    }
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -198,7 +212,7 @@ mod tests {
         let p = dir.join("example.com.jnl");
         let mut j = Journal::load(&p, 3);
         for s in 1..=4u32 {
-            j.push(Diff { from_soa: soa(s), to_soa: soa(s + 1), removed: vec![a(s as u8)], added: vec![a(s as u8 + 1)] });
+            j.push(Diff::new(soa(s), soa(s + 1), vec![a(s as u8)], vec![a(s as u8 + 1)]));
         }
         assert_eq!(j.len(), 3);
         assert!(j.since(1).is_none());
@@ -209,7 +223,7 @@ mod tests {
         assert_eq!(j2.since(3).unwrap()[0].added[0].data, a(4).data);
         // a gap resets the journal
         let mut j3 = Journal::load(&p, 3);
-        j3.push(Diff { from_soa: soa(100), to_soa: soa(101), removed: vec![], added: vec![] });
+        j3.push(Diff::new(soa(100), soa(101), vec![], vec![]));
         assert_eq!(j3.len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -84,11 +84,12 @@ impl Auth {
 
     fn check_rate(&self, ip: IpAddr) -> bool {
         let mut m = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-        if m.len() > 10_000 {
-            m.clear();
-        }
         let cap = f64::from(self.rpm);
         let now = Instant::now();
+        if m.len() > 10_000 {
+            // forget only clients whose allowance is full again
+            m.retain(|_, (left, t)| *left + now.duration_since(*t).as_secs_f64() * cap / 60.0 < cap);
+        }
         let e = m.entry(ip).or_insert((cap, now));
         e.0 = (e.0 + now.duration_since(e.1).as_secs_f64() * cap / 60.0).min(cap);
         e.1 = now;

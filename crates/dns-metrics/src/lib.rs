@@ -149,6 +149,16 @@ impl Metrics {
     pub fn rcode(&self, r: &str) -> u64 {
         self.rcodes[idx(&RCODES, r)].load(Relaxed)
     }
+    /// Counts by label, for the API.
+    pub fn by_transport(&self) -> Vec<(&'static str, u64)> {
+        TRANSPORTS.iter().zip(&self.queries).map(|(l, v)| (*l, v.load(Relaxed))).collect()
+    }
+    pub fn by_type(&self) -> Vec<(&'static str, u64)> {
+        QTYPES.iter().zip(&self.qtypes).map(|(l, v)| (*l, v.load(Relaxed))).collect()
+    }
+    pub fn by_rcode(&self) -> Vec<(&'static str, u64)> {
+        RCODES.iter().zip(&self.rcodes).map(|(l, v)| (*l, v.load(Relaxed))).collect()
+    }
     pub fn source(&self, s: &str) -> u64 {
         self.sources[idx(&SOURCES, s)].load(Relaxed)
     }

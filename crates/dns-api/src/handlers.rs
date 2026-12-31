@@ -19,31 +19,31 @@ use serde_json::{Value, json};
 use crate::ApiState;
 use crate::auth::{Caller, error};
 
-type St = State<Arc<ApiState>>;
+pub(crate) type St = State<Arc<ApiState>>;
 
-fn ok(v: Value) -> Response {
+pub(crate) fn ok(v: Value) -> Response {
     Json(v).into_response()
 }
 
-fn zone_entry(st: &ApiState, zone: &str) -> Result<Arc<ZoneEntry>, Response> {
+pub(crate) fn zone_entry(st: &ApiState, zone: &str) -> Result<Arc<ZoneEntry>, Response> {
     let name = dns_core::names::parse_name(zone).map_err(|e| error(StatusCode::BAD_REQUEST, &e.to_string()))?;
     st.server.shared.rt().zones.get(&name).ok_or_else(|| error(StatusCode::NOT_FOUND, "zone not found"))
 }
 
-fn audit(st: &ApiState, c: &Caller, action: &str, target: &str, result: &str, detail: &str) {
+pub(crate) fn audit(st: &ApiState, c: &Caller, action: &str, target: &str, result: &str, detail: &str) {
     st.server.shared.audit.record(&format!("api:{}@{}", c.name, c.ip), action, target, result, detail);
 }
 
-fn record_id(r: &Record) -> String {
+pub(crate) fn record_id(r: &Record) -> String {
     let s = format!("{}|{}|{}", r.name.to_lowercase(), r.record_type(), r.data);
     crate::hash_token(&s)[..16].to_string()
 }
 
-fn record_json(r: &Record) -> Value {
+pub(crate) fn record_json(r: &Record) -> Value {
     json!({ "id": record_id(r), "name": r.name.to_string(), "type": r.record_type().to_string(), "ttl": r.ttl, "data": r.data.to_string() })
 }
 
-fn etag(serial: u32) -> String {
+pub(crate) fn etag(serial: u32) -> String {
     format!("\"{serial}\"")
 }
 
@@ -55,7 +55,7 @@ fn settings_etag(z: &ZoneConfig) -> String {
 }
 
 /// `If-Match` guard against lost updates.
-fn check_if_match(h: &HeaderMap, serial: u32) -> Result<(), Response> {
+pub(crate) fn check_if_match(h: &HeaderMap, serial: u32) -> Result<(), Response> {
     match h.get(header::IF_MATCH).and_then(|v| v.to_str().ok()) {
         Some(v) if v.trim() != "*" && v.trim() != etag(serial) => {
             Err(error(StatusCode::PRECONDITION_FAILED, &format!("zone changed (current ETag {})", etag(serial))))
@@ -74,6 +74,8 @@ fn zone_summary(e: &ZoneEntry) -> Value {
         "loaded": st.loaded,
         "expired": st.expired,
         "records": st.records,
+        "queries": e.queries.load(std::sync::atomic::Ordering::Relaxed),
+        "signed": e.config.dnssec.is_some(),
         "status": st,
     })
 }
@@ -117,19 +119,42 @@ pub async fn status(State(st): St) -> Response {
 }
 
 pub async fn stats(State(st): St) -> Response {
+    use std::sync::atomic::Ordering::Relaxed;
     let s = &st.server.shared;
+    let rt = s.rt();
     let m = &s.metrics;
     let c = s.cache.stats();
     let total = c.hits + c.misses;
+    let pc = &s.packet_cache;
+    let map = |v: Vec<(&'static str, u64)>| v.into_iter().map(|(k, n)| (k.to_ascii_lowercase(), n)).collect::<BTreeMap<_, _>>();
     ok(json!({
         "queries_total": m.total_queries(),
-        "responses": { "noerror": m.rcode("NOERROR"), "nxdomain": m.rcode("NXDOMAIN"), "servfail": m.rcode("SERVFAIL"), "refused": m.rcode("REFUSED") },
+        "responses": map(m.by_rcode()),
         "sources": dns_metrics::SOURCES.iter().map(|x| (x.to_string(), m.source(x))).collect::<BTreeMap<_, _>>(),
+        "types": m.by_type().into_iter().collect::<BTreeMap<_, _>>(),
+        "transports": map(m.by_transport()),
         "latency_p50_s": m.latency.quantile(0.5), "latency_p95_s": m.latency.quantile(0.95), "latency_p99_s": m.latency.quantile(0.99),
         "cache": c,
         "cache_hit_rate": if total > 0 { c_hits(total, &s.cache) } else { 0.0 },
-        "blocked": m.blocked.load(std::sync::atomic::Ordering::Relaxed),
-        "rate_limited": m.rate_limited.load(std::sync::atomic::Ordering::Relaxed),
+        "answer_cache": { "enabled": pc.enabled(), "entries": pc.len(), "hits": pc.stats.hits.load(Relaxed), "misses": pc.stats.misses.load(Relaxed) },
+        "blocked": m.blocked.load(Relaxed),
+        "rate_limited": m.rate_limited.load(Relaxed),
+        "response_rate_limit": { "enabled": rt.rrl.enabled(), "dropped": rt.rrl.dropped.load(Relaxed), "truncated": rt.rrl.slipped.load(Relaxed) },
+        "dnssec": { "secure": m.dnssec_secure.load(Relaxed), "insecure": m.dnssec_insecure.load(Relaxed), "bogus": m.dnssec_bogus.load(Relaxed) },
+        "upstream": {
+            "errors": m.upstream_errors.load(Relaxed),
+            "latency_p50_s": m.upstream_latency.quantile(0.5), "latency_p95_s": m.upstream_latency.quantile(0.95),
+            "recursion_queries": rt.resolver.as_ref().map_or(0, |r| r.queries_sent.load(Relaxed)),
+            "synthesised_answers": rt.resolver.as_ref().map_or(0, |r| r.aggressive.answers.load(Relaxed)),
+        },
+        "transfers": { "served": m.xfr_out_ok.load(Relaxed), "refused": m.xfr_out_refused.load(Relaxed) },
+        "notify": { "received": m.notify_received.load(Relaxed), "refused": m.notify_refused.load(Relaxed) },
+        "updates": { "applied": m.updates_ok.load(Relaxed), "refused": m.updates_refused.load(Relaxed) },
+        "tsig_failures": m.tsig_failures.load(Relaxed),
+        "malformed": m.malformed.load(Relaxed),
+        "tcp_connections": m.tcp_connections.load(Relaxed),
+        "queries_in_progress": m.inflight.load(Relaxed),
+        "memory_bytes": dns_metrics::rss_bytes(),
         "uptime_seconds": s.started.elapsed().as_secs(),
     }))
 }
@@ -151,7 +176,7 @@ pub struct Page {
 fn paginate<T: Clone>(items: &[T], p: &Page) -> (Vec<T>, Value) {
     let per = p.per_page.unwrap_or(100).clamp(1, 1000);
     let page = p.page.unwrap_or(1).max(1);
-    let start = (page - 1) * per;
+    let start = (page - 1).saturating_mul(per);
     let slice = items.iter().skip(start).take(per).cloned().collect();
     (slice, json!({ "page": page, "per_page": per, "total": items.len() }))
 }
@@ -669,34 +694,44 @@ fn default_ttl() -> u32 {
     3600
 }
 
-fn build_record(zone: &Name, b: &RecordBody) -> Result<Record, Response> {
+pub(crate) fn build_record(zone: &Name, b: &RecordBody) -> Result<Record, String> {
     let name = if b.name == "@" {
         zone.clone()
     } else if b.name.ends_with('.') {
-        dns_core::names::parse_name(&b.name).map_err(|e| error(StatusCode::BAD_REQUEST, &e.to_string()))?
+        dns_core::names::parse_name(&b.name).map_err(|e| e.to_string())?
     } else {
-        dns_core::names::parse_name(&format!("{}.{}", b.name, zone)).map_err(|e| error(StatusCode::BAD_REQUEST, &e.to_string()))?
+        dns_core::names::parse_name(&format!("{}.{}", b.name, zone)).map_err(|e| e.to_string())?
     };
     if !zone.zone_of(&name) {
-        return Err(error(StatusCode::BAD_REQUEST, "record name outside zone"));
+        return Err("record name outside zone".into());
     }
-    let rtype: RecordType = b.rtype.to_ascii_uppercase().parse().map_err(|_| error(StatusCode::BAD_REQUEST, "unknown record type"))?;
+    let rtype: RecordType = b.rtype.to_ascii_uppercase().parse().map_err(|_| "unknown record type")?;
     if matches!(rtype, RecordType::SOA) {
-        return Err(error(StatusCode::BAD_REQUEST, "SOA is managed automatically; use PUT /zones/{zone}"));
+        return Err("SOA is managed automatically; use PUT /zones/{zone}".into());
     }
-    let data = RData::try_from_str(rtype, &b.data).map_err(|e| error(StatusCode::BAD_REQUEST, &format!("invalid {rtype} data: {e}")))?;
-    let data = match data {
-        // relative names in RDATA are made absolute against the zone
-        RData::CNAME(c) if !c.0.is_fqdn() => RData::CNAME(dns_core::proto::rr::rdata::CNAME(
-            c.0.append_domain(zone).map_err(|e| error(StatusCode::BAD_REQUEST, &e.to_string()))?,
-        )),
-        other => other,
+    let mut data = RData::try_from_str(rtype, &b.data).map_err(|e| format!("invalid {rtype} data: {e}"))?;
+    // Relative names in RDATA belong to the zone, as in a zone file. Left relative they
+    // would be served as they are and change their meaning at the next restart.
+    let target = match &mut data {
+        RData::CNAME(c) => Some(&mut c.0),
+        RData::NS(n) => Some(&mut n.0),
+        RData::PTR(p) => Some(&mut p.0),
+        RData::ANAME(a) => Some(&mut a.0),
+        RData::MX(m) => Some(&mut m.exchange),
+        RData::SRV(s) => Some(&mut s.target),
+        RData::NAPTR(n) => Some(&mut n.replacement),
+        RData::SVCB(s) => Some(&mut s.target_name),
+        RData::HTTPS(h) => Some(&mut h.0.target_name),
+        _ => None,
     };
+    if let Some(t) = target.filter(|t| !t.is_fqdn()) {
+        *t = std::mem::take(t).append_domain(zone).map_err(|e| e.to_string())?;
+    }
     Ok(Record::from_rdata(name, b.ttl, data))
 }
 
-fn find_record(e: &ZoneEntry, id: &str) -> Option<Record> {
-    e.current()?.all_records().into_iter().find(|r| record_id(r) == id && r.record_type() != RecordType::SOA)
+fn find_record(z: &dns_authoritative::Zone, id: &str) -> Option<Record> {
+    z.all_records().into_iter().find(|r| record_id(r) == id && r.record_type() != RecordType::SOA)
 }
 
 /// Read a single non-SOA record and its current serial guard.
@@ -712,16 +747,18 @@ pub async fn record_show(State(st): St, Path((zone, id)): Path<(String, String)>
     }
 }
 
-async fn change(
+/// Apply a change worked out from the snapshot `cur`; refused if the zone moved on.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn change(
     st: &ApiState,
     c: &Caller,
     e: &Arc<ZoneEntry>,
+    cur: &dns_authoritative::Zone,
     h: &HeaderMap,
     removed: Vec<Record>,
     added: Vec<Record>,
     action: &str,
 ) -> Response {
-    let Some(cur) = e.current() else { return error(StatusCode::SERVICE_UNAVAILABLE, "zone not loaded") };
     if e.kind != ZoneKind::Primary {
         return error(StatusCode::CONFLICT, "records can only be changed on primary zones");
     }
@@ -755,11 +792,12 @@ pub async fn record_add(
         Ok(e) => e,
         Err(r) => return r,
     };
+    let Some(cur) = e.current() else { return error(StatusCode::SERVICE_UNAVAILABLE, "zone not loaded or expired") };
     let rec = match build_record(&e.name, &b) {
         Ok(r) => r,
-        Err(r) => return r,
+        Err(m) => return error(StatusCode::BAD_REQUEST, &m),
     };
-    change(&st, &c, &e, &h, vec![], vec![rec], "record-add").await
+    change(&st, &c, &e, &cur, &h, vec![], vec![rec], "record-add")
 }
 
 pub async fn record_update(
@@ -773,12 +811,13 @@ pub async fn record_update(
         Ok(e) => e,
         Err(r) => return r,
     };
-    let Some(old) = find_record(&e, &id) else { return error(StatusCode::NOT_FOUND, "record not found") };
+    let Some(cur) = e.current() else { return error(StatusCode::SERVICE_UNAVAILABLE, "zone not loaded or expired") };
+    let Some(old) = find_record(&cur, &id) else { return error(StatusCode::NOT_FOUND, "record not found") };
     let rec = match build_record(&e.name, &b) {
         Ok(r) => r,
-        Err(r) => return r,
+        Err(m) => return error(StatusCode::BAD_REQUEST, &m),
     };
-    change(&st, &c, &e, &h, vec![old], vec![rec], "record-update").await
+    change(&st, &c, &e, &cur, &h, vec![old], vec![rec], "record-update")
 }
 
 pub async fn record_delete(
@@ -791,8 +830,9 @@ pub async fn record_delete(
         Ok(e) => e,
         Err(r) => return r,
     };
-    let Some(old) = find_record(&e, &id) else { return error(StatusCode::NOT_FOUND, "record not found") };
-    change(&st, &c, &e, &h, vec![old], vec![], "record-delete").await
+    let Some(cur) = e.current() else { return error(StatusCode::SERVICE_UNAVAILABLE, "zone not loaded or expired") };
+    let Some(old) = find_record(&cur, &id) else { return error(StatusCode::NOT_FOUND, "record not found") };
+    change(&st, &c, &e, &cur, &h, vec![old], vec![], "record-delete")
 }
 
 pub async fn zone_notify(State(st): St, Extension(c): Extension<Caller>, Path(zone): Path<String>) -> Response {
@@ -1521,8 +1561,8 @@ fn validate_source(cfg: &Config, list: &BlocklistConfig) -> Result<(), Response>
         return Err(error(StatusCode::BAD_REQUEST, "exactly one file or url is required"));
     }
     if let Some(url) = &list.url {
-        if !url.starts_with("https://") || url.contains('@') || url.contains('#') || url.len() > 2048 {
-            return Err(error(StatusCode::BAD_REQUEST, "URL must be HTTPS, without credentials or fragment, at most 2048 characters"));
+        if !url.starts_with("https://") || url.contains('@') || url.contains('#') || url.len() > 2048 || !url.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(error(StatusCode::BAD_REQUEST, "URL must be HTTPS, without spaces, credentials or fragment, at most 2048 characters"));
         }
     }
     if let Some(file) = &list.file {
@@ -1678,8 +1718,13 @@ pub async fn blocklist_validate(State(st): St, Extension(c): Extension<Caller>, 
         Some(f) => rt.cfg.resolve_path(f),
         None => dns_server::blocklists::list_path(&rt.cfg, source.key()),
     };
-    let content = match tokio::fs::read_to_string(&file).await {
-        Ok(content) if content.len() <= dns_server::blocklists::MAX_LIST_BYTES => content,
+    let too_large = |len: u64| len > dns_server::blocklists::MAX_LIST_BYTES as u64;
+    let content = match tokio::fs::metadata(&file).await {
+        Ok(m) if too_large(m.len()) => return error(StatusCode::BAD_REQUEST, "source larger than 64 MiB"),
+        _ => tokio::fs::read_to_string(&file).await,
+    };
+    let content = match content {
+        Ok(content) if !too_large(content.len() as u64) => content,
         Ok(_) => return error(StatusCode::BAD_REQUEST, "source larger than 64 MiB"),
         Err(e) => return error(StatusCode::CONFLICT, &format!("source not downloaded/readable: {e}")),
     };
@@ -1699,8 +1744,11 @@ pub struct RefreshRequest {
 }
 
 /// Download tasks are tracked independently from HTTP lifetime. Retain the newest 128 jobs.
-static REFRESH_JOBS: std::sync::LazyLock<Mutex<BTreeMap<String, Value>>> =
+static REFRESH_JOBS: std::sync::LazyLock<Mutex<BTreeMap<u64, Value>>> =
     std::sync::LazyLock::new(|| Mutex::new(BTreeMap::new()));
+/// One download run at a time; further jobs wait, up to this many.
+static REFRESH_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+const MAX_WAITING_REFRESHES: usize = 16;
 static REFRESH_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn refresh_start(st: &ApiState, c: &Caller, requested: Vec<String>, force: bool) -> Response {
@@ -1712,16 +1760,23 @@ fn refresh_start(st: &ApiState, c: &Caller, requested: Vec<String>, force: bool)
     if !requested.is_empty() && requested.iter().any(|id| !lists.iter().any(|b| b.key() == id)) {
         return error(StatusCode::BAD_REQUEST, "unknown or disabled source id");
     }
-    let job = REFRESH_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string();
+    let number = REFRESH_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let job = number.to_string();
     {
         let mut jobs = REFRESH_JOBS.lock().unwrap_or_else(|e| e.into_inner());
-        if jobs.len() >= 128 { let first = jobs.keys().next().cloned(); if let Some(k) = first { jobs.remove(&k); } }
-        jobs.insert(job.clone(), json!({"status":"running", "items":[], "job_id": job}));
+        if jobs.values().filter(|j| j["status"] == "running").count() >= MAX_WAITING_REFRESHES {
+            return error(StatusCode::TOO_MANY_REQUESTS, "too many list refreshes are waiting; try again later");
+        }
+        if jobs.len() >= 128 {
+            jobs.pop_first();
+        }
+        jobs.insert(number, json!({"status":"running", "items":[], "job_id": job}));
     }
     let cfg = rt.cfg.clone();
     let shared = st.server.shared.clone();
     let job_copy = job.clone();
     tokio::spawn(async move {
+        let _turn = REFRESH_TURN.lock().await;
         let mut outcomes = Vec::new();
         for list in lists {
             outcomes.push(dns_server::blocklists::update_list(&cfg, &list, force).await);
@@ -1729,7 +1784,7 @@ fn refresh_start(st: &ApiState, c: &Caller, requested: Vec<String>, force: bool)
         let updated = outcomes.iter().any(|r| r.changed);
         let reloaded = if updated { dns_server::blocklists::rebuild(&shared).is_ok() } else { true };
         let success = reloaded && outcomes.iter().all(|o| o.ok);
-        REFRESH_JOBS.lock().unwrap_or_else(|e| e.into_inner()).insert(job_copy.clone(),
+        REFRESH_JOBS.lock().unwrap_or_else(|e| e.into_inner()).insert(number,
             json!({"status": if success {"completed"} else {"failed"}, "items": outcomes, "reloaded": reloaded, "job_id": job_copy}));
     });
     audit(st, c, "blocklist-refresh", &job, "accepted", &format!("{} sources", requested.len()));
@@ -1744,7 +1799,8 @@ pub async fn blocklist_refresh_all(State(st): St, Extension(c): Extension<Caller
     refresh_start(&st, &c, b.ids, b.force)
 }
 pub async fn blocklist_job(Path(job): Path<String>) -> Response {
-    match REFRESH_JOBS.lock().unwrap_or_else(|e| e.into_inner()).get(&job).cloned() {
+    let found = job.parse().ok().and_then(|n: u64| REFRESH_JOBS.lock().unwrap_or_else(|e| e.into_inner()).get(&n).cloned());
+    match found {
         Some(v) => ok(v),
         None => error(StatusCode::NOT_FOUND, "refresh job no longer available"),
     }
@@ -1944,7 +2000,9 @@ pub async fn api_query(State(st): St, Query(q): Query<DnsQ>) -> Response {
         Ok(n) => n,
         Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
     };
-    let t: RecordType = q.rtype.as_deref().unwrap_or("A").to_ascii_uppercase().parse().unwrap_or(RecordType::A);
+    let Some(t) = dns_core::names::parse_rtype(q.rtype.as_deref().unwrap_or("A")) else {
+        return error(StatusCode::BAD_REQUEST, "unknown record type");
+    };
     match dns_core::client::query(addr, &name, t, &Default::default()).await {
         Ok(ex) => ok(json!({
             "rcode": rcode_name(ex.message.metadata.response_code),
@@ -1979,6 +2037,9 @@ pub async fn openapi() -> Response {
         ("/zones/{zone}/file", &["get"], "Export current zone snapshot as text"),
         ("/zones/{zone}/settings", &["put"], "Update API-created zone transfer, authenticated DDNS, journal and view settings"),
         ("/zones/{zone}/records", &["get", "post"], "List (paginated, filter by name/type) / add records"),
+        ("/zones/{zone}/records/batch", &["post"], "Add, update and delete records as one change (all or nothing)"),
+        ("/zones/{zone}/history", &["get"], "Changes kept in the zone journal, newest first"),
+        ("/zones/{zone}/restore", &["post"], "Bring back the records of an earlier serial from the journal"),
         ("/zones/{zone}/records/{id}", &["get", "put", "delete"], "Read / replace / delete one record (If-Match supported)"),
         ("/zones/{zone}/notify", &["post"], "Send NOTIFY to secondaries"),
         ("/zones/{zone}/sync", &["post"], "Refresh a secondary zone now"),
@@ -1991,7 +2052,34 @@ pub async fn openapi() -> Response {
         ("/policies/views/{name}", &["put", "delete"], "Create, update or remove an API-managed view"),
         ("/policies/rate-limit", &["put", "delete"], "Override rate limiting / restore file config"),
         ("/blocklists", &["get", "post"], "Block lists / add a rule"),
-        ("/blocklists/rules", &["get"], "List API-managed block rules"),
+        ("/policies/test", &["post"], "Test what filtering does with a name"),
+        ("/policies/validate", &["get"], "Check the filtering configuration"),
+        ("/policies/effective", &["get"], "Filtering that applies to a client"),
+        ("/policies/enable", &["post"], "Turn filtering on"),
+        ("/policies/disable", &["post"], "Turn filtering off"),
+        ("/policies/allowlist", &["get", "post", "delete"], "Allowed domains"),
+        ("/policies/clients", &["get", "post"], "Client policies"),
+        ("/policies/clients/{name}", &["get", "put", "delete"], "One client policy"),
+        ("/blocklists/refresh", &["post"], "Download remote lists now"),
+        ("/blocklists/jobs/{job}", &["get"], "State of a download job"),
+        ("/blocklists/{id}", &["get", "put", "patch", "delete"], "One blocklist source"),
+        ("/blocklists/{id}/enable", &["post"], "Enable a source"),
+        ("/blocklists/{id}/disable", &["post"], "Disable a source"),
+        ("/blocklists/{id}/refresh", &["post"], "Download one source now"),
+        ("/blocklists/{id}/validate", &["post"], "Check the stored data of a source"),
+        ("/blocklists/{id}/stats", &["get"], "Counters of a source"),
+        ("/logging", &["get"], "Settings and state of both query logs"),
+        ("/logging/resolver-query", &["get", "put"], "Resolver query log: read the end (admin) / settings"),
+        ("/logging/resolver-query/status", &["get"], "Resolver query log state"),
+        ("/logging/resolver-query/enable", &["post"], "Start the resolver query log"),
+        ("/logging/resolver-query/disable", &["post"], "Stop the resolver query log"),
+        ("/logging/resolver-query/reopen", &["post"], "Reopen the resolver query log file"),
+        ("/logging/zone-query", &["get", "put"], "Zone query log: read the end (admin) / settings"),
+        ("/logging/zone-query/status", &["get"], "Zone query log state"),
+        ("/logging/zone-query/enable", &["post"], "Start the zone query log"),
+        ("/logging/zone-query/disable", &["post"], "Stop the zone query log"),
+        ("/logging/zone-query/reopen", &["post"], "Reopen the zone query log file"),
+        ("/blocklists/rules", &["get", "post"], "List / add API-managed block rules"),
         ("/blocklists/rules/{id}", &["put", "delete"], "Edit / delete API-managed block rule"),
         ("/config/check", &["get"], "Read-only configuration preflight (no reload)"),
         ("/config/reload", &["post"], "Hot reload with rollback"),
@@ -2023,6 +2111,11 @@ pub fn zone_metrics(rt: &Runtime) -> String {
         if let Some(cur) = z.snapshot_any() {
             s.push_str(&format!("dns_zone_serial{{zone=\"{}\",role=\"{:?}\"}} {}\n", z.name, z.kind, cur.serial()));
         }
+    }
+    s.push_str("# HELP dns_zone_queries_total Queries answered from a local zone\n# TYPE dns_zone_queries_total counter\n");
+    for z in rt.zones.all() {
+        let n = z.queries.load(std::sync::atomic::Ordering::Relaxed);
+        s.push_str(&format!("dns_zone_queries_total{{zone=\"{}\",views=\"{}\"}} {n}\n", z.name, z.views.join(",")));
     }
     s.push_str("# HELP dns_zone_expired Secondary zone expired (1) or not (0)\n# TYPE dns_zone_expired gauge\n");
     for z in rt.zones.all().iter().filter(|z| z.kind == ZoneKind::Secondary) {

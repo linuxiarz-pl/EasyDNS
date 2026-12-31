@@ -1,0 +1,238 @@
+//! REST API: record data, batches, zone history and the extended statistics.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::io::{Read, Write};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+struct Api {
+    addr: SocketAddr,
+    dir: PathBuf,
+    server: Arc<dns_server::ServerHandle>,
+}
+
+fn http(addr: SocketAddr, method: &str, path: &str, body: Option<Value>, if_match: Option<String>) -> (u16, Value) {
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    let body = body.map(|b| b.to_string()).unwrap_or_default();
+    let cond = if_match.map(|v| format!("If-Match: \"{v}\"\r\n")).unwrap_or_default();
+    write!(
+        s,
+        "{method} /api/v1{path} HTTP/1.0\r\nHost: x\r\nAuthorization: Bearer admin-secret\r\n{cond}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut text = String::new();
+    s.read_to_string(&mut text).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    (head.split_whitespace().nth(1).unwrap().parse().unwrap(), serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+impl Api {
+    async fn start(tag: &str, extra: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("easydns-api-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("z.zone"),
+            "$TTL 60\n@ IN SOA ns hm 1 3600 600 86400 60\n@ IN NS ns\nns IN A 127.0.0.1\nwww IN A 192.0.2.1\nold IN A 192.0.2.2\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("admin.token"), "admin-secret").unwrap();
+        let yaml = format!(
+            "server: {{ listen: [\"127.0.0.1:0\"], data_dir: data }}\napi: {{ listen: \"127.0.0.1:0\", tokens: [ {{ name: admin, role: admin, token: \"file:admin.token\" }} ] }}\nzones: [ {{ name: example.test, type: primary, file: z.zone, serial_strategy: increment{extra} }} ]\n"
+        );
+        let path = dir.join("config.yaml");
+        std::fs::write(&path, yaml).unwrap();
+        let cfg = dns_config::Config::load(&path).unwrap();
+        let auth = dns_api::Auth::from_config(&cfg).unwrap();
+        let server = Arc::new(dns_server::Server::start(cfg.clone(), Some(path), Default::default()).await.unwrap());
+        let st = Arc::new(dns_api::ApiState { server: Arc::clone(&server), auth });
+        let addr = dns_api::serve_api(st, cfg.api.listen, server.shutdown_signal()).await.unwrap();
+        Self { addr, dir, server }
+    }
+
+    async fn call(&self, method: &'static str, path: &str, body: Option<Value>, if_match: Option<u64>) -> (u16, Value) {
+        let (addr, path) = (self.addr, path.to_string());
+        tokio::task::spawn_blocking(move || http(addr, method, &path, body, if_match.map(|v| v.to_string()))).await.unwrap()
+    }
+
+    async fn records(&self) -> Vec<(String, String, String)> {
+        let (s, v) = self.call("GET", "/zones/example.test/records?per_page=1000", None, None).await;
+        assert_eq!(s, 200, "{v}");
+        let f = |r: &Value, k: &str| r[k].as_str().unwrap().to_string();
+        let mut out: Vec<_> = v["items"].as_array().unwrap().iter().map(|r| (f(r, "name"), f(r, "type"), f(r, "data"))).collect();
+        out.sort();
+        out
+    }
+
+    async fn id(&self, name: &str) -> String {
+        let (_, v) = self.call("GET", "/zones/example.test/records?per_page=1000", None, None).await;
+        v["items"].as_array().unwrap().iter().find(|r| r["name"] == name && r["type"] == "A").unwrap()["id"].as_str().unwrap().to_string()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zone_text_from_the_api_cannot_read_server_files() {
+    let a = Api::start("include", "").await;
+    let secret = a.dir.join("secret.txt");
+    std::fs::write(&secret, "leak IN TXT \"top-secret\"\n").unwrap();
+    for directive in ["$INCLUDE", "$include", "  $INCLUDE"] {
+        let text = format!("$TTL 60\n@ IN SOA ns hm 9 3600 600 86400 60\n@ IN NS ns\nns IN A 127.0.0.1\n{directive} {}\n", secret.display());
+        let (s, v) = a.call("PUT", "/zones/example.test", Some(json!({ "zone_file": text })), None).await;
+        assert_eq!(s, 422, "{directive}: {v}");
+        assert!(!v.to_string().contains("top-secret"), "{v}");
+        let (s, v) = a.call("POST", "/zones", Some(json!({ "name": "new.test", "zone_file": text })), None).await;
+        assert_eq!(s, 422, "{directive}: {v}");
+    }
+    assert!(!a.records().await.iter().any(|(n, _, _)| n.starts_with("leak")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relative_names_in_record_data_belong_to_the_zone() {
+    let a = Api::start("relative", "").await;
+    for (name, t, data, want) in [
+        ("@", "MX", "10 mail", "10 mail.example.test."),
+        ("sub", "NS", "ns1.other", "ns1.other.example.test."),
+        ("_sip._tcp", "SRV", "1 2 5060 sip", "1 2 5060 sip.example.test."),
+        ("ptr", "PTR", "host", "host.example.test."),
+        ("alias", "CNAME", "www", "www.example.test."),
+        ("ext", "CNAME", "www.other.test.", "www.other.test."),
+        ("svc", "HTTPS", "1 web alpn=h2", "web.example.test."),
+    ] {
+        let (s, v) = a.call("POST", "/zones/example.test/records", Some(json!({ "name": name, "type": t, "ttl": 60, "data": data })), None).await;
+        assert_eq!(s, 201, "{name} {t}: {v}");
+        assert!(v["records"][0]["data"].as_str().unwrap().contains(want), "{name} {t}: {v}");
+    }
+    // what is in memory is what a restart reads back
+    let before = a.records().await;
+    let text = std::fs::read_to_string(a.dir.join("z.zone")).unwrap();
+    let origin = dns_core::names::parse_name("example.test").unwrap();
+    let mut disk: Vec<_> = dns_core::zonefile::parse_str(&text, &origin, None)
+        .unwrap()
+        .iter()
+        .map(|r| (r.name.to_string(), r.record_type().to_string(), r.data.to_string()))
+        .collect();
+    disk.sort();
+    assert_eq!(before, disk);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_is_one_change_or_none() {
+    let a = Api::start("batch", "").await;
+    let (www, old) = (a.id("www.example.test.").await, a.id("old.example.test.").await);
+    let before = a.records().await;
+    let path = "/zones/example.test/records/batch";
+    // one wrong change refuses all of them, and says which
+    for (bad, code) in [
+        (json!({ "op": "add", "name": "x", "type": "A", "ttl": 60, "data": "nonsense" }), 400),
+        (json!({ "op": "add", "name": "x.other.", "type": "A", "ttl": 60, "data": "192.0.2.9" }), 400),
+        (json!({ "op": "delete", "id": "ffffffffffffffff" }), 404),
+        (json!({ "op": "delete", "id": old }), 404),
+        (json!({ "op": "add", "name": "www", "type": "CNAME", "ttl": 60, "data": "ns" }), 422),
+    ] {
+        let (s, v) = a.call("POST", path, Some(json!({ "changes": [ { "op": "delete", "id": old }, bad ] })), None).await;
+        assert_eq!(s, code, "{bad}: {v}");
+        if code != 422 {
+            assert!(v.to_string().contains("change 2"), "{v}");
+        }
+        assert_eq!(a.records().await, before);
+    }
+    assert_eq!(a.call("POST", path, Some(json!({ "changes": [] })), None).await.0, 400);
+    let good = json!({ "changes": [
+        { "op": "delete", "id": old },
+        { "op": "update", "id": www, "name": "www", "type": "A", "ttl": 90, "data": "192.0.2.7" },
+        { "op": "add", "name": "mail", "type": "A", "ttl": 60, "data": "192.0.2.8" },
+        { "op": "add", "name": "@", "type": "MX", "ttl": 60, "data": "10 mail" } ] });
+    let (s, v) = a.call("POST", path, Some(good.clone()), Some(77)).await;
+    assert_eq!(s, 412, "{v}");
+    let (s, v) = a.call("POST", path, Some(good), Some(1)).await;
+    assert!(s == 200 || s == 201, "{s} {v}");
+    assert_eq!(v["serial"], 2, "one serial for the whole batch: {v}");
+    let now = a.records().await;
+    assert!(now.iter().any(|(n, _, d)| n == "www.example.test." && d == "192.0.2.7"));
+    assert!(!now.iter().any(|(n, _, _)| n == "old.example.test."));
+    assert!(now.iter().any(|(_, t, d)| t == "MX" && d == "10 mail.example.test."));
+}
+
+async fn history_and_restore(tag: &str, extra: &str) {
+    let a = Api::start(tag, extra).await;
+    let (_, z) = a.call("GET", "/zones/example.test", None, None).await;
+    let first = z["serial"].as_u64().unwrap();
+    let original = plain(a.records().await);
+    let ds = "12345 13 2 0F0E0D0C0B0A090807060504030201000F0E0D0C0B0A09080706050403020100";
+    for body in [
+        json!({ "name": "one", "type": "A", "ttl": 60, "data": "192.0.2.51" }),
+        json!({ "name": "child", "type": "NS", "ttl": 60, "data": "ns" }),
+        json!({ "name": "child", "type": "DS", "ttl": 60, "data": ds }),
+    ] {
+        let (s, v) = a.call("POST", "/zones/example.test/records", Some(body), None).await;
+        assert_eq!(s, 201, "{v}");
+    }
+    let with_ds = plain(a.records().await);
+    let id = a.id("www.example.test.").await;
+    let ttl = json!({ "name": "www", "type": "A", "ttl": 999, "data": "192.0.2.1" });
+    assert_eq!(a.call("PUT", &format!("/zones/example.test/records/{id}"), Some(ttl), None).await.0, 200);
+    let (s, h) = a.call("GET", "/zones/example.test/history", None, None).await;
+    assert_eq!(s, 200, "{h}");
+    let items = h["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4, "{h}");
+    assert_eq!(items[3]["added"][0]["data"], "192.0.2.51");
+    assert_eq!(items[1]["added"][0]["type"], "DS", "a DS is the operator's record: {h}");
+    assert_eq!((items[0]["removed"][0]["ttl"].as_u64(), items[0]["added"][0]["ttl"].as_u64()), (Some(60), Some(999)));
+    assert!(items[0]["time_unix"].as_u64().unwrap() > 1_700_000_000);
+    let before_ttl = items[0]["from_serial"].as_u64().unwrap();
+    let latest = items[0]["serial"].as_u64().unwrap();
+    // back over the TTL change only, then back to the beginning
+    let restore = |serial: u64| json!({ "serial": serial });
+    let (s, v) = a.call("POST", "/zones/example.test/restore", Some(restore(before_ttl)), Some(latest + 5)).await;
+    assert_eq!(s, 412, "{v}");
+    let (s, v) = a.call("POST", "/zones/example.test/restore", Some(restore(before_ttl)), None).await;
+    assert!(s == 200 || s == 201, "{s} {v}");
+    assert!(v["serial"].as_u64().unwrap() > latest);
+    assert_eq!(plain(a.records().await), with_ds);
+    let (s, v) = a.call("POST", "/zones/example.test/restore", Some(restore(first)), None).await;
+    assert!(s == 200 || s == 201, "{s} {v}");
+    assert_eq!(plain(a.records().await), original);
+    assert_eq!(a.call("POST", "/zones/example.test/restore", Some(restore(4242)), None).await.0, 404);
+}
+
+fn plain(v: Vec<(String, String, String)>) -> Vec<(String, String, String)> {
+    let generated = ["SOA", "RRSIG", "NSEC", "NSEC3", "NSEC3PARAM", "DNSKEY", "CDS", "CDNSKEY"];
+    v.into_iter().filter(|(_, t, _)| !generated.contains(&t.as_str())).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn history_and_restore_of_a_plain_zone() {
+    history_and_restore("history", "").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn history_and_restore_of_a_signed_zone() {
+    history_and_restore("history-signed", ", dnssec: { }").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn statistics_name_types_transports_and_zones() {
+    let a = Api::start("stats", "").await;
+    let dns = a.server.bound.dns[0];
+    let name = dns_core::names::parse_name("www.example.test").unwrap();
+    for _ in 0..3 {
+        // the first is computed, the others come from the encoded-answer cache
+        dns_core::client::query(dns, &name, dns_core::proto::rr::RecordType::A, &Default::default()).await.unwrap();
+    }
+    let (_, v) = a.call("GET", "/stats", None, None).await;
+    assert_eq!((v["types"]["A"].as_u64(), v["transports"]["udp"].as_u64(), v["responses"]["noerror"].as_u64()), (Some(3), Some(3), Some(3)), "{v}");
+    for k in ["answer_cache", "response_rate_limit", "dnssec", "upstream", "transfers", "notify", "updates"] {
+        assert!(v[k].is_object(), "{k}: {v}");
+    }
+    let (_, z) = a.call("GET", "/zones", None, None).await;
+    assert_eq!(z["items"][0]["queries"], 3, "{z}");
+    a.server.reload().unwrap();
+    let (_, z) = a.call("GET", "/zones", None, None).await;
+    assert_eq!(z["items"][0]["queries"], 3, "kept across a reload: {z}");
+    assert_eq!(a.call("GET", "/query?name=www.example.test&type=NOPE", None, None).await.0, 400);
+    assert_eq!(a.call("GET", "/zones?page=18446744073709551615&per_page=1000", None, None).await.0, 200);
+}

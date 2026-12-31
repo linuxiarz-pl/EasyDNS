@@ -200,7 +200,7 @@ async fn do_transfer(e: &ZoneEntry, primary: SocketAddr, ixfr: bool) -> Result<R
                     let diffs = match &current {
                         Some(old) if dns_core::serial::is_newer(serial, old.serial()) => {
                             let (rm, add) = old.diff(&z);
-                            vec![crate::journal::Diff { from_soa: old.soa().clone(), to_soa: z.soa().clone(), removed: rm, added: add }]
+                            vec![crate::journal::Diff::new(old.soa().clone(), z.soa().clone(), rm, add)]
                         }
                         _ => Vec::new(),
                     };

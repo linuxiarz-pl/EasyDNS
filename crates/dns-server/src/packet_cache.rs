@@ -60,6 +60,7 @@ struct Entry {
     generation: u64,
     rcode: &'static str,
     source: &'static str,
+    zone: Option<Arc<AtomicU64>>,
 }
 
 type Shard = Mutex<LruCache<Box<[u8]>, Arc<Entry>>>;
@@ -73,13 +74,15 @@ pub struct PacketCacheStats {
 }
 
 /// How a response being stored may be reused, and its metric labels.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct StoreMeta {
     pub kind: Kind,
     /// From [`PacketCache::current_generation`], read before the answer was computed.
     pub generation: u64,
     pub rcode: &'static str,
     pub source: &'static str,
+    /// Query counter of the local zone that answered; hits keep counting there.
+    pub zone: Option<Arc<AtomicU64>>,
 }
 
 /// A hit: response bytes ready to send, plus labels for metrics.
@@ -304,6 +307,9 @@ impl PacketCache {
             }
         }
         self.stats.hits.fetch_add(1, Relaxed);
+        if let Some(z) = &entry.zone {
+            z.fetch_add(1, Relaxed);
+        }
         Some(Hit { bytes: out, qtype: shape.qtype, rcode: entry.rcode, source: entry.source,
             qname_end: shape.question_end - 4 })
     }
@@ -311,7 +317,7 @@ impl PacketCache {
     /// Remember the response to `raw`. `meta.generation` must be taken *before* the response
     /// was computed, so a zone change during the computation is never cached as current.
     pub fn store(&self, raw: &[u8], profile: u64, response: &[u8], meta: StoreMeta) {
-        let StoreMeta { kind, generation, rcode, source } = meta;
+        let StoreMeta { kind, generation, rcode, source, zone } = meta;
         if !self.enabled() || response.len() > MAX_RESPONSE || response.len() < 12 {
             return;
         }
@@ -339,6 +345,7 @@ impl PacketCache {
             generation,
             rcode,
             source,
+            zone,
         });
         let key = Self::key(raw, &shape, profile);
         self.shard(&key).put(key, entry);
@@ -396,7 +403,7 @@ mod tests {
         let c = PacketCache::new(1000, Duration::from_secs(30));
         let q = query("www.example.com.", false);
         let g = c.current_generation();
-        c.store(&q, 1, &response(&q, 300), StoreMeta { kind: Kind::Resolved, generation: g, rcode: "NOERROR", source: "recursive" });
+        c.store(&q, 1, &response(&q, 300), StoreMeta { kind: Kind::Resolved, generation: g, rcode: "NOERROR", source: "recursive", zone: None });
         // same question, other ID and 0x20 case
         let mut q2 = query("WwW.ExAmPlE.CoM.", false);
         q2[0] = 0xAB;
@@ -425,7 +432,7 @@ mod tests {
             &q,
             0,
             &response(&q, 300),
-            StoreMeta { kind: Kind::Authoritative, generation: c.current_generation(), rcode: "NOERROR", source: "authoritative" },
+            StoreMeta { kind: Kind::Authoritative, generation: c.current_generation(), rcode: "NOERROR", source: "authoritative", zone: None },
         );
         assert!(c.lookup(&q, 0).is_some());
         c.invalidate();
@@ -437,7 +444,7 @@ mod tests {
             &q,
             0,
             &response(&q, 300),
-            StoreMeta { kind: Kind::Authoritative, generation: g, rcode: "NOERROR", source: "authoritative" },
+            StoreMeta { kind: Kind::Authoritative, generation: g, rcode: "NOERROR", source: "authoritative", zone: None },
         );
         assert!(c.lookup(&q, 0).is_none());
         // TTL 0 is not cached
@@ -445,7 +452,7 @@ mod tests {
             &q,
             0,
             &response(&q, 0),
-            StoreMeta { kind: Kind::Resolved, generation: c.current_generation(), rcode: "NOERROR", source: "recursive" },
+            StoreMeta { kind: Kind::Resolved, generation: c.current_generation(), rcode: "NOERROR", source: "recursive", zone: None },
         );
         assert!(c.lookup(&q, 0).is_none());
         // authoritative TTLs are not changed
@@ -453,7 +460,7 @@ mod tests {
             &q,
             0,
             &response(&q, 300),
-            StoreMeta { kind: Kind::Authoritative, generation: c.current_generation(), rcode: "NOERROR", source: "authoritative" },
+            StoreMeta { kind: Kind::Authoritative, generation: c.current_generation(), rcode: "NOERROR", source: "authoritative", zone: None },
         );
         assert_eq!(Message::from_vec(&c.lookup(&q, 0).unwrap().bytes).unwrap().answers[0].ttl, 300);
     }
@@ -490,7 +497,7 @@ mod tests {
                 &q,
                 0,
                 &response(&q, 300),
-                StoreMeta { kind: Kind::Resolved, generation: c.current_generation(), rcode: "NOERROR", source: "recursive" },
+                StoreMeta { kind: Kind::Resolved, generation: c.current_generation(), rcode: "NOERROR", source: "recursive", zone: None },
             );
         }
         assert!(c.len() <= 256, "{}", c.len());
