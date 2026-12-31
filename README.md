@@ -10,15 +10,16 @@ resolver**, a **Forwarder** and any **Hybrid** combination of them - and comes w
 
 **Separate query logs (0.1.9):** `logging.resolver_query` covers forwarding, recursion and non-zone responses; `logging.zone_query` covers all authoritative-zone responses (also external clients and authoritative cache hits). Routing is always separate even when one logger is disabled. Both streams have independent enable flags, categories and rotation. See [query-logging.md](docs/query-logging.md).
 
-## Project status: 0.1.16
+## Project status: 0.1.17
 
 All DNS roles listed below are implemented. The repository includes unit and loopback
 integration tests for DNS, transfers, DNSSEC and the REST API.
 
-Version **0.1.16** makes zones, the resolver and block lists faster. On one core it answers 555 000 queries/s from
-an own zone (NSD 537 000, Knot DNS 488 000, BIND 289 000) and 524 000 from the resolver cache (Unbound 439 000,
-BIND 270 000), built with PGO. All results, also those where others are ahead, are in
-[docs/performance.md](docs/performance.md#measured-easydns-0116-vs-eight-other-dns-servers).
+Version **0.1.17** uses all cores for UDP at every start; 0.1.16 made zones, the resolver and block lists faster. On one core of a
+server with Debian 13 it answers 295 000 queries/s from an own zone (NSD 282 000, Knot DNS 267 000, PowerDNS 198 000, BIND 146 000) and
+277 000 from the resolver cache (Unbound 241 000, dnsmasq 180 000, BIND 121 000, AdGuard Home 22 000). All results, also those
+where others are ahead, are in
+[docs/performance.md](docs/performance.md#measured-easydns-0117-vs-eight-other-dns-servers-on-a-server-with-debian-13).
 
 Version **0.1.15** adds an automatic change of the DNSSEC algorithm, exceptions from DNSSEC validation
 (negative trust anchors), DNS64, RPZ rules by name server, the real client address for DoH behind a
