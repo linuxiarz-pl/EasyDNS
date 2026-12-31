@@ -345,6 +345,14 @@ impl ZoneEntry {
         self.data.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// [`ZoneEntry::current`] for a short look: the zone cannot be replaced meanwhile.
+    pub fn read(&self) -> Option<impl std::ops::Deref<Target = Option<ZoneRef>> + '_> {
+        if self.expired.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(self.data.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
     /// Snapshot regardless of expiry (for refresh logic and diagnostics).
     pub fn snapshot_any(&self) -> Option<ZoneRef> {
         self.data.read().unwrap_or_else(|e| e.into_inner()).clone()

@@ -626,7 +626,7 @@ impl Zone {
     fn negative_authority(&self, dnssec: bool) -> (Record, Vec<Record>) {
         let soa = self.negative_soa();
         let sigs =
-            if dnssec { self.rrset(&self.origin_lower, RecordType::SOA).map(|s| s.rrsigs.clone()).unwrap_or_default() } else { Vec::new() };
+            if dnssec { self.rrset(&self.origin_lower, RecordType::SOA).map(|s| s.rrsigs.clone()).unwrap_or_default().into_iter().map(|mut r| { r.ttl = r.ttl.min(soa.ttl); r }).collect() } else { Vec::new() };
         (soa, sigs)
     }
 

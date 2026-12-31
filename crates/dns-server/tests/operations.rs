@@ -33,7 +33,7 @@ fn cache_key(h: &dns_server::ServerHandle) -> dns_cache::Key {
 #[tokio::test(flavor = "multi_thread")]
 async fn authoritative_queries_and_packet_cache_use_zone_log_only() {
     let dir = tmpdir("zone-log-split");
-    write(&dir, "zone.db", "$ORIGIN split.example.\n$TTL 60\n@ IN SOA ns.split.example. hostmaster.split.example. 1 3600 600 86400 60\n@ IN NS ns.split.example.\nns IN A 192.0.2.53\nwww IN A 192.0.2.42\n");
+    write(&dir, "zone.db", "$ORIGIN split.example.\n$TTL 60\n@ IN SOA ns.split.example. hostmaster.split.example. 1 3600 600 86400 60\n@ IN NS ns.split.example.\nns IN A 192.0.2.53\nwww IN A 192.0.2.42\nalias IN CNAME www\n");
     let h = start(&dir, r#"
 server: { mode: primary, listen: ["127.0.0.1:0"], data_dir: data }
 api: { enabled: false }
@@ -52,24 +52,27 @@ logging:
 zones: [ { name: split.example, type: primary, file: zone.db } ]
 "#).await;
     let dns = h.bound.dns[0];
-    let a = q(dns, "www.split.example.", RecordType::A).await;
+    let a = q(dns, "alias.split.example.", RecordType::A).await;
     assert_eq!(a.metadata.response_code, ResponseCode::NoError);
     let hits_before = h.shared.packet_cache.stats.hits.load(Ordering::Relaxed);
-    let b = q(dns, "www.split.example.", RecordType::A).await;
+    let b = q(dns, "alias.split.example.", RecordType::A).await;
     assert_eq!(b.metadata.response_code, ResponseCode::NoError);
     assert!(
         h.shared.packet_cache.stats.hits.load(Ordering::Relaxed) > hits_before,
-        "second authoritative answer must come from packet cache"
+        "second answer with a CNAME must come from packet cache"
     );
+    let c = q(dns, "www.split.example.", RecordType::A).await; // copied from the zone, never cached
+    assert_eq!(c.metadata.response_code, ResponseCode::NoError);
     let _ = q(dns, "other.example.", RecordType::A).await;
     h.shared.zone_query_log.reopen().unwrap();
     h.shared.resolver_query_log.reopen().unwrap();
     let zones = std::fs::read_to_string(dir.join("data/zones.jsonl")).unwrap();
     let resolver = std::fs::read_to_string(dir.join("data/resolver.jsonl")).unwrap();
-    assert_eq!(zones.matches("www.split.example.").count(), 2, "{zones}");
+    assert_eq!(zones.matches("alias.split.example.").count(), 2, "{zones}");
+    assert_eq!(zones.matches("www.split.example.").count(), 1, "{zones}");
     assert!(zones.contains("\"source\":\"authoritative\""), "{zones}");
     assert!(zones.contains("\"cached\":true"), "cached authoritative response missing: {zones}");
-    assert!(!resolver.contains("www.split.example."), "zones leaked into resolver log: {resolver}");
+    assert!(!resolver.contains("split.example."), "zones leaked into resolver log: {resolver}");
     assert!(resolver.contains("other.example."), "non-zone reply missing: {resolver}");
     h.shutdown().await;
 }
@@ -79,7 +82,7 @@ zones: [ { name: split.example, type: primary, file: zone.db } ]
 #[tokio::test(flavor = "multi_thread")]
 async fn other_server_zone_changes_do_not_invalidate_packet_cache() {
     let dir_a = tmpdir("cache-scope-a");
-    write(&dir_a, "z.zone", "$TTL 60\n@ IN SOA ns hm 1 3600 600 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\nwww IN A 192.0.2.42\n");
+    write(&dir_a, "z.zone", "$TTL 60\n@ IN SOA ns hm 1 3600 600 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\nwww IN A 192.0.2.42\nalias IN CNAME www\n");
     let cfg = r#"
 server: { mode: primary, listen: ["127.0.0.1:0"], data_dir: data }
 api: { enabled: false }
@@ -87,23 +90,24 @@ metrics: { enabled: false }
 rate_limit: { enabled: false }
 zones: [ { name: scope.example, type: primary, file: z.zone } ]
 "#;
+    let alias = vec!["A 192.0.2.42", "CNAME www.scope.example."];
     let a = start(&dir_a, cfg).await;
     let addr = a.bound.dns[0];
-    assert_eq!(answers(&q(addr, "www.scope.example.", RecordType::A).await), vec!["A 192.0.2.42"]);
+    assert_eq!(answers(&q(addr, "alias.scope.example.", RecordType::A).await), alias);
     assert!(a.shared.packet_cache.len() > 0, "first answer was not cached");
     let hits = || a.shared.packet_cache.stats.hits.load(Ordering::Relaxed);
     let before = hits();
 
     let dir_b = tmpdir("cache-scope-b");
-    write(&dir_b, "z.zone", "$TTL 60\n@ IN SOA ns hm 1 3600 600 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\nwww IN A 192.0.2.77\n");
+    write(&dir_b, "z.zone", "$TTL 60\n@ IN SOA ns hm 1 3600 600 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\nwww IN A 192.0.2.77\nalias IN CNAME www\n");
     let b = start(&dir_b, cfg).await;
-    assert_eq!(answers(&q(addr, "www.scope.example.", RecordType::A).await), vec!["A 192.0.2.42"]);
+    assert_eq!(answers(&q(addr, "alias.scope.example.", RecordType::A).await), alias);
     assert!(hits() > before, "another server's initial zone load flushed our cache");
 
-    write(&dir_b, "z.zone", "$TTL 60\n@ IN SOA ns hm 2 3600 600 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\nwww IN A 192.0.2.78\n");
+    write(&dir_b, "z.zone", "$TTL 60\n@ IN SOA ns hm 2 3600 600 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\nwww IN A 192.0.2.78\nalias IN CNAME www\n");
     b.reload().unwrap();
     let before = hits();
-    assert_eq!(answers(&q(addr, "www.scope.example.", RecordType::A).await), vec!["A 192.0.2.42"]);
+    assert_eq!(answers(&q(addr, "alias.scope.example.", RecordType::A).await), alias);
     assert!(hits() > before, "another server's reload flushed our cache");
 
     b.shutdown().await;

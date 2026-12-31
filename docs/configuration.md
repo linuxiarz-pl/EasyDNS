@@ -222,6 +222,8 @@ gets the client's message ID and question spelling, and TTLs of resolved data ar
 counted down. A hit costs no parsing, no policy evaluation and no zone lookup, and UDP
 hits are answered directly in the receive loop (batched with `sendmmsg` on Linux).
 
+* Most answers from own zones over UDP do not need this cache: since 0.1.16 they are copied from the zone, which costs
+  about the same. It still serves zone answers with a CNAME, a delegation or NSEC proofs, and TCP.
 * The key includes everything that can change the answer: the query (flags, EDNS, DO bit,
   UDP size) and the client's view, recursion permission, block-list exemption,
   client-specific forward rules and transport (UDP/TCP). TSIG-signed queries are never

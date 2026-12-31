@@ -1,11 +1,18 @@
 # Changelog
 
-## [0.1.16] - Faster resolver and block lists
+## [0.1.16] - Faster zones, resolver and block lists
 
 The answers stay the same; the measurements are in [docs/performance.md](docs/performance.md).
 
 ### Changed
 
+- Answers from own zones are copied straight from the zone, also signed answers, answers from wildcards and NXDOMAIN
+  with NSEC3. They no longer pass through the encoded-answer cache, so they need no memory there, and queries for
+  names that do not exist cost as little as others. CNAME, DNAME, delegations and NXDOMAIN with NSEC take the former way.
+  Query logs therefore show `"cached":false` for most zone answers.
+- The zone that answers a name is found by its name and not by comparing it with every zone.
+- Large zones need less memory: names are kept in wire form, and the NSEC3 chain as a sorted list of hashes.
+- The list of the most frequent queries begins to sample at once when a load starts and not second by second.
 - The UDP listener runs a query itself until it has to wait. Answers from the record cache, zones and block
   lists leave together in one system call; before, each needed a task and a system call of its own. On a full core
   they no longer wait behind the answers from the encoded-answer cache.
@@ -17,6 +24,16 @@ The answers stay the same; the measurements are in [docs/performance.md](docs/pe
 - Counting a query for the metrics and looking it up in the encoded-answer cache cost less.
 - A UDP answer from an upstream or name server that is larger than the size EasyDNS offered (at least 4096 bytes)
   is asked for again over TCP.
+
+### Fixed
+
+- The signature of the SOA record in a negative answer had the TTL of the zone's SOA and not that of the SOA
+  in the answer (RFC 4034 section 3).
+
+### Upgrading
+
+No change of the configuration is needed. If `logging.zone_query.include` treats `allowed` and `cached` differently, note
+that repeated queries to a zone now count as `allowed`; see [docs/query-logging.md](docs/query-logging.md).
 
 ## [0.1.15] - DNSSEC and TSIG keys in the API, DNS64, DNSSEC exceptions
 

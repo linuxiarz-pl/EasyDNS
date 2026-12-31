@@ -25,7 +25,7 @@ const PER_SECOND: u32 = 4000;
 /// Minutes covered at most.
 pub const MINUTES: u64 = SLOT_SECS * SLOTS as u64 / 60;
 
-type Counts<K> = HashMap<K, u64>;
+type Counts<K> = HashMap<K, u64, foldhash::fast::RandomState>;
 
 fn count<K: Hash + Eq + Clone>(m: &mut Counts<K>, key: &K, n: u64) {
     if let Some(c) = m.get_mut(key) {
@@ -120,14 +120,17 @@ impl Top {
         let secs = self.started.elapsed().as_secs();
         if s.second != secs {
             let last = if s.second + 1 == secs { s.in_second } else { 0 };
-            if last > PER_SECOND && every < 1 << 16 {
-                self.every.store(every * 2, Relaxed);
-            } else if last < PER_SECOND / 4 && every > 1 {
+            if last < PER_SECOND / 4 && every > 1 {
                 self.every.store(every / 2, Relaxed);
             }
             (s.second, s.in_second) = (secs, 0);
         }
         s.in_second += 1;
+        if s.in_second > PER_SECOND && every < 1 << 16 {
+            // at once, so that a sudden load does not pay for a full count for seconds
+            self.every.store(every * 2, Relaxed);
+            s.in_second = PER_SECOND / 2;
+        }
         let number = secs / SLOT_SECS;
         if s.slots.back().is_none_or(|b| b.number < number) {
             s.slots.push_back(Slot { number, ..Default::default() });
@@ -237,7 +240,7 @@ mod tests {
 
     #[test]
     fn a_full_list_of_equal_counts_makes_room() {
-        let mut m = Counts::new();
+        let mut m = Counts::default();
         for i in 0..10_000 {
             count(&mut m, &i, 1);
             assert!(m.len() <= 2 * KEEP);

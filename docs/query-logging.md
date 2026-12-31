@@ -19,6 +19,8 @@ format and file path; both can be disabled. The zone logger is **off by
 default** and allocates no queues or threads until enabled. Its default
 selected categories are `allowed`, `cached` and `errors`, so
 `easydns logging zone-query enable` creates records with no extra setup.
+Since 0.1.16 most answers over UDP are copied from the zone and count as `allowed` each time; only
+zone answers with a CNAME, a delegation or NSEC proofs, and those over TCP, can be `cached`.
 
 ```yaml
 logging:

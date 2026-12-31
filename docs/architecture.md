@@ -30,8 +30,15 @@ which returns zero, one or many encoded messages (zone transfers). The handler t
 `Runtime` and swaps the pointer, so in-flight queries finish on the configuration they
 started with and a failed reload leaves the old one active (rollback).
 
-Fast path: before parsing, `handler::handle_with` (and, for UDP, `udp_fast_path` inside
-the receive loop) looks the raw query up in the **encoded-answer cache**
+Own zones over UDP: `udp_fast_path` reads the question from the wire inside the receive loop,
+finds the zone by name and lets `Zone::answer_wire` copy the records, signatures and NSEC3
+proofs from the packed zone into the response, with name compression. This costs about as
+much as a look-up in a cache, so it comes first and these answers are not cached. CNAME, DNAME,
+delegations and denial with NSEC are left to `Zone::lookup`, which stays the reference:
+`fast_path_matches_full_path` compares both ways for signed and unsigned zones.
+
+Encoded-answer cache: before parsing, `handler::handle_with` (and, for UDP, `udp_fast_path`)
+looks the raw query up in the **encoded-answer cache**
 (`packet_cache.rs`), keyed by the query bytes and the client profile. A hit is the
 stored response with the ID, question case and TTLs patched - no parsing, policy,
 lookup or encoding. Misses take the full path; their responses are stored if cacheable.

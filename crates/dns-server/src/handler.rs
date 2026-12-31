@@ -191,11 +191,12 @@ fn count_top(shared: &Shared, rt: &Runtime, raw: &[u8], qname_end: usize, client
     }
 }
 
-fn cache_hit(shared: &Shared, rt: &Runtime, raw: &[u8], profile: u64, transport: Transport, client: SocketAddr, start: Instant) -> Option<Vec<u8>> {
+fn cache_hit(shared: &Shared, rt: &Runtime, raw: &[u8], profile: u64, transport: Transport, client: SocketAddr, start: Instant) -> Option<(Vec<u8>, Instant)> {
     let hit = shared.packet_cache.lookup_at(raw, profile, start)?;
     let qtype: &'static str = RecordType::from(hit.qtype).into();
+    let end = Instant::now();
     shared.metrics.query(transport.as_str(), qtype);
-    shared.metrics.response(hit.rcode, hit.source, start.elapsed());
+    shared.metrics.response(hit.rcode, hit.source, end.saturating_duration_since(start));
     count_top(shared, rt, raw, hit.qname_end, client, hit.rcode, hit.source);
     // A cached NXDOMAIN produced by a blocklist is still a blocked DNS request,
     // not an ordinary cache hit; preserve its policy decision for category logging.
@@ -215,46 +216,64 @@ fn cache_hit(shared: &Shared, rt: &Runtime, raw: &[u8], profile: u64, transport:
                 hit.rcode, log_source, transport.as_str(), start.elapsed().as_micros() as u64, true);
         }
     }
-    Some(hit.bytes)
+    Some((hit.bytes, end))
 }
 
-/// UDP fast path, run inline in the receive loop: rate limit + packet cache, no task,
-/// no parsing. Anything else goes to [`handle_with`].
-pub fn udp_fast_path(shared: &Shared, raw: &[u8], client: SocketAddr) -> FastPath {
-    let rt = shared.rt();
-    if !shared.packet_cache.enabled() && !rt.cfg.server.authoritative_fast_path {
+/// Count and log an answer of [`crate::fastpath`]; returns the time.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn zone_answered(shared: &Shared, rt: &Runtime, raw: &[u8], p: &crate::fastpath::Parsed, transport: Transport, client: SocketAddr, rcode: &'static str, start: Instant) -> Instant {
+    let end = Instant::now();
+    let source = Source::Authoritative.as_str();
+    let qtype: &'static str = p.qtype.into();
+    shared.metrics.query(transport.as_str(), qtype);
+    shared.metrics.response(rcode, source, end.saturating_duration_since(start));
+    count_top(shared, rt, raw, p.qname_end, client, rcode, source);
+    let log = shared.authoritative_log();
+    if log.should_record_authoritative() {
+        log.record_selected_wire(client.ip(), &raw[12..p.qname_end], qtype, rcode, source,
+            transport.as_str(), start.elapsed().as_micros() as u64, false);
+    }
+    end
+}
+
+/// UDP fast path, run inline in the receive loop: rate limit, local zones and packet cache,
+/// no task. Anything else goes to [`handle_with`]. `clock` is the time the packet's turn came
+/// and moves on to the end of an answer: reading it once per packet is enough.
+pub fn udp_fast_path(shared: &Shared, rt: &Runtime, raw: &[u8], client: SocketAddr, clock: &mut Instant) -> FastPath {
+    let use_pc = shared.packet_cache.enabled();
+    if !use_pc && !rt.cfg.server.authoritative_fast_path {
         return FastPath::Miss(None);
     }
     let decision = rt.ratelimit.check(client.ip());
     if decision == RateDecision::Allow {
-        let start = Instant::now();
-        let profile = rt.client_profile(client.ip(), false);
-        if shared.packet_cache.enabled()
-            && let Some(b) = cache_hit(shared, &rt, raw, profile, Transport::Udp, client, start)
+        let start = *clock;
+        // Local zones need no I/O: answer right here, without a task, and send in the receive
+        // loop's batch.
+        let own = if rt.zones.all().is_empty() { None } else { crate::fastpath::parse(raw) };
+        let limit = own.as_ref().and_then(|p| p.edns).map_or(512, |(payload, _)| payload.max(512)).min(rt.cfg.server.max_udp_payload.max(512)) as usize;
+        let ip = dns_policy::canonical_ip(client.ip());
+        if let Some(p) = &own
+            && let Some((bytes, rcode, _)) = crate::fastpath::answer_ready(rt, raw, p, ip, Some(limit))
         {
+            *clock = zone_answered(shared, rt, raw, p, Transport::Udp, client, rcode, start);
+            return FastPath::Hit(bytes);
+        }
+        let profile = if use_pc { rt.client_profile(client.ip(), false) } else { 0 };
+        if use_pc && let Some((b, end)) = cache_hit(shared, rt, raw, profile, Transport::Udp, client, start) {
+            *clock = end;
             return FastPath::Hit(b);
         }
-        // Authoritative answers need no I/O: build them right here, without a task, and
-        // send them in the receive loop's batch.
-        if let Some(p) = crate::fastpath::parse(raw) {
+        if let Some(p) = &own {
             let generation = shared.packet_cache.current_generation();
-            let limit = p.edns.map_or(512, |(payload, _)| payload.max(512)).min(rt.cfg.server.max_udp_payload.max(512)) as usize;
-            if let Some((bytes, rcode, zone_queries)) = crate::fastpath::answer(&rt, raw, &p, dns_policy::canonical_ip(client.ip()), Some(limit)) {
-                let qtype: &'static str = p.qtype.into();
-                shared.metrics.query(Transport::Udp.as_str(), qtype);
-                shared.metrics.response(rcode, Source::Authoritative.as_str(), start.elapsed());
-                count_top(shared, &rt, raw, p.qname_end, client, rcode, Source::Authoritative.as_str());
-                let zone_log = shared.authoritative_log();
-                if zone_log.should_record_authoritative() {
-                    zone_log.record_selected_wire(client.ip(), &raw[12..p.qname_end], qtype, rcode,
-                        Source::Authoritative.as_str(), "udp", start.elapsed().as_micros() as u64, false);
-                }
+            if let Some((bytes, rcode, zone_queries)) = crate::fastpath::answer(rt, raw, p, ip, Some(limit)) {
+                *clock = zone_answered(shared, rt, raw, p, Transport::Udp, client, rcode, start);
                 let meta = crate::packet_cache::StoreMeta {
                     kind: crate::packet_cache::Kind::Authoritative,
                     generation,
                     rcode,
                     source: Source::Authoritative.as_str(),
-                    zone: Some(zone_queries),
+                    zone: Some(Arc::clone(zone_queries)),
                 };
                 shared.packet_cache.store(raw, profile, &bytes, meta);
                 return FastPath::Hit(bytes);
@@ -265,8 +284,7 @@ pub fn udp_fast_path(shared: &Shared, raw: &[u8], client: SocketAddr) -> FastPat
 }
 
 /// Response rate limiting of an encoded UDP reply: the reply, a truncated copy, or nothing.
-pub fn rrl_filter(shared: &Shared, client: SocketAddr, reply: Vec<u8>) -> Option<Vec<u8>> {
-    let rt = shared.rt();
+pub fn rrl_filter(rt: &Runtime, client: SocketAddr, reply: Vec<u8>) -> Option<Vec<u8>> {
     if !rt.rrl.enabled() {
         return Some(reply);
     }
@@ -300,7 +318,7 @@ pub async fn handle_with(shared: &Shared, raw: &[u8], client: SocketAddr, transp
         if rl.is_none() {
             let decision = if transport == Transport::Udp { rt.ratelimit.check(client.ip()) } else { RateDecision::Allow };
             if decision == RateDecision::Allow {
-                if let Some(b) = cache_hit(shared, &rt, raw, profile, transport, client, start) {
+                if let Some((b, _)) = cache_hit(shared, &rt, raw, profile, transport, client, start) {
                     return Reply::One(b);
                 }
             }
@@ -348,16 +366,8 @@ async fn handle_inner(
             client_max.min(rt.cfg.server.max_udp_payload.max(512)) as usize
         });
         if let Some((bytes, rcode, zone_queries)) = crate::fastpath::answer(&rt, raw, &p, ip, limit) {
-            let _ = slot.zone.set(zone_queries);
-            let qtype: &'static str = p.qtype.into();
-            shared.metrics.query(transport.as_str(), qtype);
-            shared.metrics.response(rcode, Source::Authoritative.as_str(), start.elapsed());
-            count_top(shared, &rt, raw, p.qname_end, client, rcode, Source::Authoritative.as_str());
-            let zone_log = shared.authoritative_log();
-            if zone_log.should_record_authoritative() {
-                zone_log.record_selected_wire(client.ip(), &raw[12..p.qname_end], qtype, rcode,
-                    Source::Authoritative.as_str(), transport.as_str(), start.elapsed().as_micros() as u64, false);
-            }
+            let _ = slot.zone.set(Arc::clone(zone_queries));
+            zone_answered(shared, &rt, raw, &p, transport, client, rcode, start);
             let _ = slot.info.set((Source::Authoritative, rcode));
             return Reply::One(bytes);
         }

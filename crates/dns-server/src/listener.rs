@@ -3,14 +3,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Semaphore, watch};
 
 use crate::handler::{Reply, Transport, handle};
-use crate::runtime::Shared;
+use crate::runtime::{Runtime, Shared};
 
 /// Max TCP queries pipelined on one connection before it is closed.
 const MAX_QUERIES_PER_CONN: usize = 10_000;
@@ -110,7 +110,7 @@ pub async fn serve_udp(shared: Arc<Shared>, sock: Arc<UdpSocket>, inflight: Arc<
 }
 
 /// Hand one received packet to the fast path or a task. Returns a cached answer to send.
-fn dispatch(shared: &Arc<Shared>, sock: &Arc<UdpSocket>, inflight: &Arc<Semaphore>, pkt: &[u8], peer: SocketAddr) -> Option<Vec<u8>> {
+fn dispatch(shared: &Arc<Shared>, sock: &Arc<UdpSocket>, rt: &Runtime, inflight: &Arc<Semaphore>, pkt: &[u8], peer: SocketAddr, clock: &mut Instant) -> Option<Vec<u8>> {
     if pkt.len() < 12 {
         return None;
     }
@@ -121,13 +121,13 @@ fn dispatch(shared: &Arc<Shared>, sock: &Arc<UdpSocket>, inflight: &Arc<Semaphor
     };
     let pkt = cookie.as_ref().map_or(pkt, |c| c.raw.as_slice());
     // response rate limiting is for clients whose address may be forged
-    let finish = move |shared: &Shared, cookie: &Option<crate::cookies::Request>, b: Vec<u8>| match cookie {
+    let finish = move |rt: &Runtime, cookie: &Option<crate::cookies::Request>, b: Vec<u8>| match cookie {
         Some(c) if c.valid => c.finish(b),
-        Some(c) => crate::handler::rrl_filter(shared, peer, b).and_then(|b| c.finish(b)),
-        None => crate::handler::rrl_filter(shared, peer, b),
+        Some(c) => crate::handler::rrl_filter(rt, peer, b).and_then(|b| c.finish(b)),
+        None => crate::handler::rrl_filter(rt, peer, b),
     };
-    let pre = match crate::handler::udp_fast_path(shared, pkt, peer) {
-        crate::handler::FastPath::Hit(b) => return finish(shared, &cookie, b),
+    let pre = match crate::handler::udp_fast_path(shared, rt, pkt, peer, clock) {
+        crate::handler::FastPath::Hit(b) => return finish(rt, &cookie, b),
         crate::handler::FastPath::Miss(d) => d,
     };
     let Ok(permit) = Arc::clone(inflight).try_acquire_owned() else {
@@ -140,7 +140,7 @@ fn dispatch(shared: &Arc<Shared>, sock: &Arc<UdpSocket>, inflight: &Arc<Semaphor
     let sh = Arc::clone(shared);
     let mut answer = Box::pin(async move {
         match crate::handler::handle_with(&sh, &pkt, peer, Transport::Udp, pre).await {
-            Reply::One(b) => finish(&sh, &cookie, b),
+            Reply::One(b) => finish(&sh.rt(), &cookie, b),
             _ => None,
         }
     });
@@ -149,8 +149,10 @@ fn dispatch(shared: &Arc<Shared>, sock: &Arc<UdpSocket>, inflight: &Arc<Semaphor
     // The waker is of no use, because a task polls the handler again from the start of its wait.
     // Zone changes and transfers stay in a task: they may write to disk.
     if plain_query && let Poll::Ready(b) = answer.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        *clock = Instant::now();
         return b;
     }
+    *clock = Instant::now();
     let shared = Arc::clone(shared);
     let sock = Arc::clone(sock);
     shared.metrics.inflight.fetch_add(1, Ordering::Relaxed);
@@ -171,6 +173,7 @@ mod batch {
     use std::os::fd::AsRawFd;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
+    use std::time::Instant;
 
     use nix::sys::socket::{MsgFlags, MultiHeaders, SockaddrStorage, recvmmsg, sendmmsg};
     use tokio::io::Interest;
@@ -230,9 +233,11 @@ mod batch {
                     continue;
                 }
             };
+            let mut clock = Instant::now();
+            let rt = shared.rt();
             for (i, (n, peer)) in got.into_iter().enumerate() {
                 let Some(peer) = peer else { continue };
-                if let Some(reply) = super::dispatch(&shared, &sock, &inflight, &bufs[i][..n], peer) {
+                if let Some(reply) = super::dispatch(&shared, &sock, &rt, &inflight, &bufs[i][..n], peer, &mut clock) {
                     out.push((reply, peer));
                 }
             }
@@ -273,7 +278,7 @@ async fn serve_udp_simple(shared: Arc<Shared>, sock: Arc<UdpSocket>, inflight: A
             _ = shutdown.changed() => break,
         };
         // fast path: repeated queries are answered inline from the packet cache
-        if let Some(reply) = dispatch(&shared, &sock, &inflight, &buf[..n], peer) {
+        if let Some(reply) = dispatch(&shared, &sock, &shared.rt(), &inflight, &buf[..n], peer, &mut Instant::now()) {
             let _ = sock.send_to(&reply, peer).await;
         }
     }

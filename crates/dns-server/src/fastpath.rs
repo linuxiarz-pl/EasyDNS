@@ -9,15 +9,16 @@
 //! files ...) falls back to the full path, which remains the reference: a
 //! differential test checks that both produce the same message.
 use std::net::IpAddr;
+use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use dns_authoritative::zone::Lookup;
+use dns_authoritative::store::ZoneEntry;
+use dns_authoritative::zone::{Lookup, ZoneRef};
 use dns_core::names::Suffixes;
 use dns_core::proto::op::{Query, ResponseCode};
 use dns_core::proto::rr::{DNSClass, Name, Record, RecordType};
 use dns_core::proto::serialize::binary::{BinDecodable, BinEncodable, BinEncoder};
-
 
 use crate::runtime::Runtime;
 
@@ -86,40 +87,72 @@ pub fn parse(raw: &[u8]) -> Option<Parsed> {
     Some(Parsed { id: u16::from_be_bytes([raw[0], raw[1]]), rd: f1 & 0x01 != 0, cd: f2 & 0x10 != 0, name, qname_end, qtype, edns })
 }
 
-/// Answer `p` from a local zone, or `None` to use the full path. Returns the response,
-/// its RCODE name (for metrics and the packet cache) and the zone's query counter.
-pub fn answer(rt: &Runtime, raw: &[u8], p: &Parsed, client: IpAddr, udp_limit: Option<usize>) -> Option<(Vec<u8>, &'static str, Arc<AtomicU64>)> {
+/// An answer: the response, its RCODE name (for metrics and the packet cache) and the zone's
+/// query counter.
+pub type Answered<'a> = (Vec<u8>, &'static str, &'a Arc<AtomicU64>);
+
+/// The zone that answers a query, and what the answer depends on besides the zone.
+struct Own<'a, Z> {
+    entry: &'a ZoneEntry,
+    zone: Z,
+    dnssec_ok: bool,
+    ra: bool,
+}
+
+fn own<'a>(rt: &'a Runtime, p: &Parsed, client: IpAddr) -> Option<Own<'a, impl Deref<Target = Option<ZoneRef>> + 'a>> {
     if !rt.cfg.server.authoritative_fast_path || (rt.hosts.enabled() && rt.recursion_acl.contains(client)) {
         return None;
     }
     let view = rt.views.classify(client);
     let entry = rt.zones.find_for_wire(&p.name, p.qtype, view)?;
-    let zone = entry.current()?;
-    let dnssec_ok = p.edns.is_some_and(|(_, d)| d);
+    let zone = entry.read()?;
     if p.qtype == RecordType::AAAA && rt.dns64.index(client).is_some() {
         return None; // may have to be made from the A records
     }
-    let may_resolve = rt.router.may_resolve(view, rt.recursion_acl.contains(client));
-    let done = |bytes: Vec<u8>, nx: bool| {
-        if udp_limit.is_some_and(|l| bytes.len() > l) {
+    let ra = rt.router.may_resolve(view, rt.recursion_acl.contains(client));
+    Some(Own { entry, zone, dnssec_ok: p.edns.is_some_and(|(_, d)| d), ra })
+}
+
+impl<'a, Z: Deref<Target = Option<ZoneRef>>> Own<'a, Z> {
+    fn done(&self, bytes: Vec<u8>, nx: bool, limit: Option<usize>) -> Option<Answered<'a>> {
+        if limit.is_some_and(|l| bytes.len() > l) {
             return None; // the full path truncates
         }
-        entry.queries.fetch_add(1, Ordering::Relaxed);
-        Some((bytes, if nx { "NXDOMAIN" } else { "NOERROR" }, Arc::clone(&entry.queries)))
-    };
-    let mut buf = Vec::with_capacity(512);
-    header(&mut buf, p, may_resolve);
-    buf.extend_from_slice(&raw[12..p.qname_end + 4]);
-    if let Some(s) = zone.answer_wire(&p.name, p.qtype, dnssec_ok, &mut buf) {
+        self.entry.queries.fetch_add(1, Ordering::Relaxed);
+        Some((bytes, if nx { "NXDOMAIN" } else { "NOERROR" }, &self.entry.queries))
+    }
+
+    fn wire(&self, raw: &[u8], p: &Parsed, limit: Option<usize>) -> Option<Answered<'a>> {
+        let mut buf = Vec::with_capacity(512);
+        header(&mut buf, p, self.ra);
+        buf.extend_from_slice(&raw[12..p.qname_end + 4]);
+        let s = self.zone.as_ref()?.answer_wire(&p.name, p.qtype, self.dnssec_ok, &mut buf)?;
         buf[3] |= if s.nxdomain { u16::from(ResponseCode::NXDomain) as u8 } else { 0 };
-        for (at, n) in [(4, 1), (6, s.answers), (8, s.authority), (10, s.additional + u16::from(p.edns.is_some()))] {
+        for (at, n) in [(4, 1u16), (6, s.answers), (8, s.authority), (10, s.additional + u16::from(p.edns.is_some()))] {
             buf[at..at + 2].copy_from_slice(&n.to_be_bytes());
         }
         opt(&mut buf, p);
-        return done(buf, s.nxdomain);
+        self.done(buf, s.nxdomain, limit)
+    }
+}
+
+/// Answer `p` when a local zone has the answer ready to copy. This costs about as much as a
+/// look-up in the packet cache, so it is tried first and its answers are not cached.
+pub fn answer_ready<'a>(rt: &'a Runtime, raw: &[u8], p: &Parsed, client: IpAddr, limit: Option<usize>) -> Option<Answered<'a>> {
+    if rt.zones.all().is_empty() {
+        return None;
+    }
+    own(rt, p, client)?.wire(raw, p, limit)
+}
+
+/// Answer `p` from a local zone, or `None` to use the full path.
+pub fn answer<'a>(rt: &'a Runtime, raw: &[u8], p: &Parsed, client: IpAddr, limit: Option<usize>) -> Option<Answered<'a>> {
+    let own = own(rt, p, client)?;
+    if let Some(a) = own.wire(raw, p, limit) {
+        return Some(a);
     }
     let qname = Name::from_bytes(&raw[12..p.qname_end]).ok()?;
-    let (rcode, answers, authority, additional) = match zone.lookup(&qname, p.qtype, dnssec_ok) {
+    let (rcode, answers, authority, additional) = match own.zone.as_ref()?.lookup(&qname, p.qtype, own.dnssec_ok) {
         Lookup::Answer { answers, additional, authority, .. } => (ResponseCode::NoError, answers, authority, additional),
         Lookup::NoData { soa, proof } => {
             let mut a = vec![soa];
@@ -133,8 +166,8 @@ pub fn answer(rt: &Runtime, raw: &[u8], p: &Parsed, client: IpAddr, udp_limit: O
         }
         Lookup::CnameOut { .. } | Lookup::Referral { .. } | Lookup::YxDomain { .. } => return None,
     };
-    let bytes = encode(p, qname, rcode, may_resolve, &answers, &authority, &additional)?;
-    done(bytes, rcode == ResponseCode::NXDomain)
+    let bytes = encode(p, qname, rcode, own.ra, &answers, &authority, &additional)?;
+    own.done(bytes, rcode == ResponseCode::NXDomain, limit)
 }
 
 /// ID and flags: QR, OPCODE 0, AA, RD copied; RA; CD copied; RCODE 0. Counts are 0.

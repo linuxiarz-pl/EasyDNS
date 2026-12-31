@@ -100,7 +100,7 @@ async fn answer_cache_is_invalidated_and_transport_aware() {
     use dns_core::proto::rr::rdata::A;
     use dns_core::proto::rr::{RData, Record};
     let dir = tmpdir("answer-cache");
-    let mut zone = String::from("$TTL 60\n@ SOA ns hostmaster 1 60 60 600 60\n@ NS ns\nns A 192.0.2.1\nwww A 192.0.2.80\n");
+    let mut zone = String::from("$TTL 60\n@ SOA ns hostmaster 1 60 60 600 60\n@ NS ns\nns A 192.0.2.1\nwww A 192.0.2.80\nalias CNAME www\n");
     for i in 0..60 {
         zone.push_str(&format!("big TXT \"padding-record-number-{i:03}-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\n"));
     }
@@ -115,12 +115,12 @@ zones: [ { name: example.net, type: primary, file: z.zone, update_acl: ["127.0.0
     let s = h.bound.dns[0];
     let hits = || h.shared.packet_cache.stats.hits.load(Ordering::Relaxed);
 
-    // second identical query is a cache hit, also with different letter case
-    assert_eq!(answers(&q(s, "www.example.net.", RecordType::A).await), vec!["A 192.0.2.80"]);
+    // second identical query (with a CNAME: other zone answers are not cached) is a cache hit, also with different letter case
+    assert_eq!(answers(&q(s, "alias.example.net.", RecordType::A).await), ["A 192.0.2.80", "CNAME www.example.net."]);
     let before = hits();
-    let m = q(s, "WWW.Example.NET.", RecordType::A).await;
-    assert_eq!(answers(&m), vec!["A 192.0.2.80"]);
-    assert_eq!(m.queries[0].name.to_ascii(), "WWW.Example.NET.", "0x20 case must be echoed");
+    let m = q(s, "ALIAS.Example.NET.", RecordType::A).await;
+    assert_eq!(answers(&m), ["A 192.0.2.80", "CNAME www.Example.NET."]);
+    assert_eq!(m.queries[0].name.to_ascii(), "ALIAS.Example.NET.", "0x20 case must be echoed");
     assert!(hits() > before, "expected a cache hit");
 
     // a dynamic update is visible immediately (no stale cached answer)
@@ -130,7 +130,7 @@ zones: [ { name: example.net, type: primary, file: z.zone, update_acl: ["127.0.0
     let add = Record::from_rdata(n("www.example.net."), 60, RData::A(A::new(192, 0, 2, 99)));
     let m = dns_authoritative::update::build_update(&zone_name, vec![], vec![del, add]);
     assert_eq!(exchange(s, m, &QueryOptions::default()).await.unwrap().message.metadata.response_code, ResponseCode::NoError);
-    assert_eq!(answers(&q(s, "www.example.net.", RecordType::A).await), vec!["A 192.0.2.99"]);
+    assert_eq!(answers(&q(s, "alias.example.net.", RecordType::A).await), ["A 192.0.2.99", "CNAME www.example.net."]);
 
     // UDP answer is truncated, TCP answer is complete - never mixed up by the cache
     for _ in 0..2 {
@@ -146,7 +146,7 @@ zones: [ { name: example.net, type: primary, file: z.zone, update_acl: ["127.0.0
     assert!(before_entries > 0);
     h.reload().unwrap();
     let before = hits();
-    q(s, "www.example.net.", RecordType::A).await;
+    q(s, "alias.example.net.", RecordType::A).await;
     assert_eq!(hits(), before, "no hit right after a reload");
     h.shutdown().await;
 }

@@ -24,21 +24,24 @@ pub struct Sections {
 /// Writes names with compression (RFC 1035 section 4.1.4).
 struct Writer<'a> {
     out: &'a mut Vec<u8>,
-    /// Where labels start that later names may point to.
-    labels: [u16; 32],
+    /// Where labels start that later names may point to, and the length of the name from there.
+    labels: [(u16, u8); 32],
     known: usize,
 }
 
 impl Writer<'_> {
-    fn remember(&mut self, at: usize) {
+    fn remember(&mut self, at: usize, len: usize) {
         if at < 0x4000 && self.known < self.labels.len() {
-            self.labels[self.known] = at as u16;
+            self.labels[self.known] = (at as u16, len as u8);
             self.known += 1;
         }
     }
 
     /// Is the name at `at` in the message equal to `name` (uncompressed, with the root)?
     fn same(&self, mut at: usize, mut name: &[u8]) -> bool {
+        if self.out.get(at..at + name.len()) == Some(name) {
+            return true;
+        }
         loop {
             let Some(&l) = self.out.get(at) else { return false };
             if l & 0xC0 == 0xC0 {
@@ -66,11 +69,12 @@ impl Writer<'_> {
     /// Write an uncompressed name that ends with the root label.
     fn name(&mut self, mut name: &[u8]) {
         while let Some(&l) = name.first().filter(|l| **l != 0) {
-            if let Some(&p) = self.labels[..self.known].iter().find(|p| self.same(usize::from(**p), name)) {
+            let len = name.len() as u8; // a name has at most 255 bytes
+            if let Some(&(p, _)) = self.labels[..self.known].iter().find(|(p, l)| *l == len && self.same(usize::from(*p), name)) {
                 self.out.extend_from_slice(&(0xC000 | p).to_be_bytes());
                 return;
             }
-            self.remember(self.out.len());
+            self.remember(self.out.len(), name.len());
             let n = usize::from(l) + 1;
             self.out.extend_from_slice(&name[..n]);
             name = &name[n..];
@@ -104,13 +108,17 @@ impl Writer<'_> {
     }
 
     /// Write the records of a packed buffer; returns how many.
-    fn records(&mut self, owner: Owner, rtype: RecordType, buf: &[u8], max_ttl: u32) -> u16 {
+    fn records(&mut self, mut owner: Owner, rtype: RecordType, buf: &[u8], max_ttl: u32) -> u16 {
         let mut n = 0;
         for (ttl, rd) in entries(buf) {
             match owner {
                 Owner::At(p) => self.out.extend_from_slice(&(0xC000 | p).to_be_bytes()),
                 Owner::Name(name) => self.name(name),
                 Owner::Hash(label, zone) => {
+                    let at = self.out.len();
+                    if at < 0x4000 {
+                        owner = Owner::At(at as u16); // the next record points here
+                    }
                     self.out.push(label.len() as u8);
                     self.out.extend_from_slice(label);
                     self.out.extend_from_slice(&(0xC000 | zone).to_be_bytes());
@@ -172,9 +180,9 @@ impl Zone {
             }
         }
         let at = |i: usize| (QNAME + q.start(i)) as u16;
-        let mut w = Writer { out, labels: [0; 32], known: 0 };
+        let mut w = Writer { out, labels: [(0, 0); 32], known: 0 };
         for i in 0..q.labels() {
-            w.remember(usize::from(at(i)));
+            w.remember(usize::from(at(i)), q.suffix(i).len() + 1);
         }
         let mut s = Sections::default();
         let proofs = dnssec && self.is_signed();
@@ -246,12 +254,15 @@ impl Zone {
                 let origin = self.origin_wire.full();
                 key[33..33 + origin.len()].copy_from_slice(origin);
                 let set = self.nodes.get_wire(&key[..33 + origin.len()])?.rrsets.get(&RecordType::NSEC3)?;
-                s.authority += w.records(Owner::Hash(&label, zone), RecordType::NSEC3, &set.data, u32::MAX);
-                s.authority += w.records(Owner::Hash(&label, zone), RecordType::RRSIG, &set.sigs, u32::MAX);
+                let at = w.out.len();
+                let owner = Owner::Hash(&label, zone);
+                s.authority += w.records(owner, RecordType::NSEC3, &set.data, u32::MAX);
+                let owner = if at < 0x4000 { Owner::At(at as u16) } else { owner };
+                s.authority += w.records(owner, RecordType::RRSIG, &set.sigs, u32::MAX);
             }
         }
         if dnssec {
-            s.authority += w.records(Owner::At(zone), RecordType::RRSIG, &soa.sigs, u32::MAX);
+            s.authority += w.records(Owner::At(zone), RecordType::RRSIG, &soa.sigs, minimum); // the TTL of the SOA (RFC 4034 section 3)
         }
         Some(s)
     }
