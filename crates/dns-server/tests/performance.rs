@@ -89,6 +89,12 @@ zones: [ { name: example.test, type: primary, file: z.zone } ]
     for t in qs {
         assert_eq!(answers(&t.await.unwrap()), vec!["A 192.0.2.80"]);
     }
+    // one thread per socket, so that two of them never share a core while others are idle
+    #[cfg(target_os = "linux")]
+    {
+        let names = std::fs::read_dir("/proc/self/task").unwrap().filter_map(|t| std::fs::read_to_string(t.unwrap().path().join("comm")).ok());
+        assert!(names.filter(|n| n.trim() == "dns-udp").count() >= 4);
+    }
     h.shutdown().await;
 }
 

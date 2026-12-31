@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.17] - UDP on all cores
+
+### Fixed
+
+- On a server with several cores two UDP receive loops could share one core while another had nothing to do. This was
+  decided anew at every start and halved the number of queries that a server with two cores could answer; it happened
+  at about every third start in a test. Older versions have it too (seen with 0.1.15 and 0.1.16). Every UDP socket has
+  a thread of its own now. Nothing changes for a server with one core or little load.
+
+### Documentation
+
+- Measurements on a server with an AMD EPYC processor and Debian 13, on one and several cores, in
+  [docs/performance.md](docs/performance.md).
+
 ## [0.1.16] - Faster zones, resolver and block lists
 
 The answers stay the same; the measurements are in [docs/performance.md](docs/performance.md).

@@ -139,7 +139,7 @@ impl Server {
             let Some((mut port_addr, socks, tcp)) = bound_pair else { return Err(format!("bind {addr}: no free port")) };
             for sock in socks {
                 let (sh, inf) = (Arc::clone(&shared), Arc::clone(&udp_inflight));
-                tasks.push(tokio::spawn(crate::listener::serve_udp(sh, Arc::new(sock), inf, rx.clone())));
+                tasks.push(tokio::spawn(crate::listener::serve_udp(sh, sock, inf, rx.clone())));
             }
             if let Some(l) = tcp {
                 port_addr = l.local_addr().map_err(|e| e.to_string())?;

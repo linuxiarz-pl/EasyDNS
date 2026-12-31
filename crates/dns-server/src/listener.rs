@@ -69,21 +69,21 @@ pub fn udp_socket_count(configured: usize) -> usize {
 /// Bind `count` UDP sockets on `addr` sharing one port via SO_REUSEPORT, so the kernel
 /// load-balances queries across them and each socket gets its own receive loop.
 /// Falls back to fewer sockets (at least one) when SO_REUSEPORT is unavailable.
-pub fn bind_udp_group(addr: SocketAddr, count: usize) -> std::io::Result<Vec<UdpSocket>> {
+pub fn bind_udp_group(addr: SocketAddr, count: usize) -> std::io::Result<Vec<std::net::UdpSocket>> {
     let count = count.clamp(1, MAX_UDP_SOCKETS);
     let first = match udp_socket(addr, count > 1) {
         Ok(s) => s,
         Err(e) if count > 1 => {
             tracing::warn!(%addr, error = %e, "SO_REUSEPORT unavailable, using a single UDP socket");
-            return Ok(vec![UdpSocket::from_std(udp_socket(addr, false)?)?]);
+            return Ok(vec![udp_socket(addr, false)?]);
         }
         Err(e) => return Err(e),
     };
     // with port 0 the kernel picked a port: the rest of the group must join that one
     let actual = first.local_addr()?;
-    let mut socks = vec![UdpSocket::from_std(first)?];
+    let mut socks = vec![first];
     for _ in 1..count {
-        match udp_socket(actual, true).and_then(UdpSocket::from_std) {
+        match udp_socket(actual, true) {
             Ok(s) => socks.push(s),
             Err(e) => {
                 tracing::warn!(%actual, error = %e, opened = socks.len(), "could not open more UDP sockets");
@@ -94,26 +94,63 @@ pub fn bind_udp_group(addr: SocketAddr, count: usize) -> std::io::Result<Vec<Udp
     Ok(socks)
 }
 
+/// Time for waiting queries to finish when the server stops.
+const DRAIN: Duration = Duration::from_secs(5);
+
 /// Serve one UDP socket until shutdown. `inflight` is shared by all UDP sockets so
 /// `server.max_inflight` stays a server-wide bound. On Linux packets are received and
-/// cached answers sent in batches (`recvmmsg`/`sendmmsg`): one system call for up to
+/// answers sent in batches (`recvmmsg`/`sendmmsg`): one system call for up to
 /// [`batch::BATCH`] packets instead of two per query.
-pub async fn serve_udp(shared: Arc<Shared>, sock: Arc<UdpSocket>, inflight: Arc<Semaphore>, shutdown: watch::Receiver<bool>) {
-    #[cfg(target_os = "linux")]
-    {
-        batch::serve(shared, sock, inflight, shutdown).await
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        serve_udp_simple(shared, sock, inflight, shutdown).await
+///
+/// Each socket has a thread and a small runtime of its own, which also carries its waiting
+/// queries. As tasks of the server's runtime two loops could end up on one worker, which took
+/// turns between them while other cores had nothing to do.
+pub async fn serve_udp(shared: Arc<Shared>, sock: std::net::UdpSocket, inflight: Arc<Semaphore>, shutdown: watch::Receiver<bool>) {
+    let (done, ended) = tokio::sync::oneshot::channel();
+    let server = tokio::runtime::Handle::current();
+    let run = move || -> std::io::Result<()> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        rt.block_on(async {
+            let sock = Arc::new(UdpSocket::from_std(sock)?);
+            let listener = Listener { shared: Arc::clone(&shared), sock, inflight, server };
+            #[cfg(target_os = "linux")]
+            batch::serve(&listener, shutdown).await;
+            #[cfg(not(target_os = "linux"))]
+            serve_udp_simple(&listener, shutdown).await;
+            let _ = done.send(());
+            let end = Instant::now() + DRAIN;
+            while shared.metrics.inflight.load(Ordering::Relaxed) > 0 && Instant::now() < end {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok(())
+        })
+    };
+    let thread = std::thread::Builder::new().name("dns-udp".into()).spawn(move || {
+        if let Err(e) = run() {
+            tracing::error!(error = %e, "UDP listener failed");
+        }
+    });
+    match thread {
+        Ok(_) => drop(ended.await),
+        Err(e) => tracing::error!(error = %e, "UDP listener not started"),
     }
 }
 
+/// What the receive loop of one socket works with.
+struct Listener {
+    shared: Arc<Shared>,
+    sock: Arc<UdpSocket>,
+    inflight: Arc<Semaphore>,
+    /// The runtime of the server, for work that may block.
+    server: tokio::runtime::Handle,
+}
+
 /// Hand one received packet to the fast path or a task. Returns a cached answer to send.
-fn dispatch(shared: &Arc<Shared>, sock: &Arc<UdpSocket>, rt: &Runtime, inflight: &Arc<Semaphore>, pkt: &[u8], peer: SocketAddr, clock: &mut Instant) -> Option<Vec<u8>> {
+fn dispatch(l: &Listener, rt: &Runtime, pkt: &[u8], peer: SocketAddr, clock: &mut Instant) -> Option<Vec<u8>> {
     if pkt.len() < 12 {
         return None;
     }
+    let shared = &l.shared;
     let cookie = match crate::cookies::take(shared, pkt, peer, Transport::Udp) {
         crate::cookies::Taken::No => None,
         crate::cookies::Taken::Yes(r) => Some(r),
@@ -130,7 +167,7 @@ fn dispatch(shared: &Arc<Shared>, sock: &Arc<UdpSocket>, rt: &Runtime, inflight:
         crate::handler::FastPath::Hit(b) => return finish(rt, &cookie, b),
         crate::handler::FastPath::Miss(d) => d,
     };
-    let Ok(permit) = Arc::clone(inflight).try_acquire_owned() else {
+    let Ok(permit) = Arc::clone(&l.inflight).try_acquire_owned() else {
         // overloaded: shed load rather than queueing unboundedly
         shared.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
         return None;
@@ -147,22 +184,23 @@ fn dispatch(shared: &Arc<Shared>, sock: &Arc<UdpSocket>, rt: &Runtime, inflight:
     // Most answers need no waiting (zones, the record cache, block lists): run the handler here,
     // so that they leave with the batch and not each through a task and a system call of its own.
     // The waker is of no use, because a task polls the handler again from the start of its wait.
-    // Zone changes and transfers stay in a task: they may write to disk.
+    // Zone changes and transfers go to the server's runtime: they may write to disk.
     if plain_query && let Poll::Ready(b) = answer.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
         *clock = Instant::now();
         return b;
     }
     *clock = Instant::now();
     let shared = Arc::clone(shared);
-    let sock = Arc::clone(sock);
+    let sock = Arc::clone(&l.sock);
     shared.metrics.inflight.fetch_add(1, Ordering::Relaxed);
-    tokio::spawn(async move {
+    let rest = async move {
         if let Some(b) = answer.await {
             let _ = sock.send_to(&b, peer).await;
         }
         shared.metrics.inflight.fetch_sub(1, Ordering::Relaxed);
         drop(permit);
-    });
+    };
+    if plain_query { tokio::spawn(rest) } else { l.server.spawn(rest) };
     None
 }
 
@@ -171,16 +209,12 @@ mod batch {
     use std::io::{IoSlice, IoSliceMut};
     use std::net::SocketAddr;
     use std::os::fd::AsRawFd;
-    use std::sync::Arc;
     use std::sync::atomic::Ordering;
     use std::time::Instant;
 
     use nix::sys::socket::{MsgFlags, MultiHeaders, SockaddrStorage, recvmmsg, sendmmsg};
     use tokio::io::Interest;
-    use tokio::net::UdpSocket;
-    use tokio::sync::{Semaphore, watch};
-
-    use crate::runtime::Shared;
+    use tokio::sync::watch;
 
     /// Packets per system call.
     pub const BATCH: usize = 32;
@@ -211,7 +245,8 @@ mod batch {
         Ok(res.count())
     }
 
-    pub async fn serve(shared: Arc<Shared>, sock: Arc<UdpSocket>, inflight: Arc<Semaphore>, mut shutdown: watch::Receiver<bool>) {
+    pub async fn serve(l: &super::Listener, mut shutdown: watch::Receiver<bool>) {
+        let (shared, sock) = (&l.shared, &l.sock);
         let fd = sock.as_raw_fd();
         let mut bufs: Vec<Vec<u8>> = (0..BATCH).map(|_| vec![0u8; BUF]).collect();
         let mut out: Vec<(Vec<u8>, SocketAddr)> = Vec::with_capacity(BATCH);
@@ -225,7 +260,7 @@ mod batch {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                 Err(e) if e.raw_os_error() == Some(nix::libc::ENOSYS) => {
                     tracing::warn!("recvmmsg unavailable; using one system call per packet");
-                    return super::serve_udp_simple(shared, sock, inflight, shutdown).await;
+                    return super::serve_udp_simple(l, shutdown).await;
                 }
                 Err(e) => {
                     // ICMP errors (e.g. connection refused) surface here on Linux; keep serving.
@@ -237,7 +272,7 @@ mod batch {
             let rt = shared.rt();
             for (i, (n, peer)) in got.into_iter().enumerate() {
                 let Some(peer) = peer else { continue };
-                if let Some(reply) = super::dispatch(&shared, &sock, &rt, &inflight, &bufs[i][..n], peer, &mut clock) {
+                if let Some(reply) = super::dispatch(l, &rt, &bufs[i][..n], peer, &mut clock) {
                     out.push((reply, peer));
                 }
             }
@@ -263,11 +298,11 @@ mod batch {
 }
 
 /// One `recv_from`/`send_to` per packet (non-Linux, or kernels without `recvmmsg`).
-async fn serve_udp_simple(shared: Arc<Shared>, sock: Arc<UdpSocket>, inflight: Arc<Semaphore>, mut shutdown: watch::Receiver<bool>) {
+async fn serve_udp_simple(l: &Listener, mut shutdown: watch::Receiver<bool>) {
     let mut buf = vec![0u8; 4096];
     loop {
         let (n, peer) = tokio::select! {
-            r = sock.recv_from(&mut buf) => match r {
+            r = l.sock.recv_from(&mut buf) => match r {
                 Ok(v) => v,
                 Err(e) => {
                     // ICMP errors (e.g. connection refused) surface here on Linux; keep serving.
@@ -278,8 +313,8 @@ async fn serve_udp_simple(shared: Arc<Shared>, sock: Arc<UdpSocket>, inflight: A
             _ = shutdown.changed() => break,
         };
         // fast path: repeated queries are answered inline from the packet cache
-        if let Some(reply) = dispatch(&shared, &sock, &shared.rt(), &inflight, &buf[..n], peer, &mut Instant::now()) {
-            let _ = sock.send_to(&reply, peer).await;
+        if let Some(reply) = dispatch(l, &l.shared.rt(), &buf[..n], peer, &mut Instant::now()) {
+            let _ = l.sock.send_to(&reply, peer).await;
         }
     }
 }

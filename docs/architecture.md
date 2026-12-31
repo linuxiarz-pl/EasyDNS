@@ -46,6 +46,11 @@ Zone publication (`ZoneEntry::install`), expiry changes, reloads and cache flush
 generation number that invalidates all stored answers. On Linux the UDP loop receives
 and sends in batches (`recvmmsg`/`sendmmsg`).
 
+Every UDP socket (`server.udp_sockets`, one per CPU) has a thread `dns-udp` with a small runtime
+of its own. It runs the receive loop and the queries of this socket that wait for an upstream or a
+name server. TCP, TLS, the API, zone changes and background work stay in the runtime of the server.
+As tasks of one runtime two receive loops could end up on the same worker and share its core.
+
 After a miss the UDP loop polls the handler once itself. Most handlers finish there (zones,
 record cache, block lists) and their answers leave with the batch. One that has to wait for
 an upstream or name server moves to a task of its own, and the loop gives way to those tasks
