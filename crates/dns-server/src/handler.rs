@@ -192,7 +192,7 @@ fn count_top(shared: &Shared, rt: &Runtime, raw: &[u8], qname_end: usize, client
 }
 
 fn cache_hit(shared: &Shared, rt: &Runtime, raw: &[u8], profile: u64, transport: Transport, client: SocketAddr, start: Instant) -> Option<Vec<u8>> {
-    let hit = shared.packet_cache.lookup(raw, profile)?;
+    let hit = shared.packet_cache.lookup_at(raw, profile, start)?;
     let qtype: &'static str = RecordType::from(hit.qtype).into();
     shared.metrics.query(transport.as_str(), qtype);
     shared.metrics.response(hit.rcode, hit.source, start.elapsed());
@@ -404,7 +404,7 @@ async fn handle_inner(
         && let Some(entry) = rt.zones.get(&req.queries[0].name)
         && entry.forwards_update_from(ctx.ip())
     {
-        return forward_update(&ctx, &entry, raw, &req, resp).await;
+        return Box::pin(forward_update(&ctx, &entry, raw, &req, resp)).await;
     }
     if let TsigStatus::Invalid(e) = &ctx.tsig {
         shared.metrics.tsig_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -773,7 +773,7 @@ async fn rpz_after(ctx: &Ctx<'_>, a: &Answer, qname: &Name, view: Option<&str>) 
     let (by_name, by_ip) = rpz.ns_rules(end);
     if by_name || by_ip {
         // servers that do not answer must not hold up the client for long
-        let look = servers_behind(ctx, a, qname, by_ip, view);
+        let look = Box::pin(servers_behind(ctx, a, qname, by_ip, view));
         match tokio::time::timeout(Duration::from_secs(3), look).await {
             Ok((names, addresses)) => {
                 if let Some(hit) = rpz.check_servers(&names, &addresses, end) {

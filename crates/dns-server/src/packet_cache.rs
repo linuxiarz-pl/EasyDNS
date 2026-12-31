@@ -23,13 +23,16 @@
 //!   do not invalidate each other's packet caches.
 //! * Answers from local zones live at most `authoritative_max_age`; resolved and
 //!   forwarded answers at most their smallest TTL (capped at 60 s), with TTLs counted down.
-//! * Memory is bounded by `max_entries` (LRU per shard).
-use std::hash::{BuildHasher, RandomState};
-use std::num::NonZeroUsize;
+//! * Memory is bounded by `max_entries` (LRU per shard). Once a shard is one
+//!   eighth full it takes a new answer only when its query comes for the second time: names
+//!   asked once (random names, scans) would push out the popular ones, and cost memory and
+//!   the work of storing for nothing.
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed}};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use foldhash::quality::RandomState;
 use lru::LruCache;
 
 const SHARDS: usize = 16;
@@ -63,7 +66,29 @@ struct Entry {
     zone: Option<Arc<AtomicU64>>,
 }
 
-type Shard = Mutex<LruCache<Box<[u8]>, Arc<Entry>>>;
+struct Shard {
+    /// Grows with use up to `cap`: a bounded `LruCache` would take the memory for its table at once.
+    entries: LruCache<Box<[u8]>, Arc<Entry>>,
+    cap: usize,
+    /// Hashes of queries turned away, each in the slot it points to.
+    seen: Box<[u32]>,
+}
+
+impl Shard {
+    fn new(cap: usize) -> Self {
+        Self { entries: LruCache::unbounded(), cap, seen: vec![0; (cap * 2).next_power_of_two()].into() }
+    }
+
+    /// Whether an answer to the query with this hash is worth a place now.
+    fn admits(&mut self, hash: u64) -> bool {
+        if self.entries.len() < self.cap / 8 {
+            return true;
+        }
+        let mark = (hash >> 32) as u32 | 1;
+        let i = (hash >> 4) as usize & (self.seen.len() - 1);
+        std::mem::replace(&mut self.seen[i], mark) == mark
+    }
+}
 
 /// Counters for metrics and status.
 #[derive(Debug, Default)]
@@ -98,7 +123,7 @@ pub struct Hit {
 }
 
 pub struct PacketCache {
-    shards: Box<[Shard]>,
+    shards: Box<[Mutex<Shard>]>,
     hasher: RandomState,
     /// Local part of the generation (reloads, flushes); combined with the zone generation.
     local_generation: AtomicU64,
@@ -215,12 +240,12 @@ impl PacketCache {
         let shards = (0..n)
             .map(|i| {
                 let cap = max_entries / n + usize::from(i < max_entries % n);
-                Mutex::new(LruCache::new(NonZeroUsize::new(cap).unwrap_or(NonZeroUsize::MIN)))
+                Mutex::new(Shard::new(cap.max(1)))
             })
             .collect();
         Self {
             shards,
-            hasher: RandomState::new(),
+            hasher: RandomState::default(),
             local_generation: AtomicU64::new(0),
             zone_generation,
             authoritative_max_age: authoritative_max_age.as_secs().min(u64::from(u32::MAX)) as u32,
@@ -243,52 +268,66 @@ impl PacketCache {
     }
 
     pub fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).len()).sum()
+        self.shards.iter().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).entries.len()).sum()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    /// Write the key of a query to `k`, which has `raw.len() + 6` bytes.
+    fn write_key(k: &mut [u8], raw: &[u8], shape: &QueryShape, profile: u64) {
+        k[..8].copy_from_slice(&profile.to_be_bytes());
+        k[8..].copy_from_slice(&raw[2..]);
+        k[18..shape.question_end + 6].make_ascii_lowercase();
+    }
+
     fn key(raw: &[u8], shape: &QueryShape, profile: u64) -> Box<[u8]> {
-        let mut k = Vec::with_capacity(8 + raw.len() - 2);
-        k.extend_from_slice(&profile.to_be_bytes());
-        k.extend_from_slice(&raw[2..12]);
-        k.extend(raw[12..shape.question_end].iter().map(u8::to_ascii_lowercase));
-        k.extend_from_slice(&raw[shape.question_end..]);
+        let mut k = vec![0; raw.len() + 6];
+        Self::write_key(&mut k, raw, shape, profile);
         k.into_boxed_slice()
     }
 
-    fn shard(&self, key: &[u8]) -> std::sync::MutexGuard<'_, LruCache<Box<[u8]>, Arc<Entry>>> {
-        let i = (self.hasher.hash_one(key) as usize) & (self.shards.len() - 1);
+    fn shard(&self, hash: u64) -> std::sync::MutexGuard<'_, Shard> {
+        let i = (hash as usize) & (self.shards.len() - 1);
         self.shards[i].lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Answer `raw` from the cache, if possible.
-    pub fn lookup(&self, raw: &[u8], profile: u64) -> Option<Hit> {
+    #[cfg(test)]
+    fn lookup(&self, raw: &[u8], profile: u64) -> Option<Hit> {
+        self.lookup_at(raw, profile, Instant::now())
+    }
+
+    /// Answer `raw` from the cache, if possible. `now`: the time the caller has read already.
+    pub fn lookup_at(&self, raw: &[u8], profile: u64, now: Instant) -> Option<Hit> {
         if !self.enabled() {
             return None;
         }
         let shape = query_shape(raw)?;
-        let key = Self::key(raw, &shape, profile);
+        let (mut short, mut long);
+        let key: &mut [u8] = if raw.len() + 6 <= 256 {
+            short = [0; 256];
+            &mut short[..raw.len() + 6]
+        } else {
+            long = vec![0; raw.len() + 6];
+            &mut long
+        };
+        Self::write_key(key, raw, &shape, profile);
+        let key: &[u8] = key;
         let generation = self.generation();
         let entry = {
-            let mut s = self.shard(&key);
-            let fresh = match s.get(&key) {
-                Some(e) => e.generation == generation && e.stored.elapsed().as_secs() < u64::from(e.max_age),
-                None => {
+            let mut s = self.shard(self.hasher.hash_one(key));
+            match s.entries.get(key) {
+                Some(e) if e.generation == generation && now.saturating_duration_since(e.stored).as_secs() < u64::from(e.max_age) => Arc::clone(e),
+                found => {
+                    if found.is_some() {
+                        s.entries.pop(key);
+                    }
                     drop(s);
                     self.stats.misses.fetch_add(1, Relaxed);
                     return None;
                 }
-            };
-            if !fresh {
-                s.pop(&key);
-                drop(s);
-                self.stats.misses.fetch_add(1, Relaxed);
-                return None;
             }
-            s.get(&key).map(Arc::clone)?
         };
         let mut out = entry.bytes.to_vec();
         out[0] = raw[0];
@@ -299,7 +338,7 @@ impl PacketCache {
             out[12..qe].copy_from_slice(&raw[12..qe]);
         }
         if entry.decrement {
-            let age = entry.stored.elapsed().as_secs() as u32;
+            let age = now.saturating_duration_since(entry.stored).as_secs() as u32;
             for &o in &*entry.ttl_offsets {
                 let o = usize::from(o);
                 let ttl = u32::from_be_bytes([out[o], out[o + 1], out[o + 2], out[o + 3]]);
@@ -335,6 +374,11 @@ impl PacketCache {
         if max_age == 0 {
             return;
         }
+        let key = Self::key(raw, &shape, profile);
+        let hash = self.hasher.hash_one(&*key);
+        if !self.shard(hash).admits(hash) {
+            return;
+        }
         let entry = Arc::new(Entry {
             bytes: response.into(),
             ttl_offsets: offsets.into_iter().collect(),
@@ -347,8 +391,12 @@ impl PacketCache {
             source,
             zone,
         });
-        let key = Self::key(raw, &shape, profile);
-        self.shard(&key).put(key, entry);
+        let evicted = {
+            let mut s = self.shard(hash);
+            let old = s.entries.push(key, entry);
+            if s.entries.len() > s.cap { s.entries.pop_lru() } else { old }
+        };
+        drop(evicted); // the lock is free by now
         self.stats.inserts.fetch_add(1, Relaxed);
     }
 
@@ -500,6 +548,22 @@ mod tests {
                 StoreMeta { kind: Kind::Resolved, generation: c.current_generation(), rcode: "NOERROR", source: "recursive", zone: None },
             );
         }
+        assert!(c.len() <= 256 / 8, "asked once each: {}", c.len());
+        for i in (0..2000).flat_map(|i| [i, i]) {
+            let q = query(&format!("t{i}.example."), false);
+            let meta = StoreMeta { kind: Kind::Resolved, generation: c.current_generation(), rcode: "NOERROR", source: "recursive", zone: None };
+            c.store(&q, 0, &response(&q, 300), meta);
+        }
+        assert_eq!(c.len(), 256);
+        // over an eighth full: a query gets its place when it comes again
+        let inserts = c.stats.inserts.load(Relaxed);
+        let q = query("again.example.", false);
+        for cached in [false, true] {
+            let meta = StoreMeta { kind: Kind::Resolved, generation: c.current_generation(), rcode: "NOERROR", source: "recursive", zone: None };
+            c.store(&q, 0, &response(&q, 300), meta);
+            assert_eq!(c.lookup(&q, 0).is_some(), cached);
+        }
+        assert_eq!(c.stats.inserts.load(Relaxed), inserts + 1);
         assert!(c.len() <= 256, "{}", c.len());
     }
 }

@@ -11,6 +11,7 @@ dns-config.workspace = true
 idna.workspace = true
 serde.workspace = true
 ipnet.workspace = true
+foldhash.workspace = true
 tracing.workspace = true
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case"] }
 

@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use dns_config::{BlockAction, BlocklistFormat, Config};
+use dns_core::names::Suffixes;
 use dns_core::proto::rr::{LowerName, Name, RecordType};
 use ipnet::IpNet;
 
@@ -307,10 +308,24 @@ type ListMask = u64;
 /// Most block lists that can be enabled at once (one bit each in a rule's mask).
 pub const MAX_LISTS: usize = 64;
 
+/// Lists with a rule for one name.
+#[derive(Debug, Default, Clone, Copy)]
+struct NameRules {
+    /// The name itself only (`=example.com`).
+    exact: ListMask,
+    /// The name and everything below it (`example.com`).
+    tree: ListMask,
+    /// Only what is below it (`*.example.com`).
+    below: ListMask,
+}
+
+/// Keys are lower-cased wire names ([`Suffixes`]): one look-up per label of a query and no
+/// allocation. Only the administrator adds keys, so a fast hash is safe here.
 #[derive(Debug, Default)]
 struct RuleSet {
-    exact: HashMap<LowerName, ListMask>,
-    suffix: HashMap<LowerName, ListMask>,
+    names: HashMap<Box<[u8]>, NameRules, foldhash::fast::RandomState>,
+    /// Rules in `names`; one name may have several.
+    name_rules: usize,
     regex: Vec<(regex::Regex, ListMask)>,
 }
 
@@ -347,41 +362,40 @@ impl RuleSet {
                 .map_err(|e| format!("invalid regex '{re}': {e}"))?;
             self.regex.push((compiled, mask));
         } else if let Some(exact) = rule.strip_prefix('=') {
-            *self.exact.entry(dns_core::names::parse_lower(exact).map_err(|e| e.to_string())?).or_default() |= mask;
+            self.add_name(exact, mask, |r| &mut r.exact)?;
         } else if let Some(sub) = rule.strip_prefix("*.") {
-            // subdomains only: store as suffix on the child level marker
-            let n = dns_core::names::parse_name(sub).map_err(|e| e.to_string())?;
-            let w = Name::from_ascii("*").and_then(|w| w.append_domain(&n)).map_err(|e| e.to_string())?;
-            *self.suffix.entry(LowerName::new(&w)).or_default() |= mask;
+            self.add_name(sub, mask, |r| &mut r.below)?;
         } else {
-            *self.suffix.entry(dns_core::names::parse_lower(rule).map_err(|e| e.to_string())?).or_default() |= mask;
+            self.add_name(rule, mask, |r| &mut r.tree)?;
         }
+        Ok(())
+    }
+
+    fn add_name(&mut self, name: &str, mask: ListMask, kind: fn(&mut NameRules) -> &mut ListMask) -> Result<(), String> {
+        let n = dns_core::names::parse_name(name).map_err(|e| e.to_string())?;
+        let m = kind(self.names.entry(Suffixes::new(&n).full().into()).or_default());
+        self.name_rules += usize::from(*m == 0);
+        *m |= mask;
         Ok(())
     }
 
     /// First rule matching `name` whose lists intersect `allowed`: (matching lists, rule).
     fn lookup(&self, name: &Name, allowed: ListMask) -> Option<(ListMask, String)> {
-        let l = LowerName::new(name);
-        if let Some(m) = self.exact.get(&l).map(|m| m & allowed).filter(|m| *m != 0) {
-            return Some((m, l.to_string()));
-        }
-        for (i, anc) in dns_core::names::ancestors(name).enumerate() {
-            if anc.is_root() {
-                break;
-            }
-            let la = LowerName::new(&anc);
-            if let Some(m) = self.suffix.get(&la).map(|m| m & allowed).filter(|m| *m != 0) {
-                return Some((m, la.to_string()));
-            }
-            if i > 0
-                && let Ok(w) = Name::from_ascii("*").and_then(|w| w.append_domain(&anc))
-                && let Some(m) = self.suffix.get(&LowerName::new(&w)).map(|m| m & allowed).filter(|m| *m != 0)
-            {
-                return Some((m, format!("*.{la}")));
+        if !self.names.is_empty() {
+            let labels = usize::from(name.num_labels());
+            for (i, suffix) in Suffixes::new(name).iter().enumerate() {
+                let Some(r) = self.names.get(suffix) else { continue };
+                let whole = if i == 0 && r.exact & allowed != 0 { r.exact } else { r.tree } & allowed;
+                if whole != 0 {
+                    return Some((whole, lower_suffix(name, labels - i)));
+                }
+                if i > 0 && r.below & allowed != 0 {
+                    return Some((r.below & allowed, format!("*.{}", lower_suffix(name, labels - i))));
+                }
             }
         }
         if !self.regex.is_empty() {
-            let s = l.to_string();
+            let s = LowerName::new(name).to_string();
             let s = s.trim_end_matches('.');
             for (re, m) in &self.regex {
                 if m & allowed != 0 && re.is_match(s) {
@@ -393,8 +407,13 @@ impl RuleSet {
     }
 
     fn len(&self) -> usize {
-        self.exact.len() + self.suffix.len() + self.regex.len()
+        self.name_rules + self.regex.len()
     }
+}
+
+/// The last `labels` labels of a name, for messages.
+fn lower_suffix(name: &Name, labels: usize) -> String {
+    LowerName::new(&name.trim_to(labels)).to_string()
 }
 
 /// Why a name was blocked.
@@ -733,14 +752,14 @@ pub fn default_local_only() -> Vec<LowerName> {
 
 /// Suffix matcher for local-only names.
 #[derive(Debug, Clone, Default)]
-pub struct SuffixSet(HashSet<LowerName>);
+pub struct SuffixSet(HashSet<Box<[u8]>, foldhash::fast::RandomState>);
 
 impl SuffixSet {
     pub fn new(items: impl IntoIterator<Item = LowerName>) -> Self {
-        Self(items.into_iter().collect())
+        Self(items.into_iter().map(|n| Suffixes::new(&n).full().into()).collect())
     }
     pub fn matches(&self, name: &Name) -> bool {
-        dns_core::names::ancestors(name).take_while(|a| !a.is_root()).any(|a| self.0.contains(&LowerName::new(&a)))
+        Suffixes::new(name).iter().any(|s| self.0.contains(s))
     }
 }
 

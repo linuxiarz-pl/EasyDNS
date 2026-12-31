@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.15"
+version = "0.1.16"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -23,6 +23,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 ipnet = { version = "2", features = ["serde"] }
 rand = "0.9"
+foldhash = "0.2"
 lru = "0.16"
 socket2 = { version = "0.6", features = ["all"] }
 data-encoding = "2"

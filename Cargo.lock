@@ -499,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "dns-api"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "axum",
  "data-encoding",
@@ -520,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "dns-authoritative"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "data-encoding",
  "dns-config",
@@ -536,7 +536,7 @@ dependencies = [
 
 [[package]]
 name = "dns-cache"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "dns-config",
  "dns-core",
@@ -546,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "dns-cli"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "clap",
  "clap_complete",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "dns-config"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "dns-core",
  "ipnet",
@@ -582,7 +582,7 @@ dependencies = [
 
 [[package]]
 name = "dns-core"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "bytes",
  "data-encoding",
@@ -602,6 +602,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "socket2",
  "thiserror",
  "tokio",
  "tokio-rustls",
@@ -611,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "dns-forwarder"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "dns-config",
  "dns-core",
@@ -624,7 +625,7 @@ dependencies = [
 
 [[package]]
 name = "dns-metrics"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "tracing",
  "tracing-subscriber",
@@ -632,10 +633,11 @@ dependencies = [
 
 [[package]]
 name = "dns-policy"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "dns-config",
  "dns-core",
+ "foldhash",
  "idna",
  "ipnet",
  "regex",
@@ -645,7 +647,7 @@ dependencies = [
 
 [[package]]
 name = "dns-recursive"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "data-encoding",
  "dns-authoritative",
@@ -661,7 +663,7 @@ dependencies = [
 
 [[package]]
 name = "dns-server"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "bytes",
  "data-encoding",
@@ -673,6 +675,7 @@ dependencies = [
  "dns-metrics",
  "dns-policy",
  "dns-recursive",
+ "foldhash",
  "h3",
  "h3-quinn",
  "http",
@@ -696,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "dns-tools"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "clap",
  "data-encoding",

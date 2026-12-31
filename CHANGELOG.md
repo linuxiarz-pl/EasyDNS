@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.1.16] - Faster resolver and block lists
+
+The answers stay the same; the measurements are in [docs/performance.md](docs/performance.md).
+
+### Changed
+
+- The UDP listener runs a query itself until it has to wait. Answers from the record cache, zones and block
+  lists leave together in one system call; before, each needed a task and a system call of its own. On a full core
+  they no longer wait behind the answers from the encoded-answer cache.
+- Forwarded queries need fewer system calls, and the memory for a query that waits falls from 26 KB to 7 KB.
+- Block and allow lists are looked up once per label of the name and without memory allocations.
+- `cache.answer_entries` is 100 000 by default (20 000 before). The memory is taken only as the cache fills.
+- Once the encoded-answer cache is one eighth full it takes a new answer when its query comes for the second time.
+  Names that are asked only once (random names, scans) need no memory and no longer push out the popular ones.
+- Counting a query for the metrics and looking it up in the encoded-answer cache cost less.
+- A UDP answer from an upstream or name server that is larger than the size EasyDNS offered (at least 4096 bytes)
+  is asked for again over TCP.
+
 ## [0.1.15] - DNSSEC and TSIG keys in the API, DNS64, DNSSEC exceptions
 
 ### Added

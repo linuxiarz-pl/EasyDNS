@@ -1,4 +1,4 @@
-# Known issues and limitations (0.1.15)
+# Known issues and limitations (0.1.16)
 
 Items that are **not** implemented are listed explicitly; none of them is faked by a stub.
 

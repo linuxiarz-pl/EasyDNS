@@ -16,8 +16,8 @@ pub const SOURCES: [&str; 7] = ["authoritative", "cache", "recursive", "forward"
 /// Fixed-bucket histogram (seconds).
 pub struct Histogram {
     bounds: &'static [f64],
+    /// Observations per bucket (not cumulative, so that one costs one write) and those above all.
     buckets: Vec<AtomicU64>,
-    count: AtomicU64,
     sum_us: AtomicU64,
 }
 
@@ -25,40 +25,40 @@ const LAT_BOUNDS: &[f64] = &[0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.
 
 impl Histogram {
     pub fn new(bounds: &'static [f64]) -> Self {
-        Self { bounds, buckets: bounds.iter().map(|_| AtomicU64::new(0)).collect(), count: AtomicU64::new(0), sum_us: AtomicU64::new(0) }
+        Self { bounds, buckets: (0..=bounds.len()).map(|_| AtomicU64::new(0)).collect(), sum_us: AtomicU64::new(0) }
     }
     pub fn observe(&self, d: Duration) {
         let s = d.as_secs_f64();
-        for (i, b) in self.bounds.iter().enumerate() {
-            if s <= *b {
-                self.buckets[i].fetch_add(1, Relaxed);
-            }
-        }
-        self.count.fetch_add(1, Relaxed);
+        let i = self.bounds.iter().position(|b| s <= *b).unwrap_or(self.bounds.len());
+        self.buckets[i].fetch_add(1, Relaxed);
         self.sum_us.fetch_add(d.as_micros() as u64, Relaxed);
     }
     fn render(&self, out: &mut String, name: &str, help: &str) {
         let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} histogram");
-        for (i, b) in self.bounds.iter().enumerate() {
-            let _ = writeln!(out, "{name}_bucket{{le=\"{b}\"}} {}", self.buckets[i].load(Relaxed));
+        let mut c = 0;
+        for (n, b) in self.buckets.iter().zip(self.bounds) {
+            c += n.load(Relaxed);
+            let _ = writeln!(out, "{name}_bucket{{le=\"{b}\"}} {c}");
         }
-        let c = self.count.load(Relaxed);
+        c += self.buckets[self.bounds.len()].load(Relaxed);
         let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {c}");
         let _ = writeln!(out, "{name}_sum {}", self.sum_us.load(Relaxed) as f64 / 1e6);
         let _ = writeln!(out, "{name}_count {c}");
     }
     pub fn count(&self) -> u64 {
-        self.count.load(Relaxed)
+        self.buckets.iter().map(|b| b.load(Relaxed)).sum()
     }
     /// Approximate quantile from buckets (upper bound of the bucket).
     pub fn quantile(&self, q: f64) -> Option<f64> {
-        let c = self.count.load(Relaxed);
+        let c = self.count();
         if c == 0 {
             return None;
         }
         let target = (c as f64 * q).ceil() as u64;
-        for (i, b) in self.bounds.iter().enumerate() {
-            if self.buckets[i].load(Relaxed) >= target {
+        let mut sum = 0;
+        for (n, b) in self.buckets.iter().zip(self.bounds) {
+            sum += n.load(Relaxed);
+            if sum >= target {
                 return Some(*b);
             }
         }

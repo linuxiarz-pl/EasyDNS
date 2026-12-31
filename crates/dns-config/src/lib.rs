@@ -845,7 +845,7 @@ impl Default for CacheConfig {
             max_negative_ttl: 3_600,
             serve_stale: false,
             stale_ttl: 30,
-            answer_entries: 20_000,
+            answer_entries: 100_000,
             answer_max_age: Duration::from_secs(30),
             prefetch: true,
             persist: false,

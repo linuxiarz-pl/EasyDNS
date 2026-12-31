@@ -176,6 +176,18 @@ async fn cookie_exchange(server: SocketAddr, bytes: &[u8], query: &Message, time
     udp_exchange(server, bytes, query, None, timeout).await
 }
 
+fn connected_udp(server: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    #[cfg(target_os = "linux")]
+    let s = Socket::new(Domain::for_address(server), Type::DGRAM.nonblocking(), Some(Protocol::UDP))?;
+    #[cfg(not(target_os = "linux"))]
+    let s = Socket::new(Domain::for_address(server), Type::DGRAM, Some(Protocol::UDP))?;
+    #[cfg(not(target_os = "linux"))]
+    s.set_nonblocking(true)?;
+    s.connect(&server.into())?;
+    Ok(s.into())
+}
+
 async fn udp_exchange(
     server: SocketAddr,
     bytes: &[u8],
@@ -183,25 +195,35 @@ async fn udp_exchange(
     cookie: Option<&[u8]>,
     timeout: Duration,
 ) -> CoreResult<(Vec<u8>, Message)> {
-    let bind: SocketAddr = if server.is_ipv4() {
-        "0.0.0.0:0".parse().map_err(|_| CoreError::Invalid("bind".into()))?
-    } else {
-        "[::]:0".parse().map_err(|_| CoreError::Invalid("bind".into()))?
+    // Connecting picks a random free port, a `bind` before it would only be one more system call;
+    // the query leaves before the socket is registered, which would first wait for "writable".
+    let sock = connected_udp(server)?;
+    let unsent = match sock.send(bytes) {
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => true,
+        Err(e) => return Err(e.into()),
     };
-    let sock = UdpSocket::bind(bind).await?;
-    sock.connect(server).await?;
-    sock.send(bytes).await?;
+    let sock = UdpSocket::from_std(sock)?;
+    if unsent {
+        sock.send(bytes).await?;
+    }
     let deadline = Instant::now() + timeout;
-    let mut buf = vec![0u8; 65_535];
+    // Servers keep to the size offered in the query; one byte more shows an answer that does not.
+    let space = usize::from(query.edns.as_ref().map_or(0, Edns::max_payload)).max(4096) + 1;
+    let mut buf: Vec<u8> = Vec::with_capacity(space);
     loop {
+        buf.clear();
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(CoreError::Timeout(timeout));
         }
-        let n = match tokio::time::timeout(remaining, sock.recv(&mut buf)).await {
+        let n = match tokio::time::timeout(remaining, sock.recv_buf(&mut buf)).await {
             Ok(r) => r?,
             Err(_) => return Err(CoreError::Timeout(timeout)),
         };
+        if n >= space {
+            return tcp_exchange(server, bytes, query, timeout).await;
+        }
         let raw = &buf[..n];
         let Ok(m) = Message::from_vec(raw) else { continue };
         if response_matches(query, &m) && cookie.is_none_or(|c| crate::cookie::accept(server, c, &m)) {
@@ -534,5 +556,37 @@ mod tests {
             let ex = query(addr, &"a.test.".parse().unwrap(), RecordType::A, &opts).await.unwrap();
             assert_eq!(ex.message.answers[0].data.to_string(), want);
         }
+    }
+
+    /// A UDP answer larger than the offered size does not fit the buffer: TCP gives it whole.
+    #[tokio::test]
+    async fn answer_larger_than_offered_is_fetched_over_tcp() {
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let tcp = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let big = |q: &Message, n: u8| {
+            let mut m = Message::from_vec(&answer(q, 0, None)).unwrap();
+            for _ in 0..30 {
+                for i in 0..n {
+                    m.answers.push(Record::from_rdata(q.queries[0].name().clone(), 60, RData::A(A::new(198, 51, 100, i))));
+                }
+            }
+            m.to_vec().unwrap()
+        };
+        tokio::spawn(async move {
+            let mut b = [0u8; 1500];
+            let (n, from) = udp.recv_from(&mut b).await.unwrap();
+            let r = big(&Message::from_vec(&b[..n]).unwrap(), 20);
+            assert!(r.len() > 4097);
+            udp.send_to(&r, from).await.unwrap();
+        });
+        tokio::spawn(async move {
+            let (mut s, _) = tcp.accept().await.unwrap();
+            let q = Message::from_vec(&read_tcp_msg(&mut s).await.unwrap()).unwrap();
+            write_tcp_msg(&mut s, &big(&q, 20)).await.unwrap();
+        });
+        let opts = QueryOptions { cookies: false, retries: 0, ..Default::default() };
+        let ex = query(addr, &"big.test.".parse().unwrap(), RecordType::A, &opts).await.unwrap();
+        assert_eq!(ex.message.answers.len(), 601);
     }
 }

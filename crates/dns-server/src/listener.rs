@@ -2,6 +2,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -134,14 +135,27 @@ fn dispatch(shared: &Arc<Shared>, sock: &Arc<UdpSocket>, inflight: &Arc<Semaphor
         shared.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
         return None;
     };
+    let plain_query = pkt[2] & 0x78 == 0;
     let pkt = pkt.to_vec();
+    let sh = Arc::clone(shared);
+    let mut answer = Box::pin(async move {
+        match crate::handler::handle_with(&sh, &pkt, peer, Transport::Udp, pre).await {
+            Reply::One(b) => finish(&sh, &cookie, b),
+            _ => None,
+        }
+    });
+    // Most answers need no waiting (zones, the record cache, block lists): run the handler here,
+    // so that they leave with the batch and not each through a task and a system call of its own.
+    // The waker is of no use, because a task polls the handler again from the start of its wait.
+    // Zone changes and transfers stay in a task: they may write to disk.
+    if plain_query && let Poll::Ready(b) = answer.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        return b;
+    }
     let shared = Arc::clone(shared);
     let sock = Arc::clone(sock);
+    shared.metrics.inflight.fetch_add(1, Ordering::Relaxed);
     tokio::spawn(async move {
-        shared.metrics.inflight.fetch_add(1, Ordering::Relaxed);
-        if let Reply::One(b) = crate::handler::handle_with(&shared, &pkt, peer, Transport::Udp, pre).await
-            && let Some(b) = finish(&shared, &cookie, b)
-        {
+        if let Some(b) = answer.await {
             let _ = sock.send_to(&b, peer).await;
         }
         shared.metrics.inflight.fetch_sub(1, Ordering::Relaxed);
@@ -156,6 +170,7 @@ mod batch {
     use std::net::SocketAddr;
     use std::os::fd::AsRawFd;
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
 
     use nix::sys::socket::{MsgFlags, MultiHeaders, SockaddrStorage, recvmmsg, sendmmsg};
     use tokio::io::Interest;
@@ -232,6 +247,11 @@ mod batch {
             }
             for (b, peer) in out.drain(..).skip(sent) {
                 let _ = sock.send_to(&b, peer).await;
+            }
+            // Others wait for an upstream or a name server: let them run now. While packets keep
+            // coming this loop would otherwise stop only after 128 batches.
+            if shared.metrics.inflight.load(Ordering::Relaxed) > 0 {
+                tokio::task::yield_now().await;
             }
         }
     }

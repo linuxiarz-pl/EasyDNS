@@ -39,6 +39,12 @@ Zone publication (`ZoneEntry::install`), expiry changes, reloads and cache flush
 generation number that invalidates all stored answers. On Linux the UDP loop receives
 and sends in batches (`recvmmsg`/`sendmmsg`).
 
+After a miss the UDP loop polls the handler once itself. Most handlers finish there (zones,
+record cache, block lists) and their answers leave with the batch. One that has to wait for
+an upstream or name server moves to a task of its own, and the loop gives way to those tasks
+after every batch. Rare large parts of the handler (DoT, DoH, DoQ, name server rules) are
+boxed, because every waiting query carries room for the largest part that is not.
+
 ## Zone data
 
 A `Zone` is immutable and validated on construction (single SOA at the apex, apex NS,

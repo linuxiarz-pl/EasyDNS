@@ -92,23 +92,55 @@ if has knotd; then
   echo "== Knot DNS: $(knotd -V)"
   zone 30 > "$W/k/zones/knot.test.zone"
   cat > "$W/k/knot.conf" <<C
-server: { rundir: "$W/k", listen: "127.0.0.1@$K", listen-tls: "127.0.0.1@$KT", key-file: "$W/key.pem", cert-file: "$W/cert.pem" }
-database: { storage: "$W/k" }
-log: [ { target: stderr, any: info } ]
+server:
+  rundir: "$W/k"
+  listen: "127.0.0.1@$K"
+  listen-tls: "127.0.0.1@$KT"
+  key-file: "$W/key.pem"
+  cert-file: "$W/cert.pem"
+  ca-file: "$W/cert.pem"
+database:
+  storage: "$W/k"
+log:
+  - target: stderr
+    any: info
 remote:
-  - { id: easydns, address: "127.0.0.1@$E" }
-  - { id: easydns-tls, address: "127.0.0.1@$ET", tls: on, cert-hostname: [ns.interop.test], ca-file: ["$W/cert.pem"] }
-  - { id: easydns-secondary, address: "127.0.0.1@$S" }
+  - id: easydns
+    address: "127.0.0.1@$E"
+  - id: easydns-tls
+    address: "127.0.0.1@$ET"
+    tls: on
+    cert-hostname: [ns.interop.test]
+  - id: easydns-secondary
+    address: "127.0.0.1@$S"
 acl:
-  - { id: notify, address: 127.0.0.1, action: notify }
-  - { id: out, address: 127.0.0.1, action: [transfer, update] }
-template: [ { id: default, storage: "$W/k/zones", file: "%s.zone", semantic-checks: on } ]
+  - id: notify
+    address: 127.0.0.1
+    action: notify
+  - id: out
+    address: 127.0.0.1
+    action: [transfer, update]
+template:
+  - id: default
+    storage: "$W/k/zones"
+    file: "%s.zone"
+    semantic-checks: on
 zone:
-  - { domain: plain.test, master: easydns, acl: notify }
-  - { domain: signed.test, master: easydns, acl: notify }
-  - { domain: aname.test, master: easydns, acl: notify }
-  - { domain: tls.test, master: easydns-tls, acl: notify }
-  - { domain: knot.test, notify: easydns-secondary, acl: out }
+  - domain: plain.test
+    master: easydns
+    acl: notify
+  - domain: signed.test
+    master: easydns
+    acl: notify
+  - domain: aname.test
+    master: easydns
+    acl: notify
+  - domain: tls.test
+    master: easydns-tls
+    acl: notify
+  - domain: knot.test
+    notify: easydns-secondary
+    acl: out
 C
   knotd -c "$W/k/knot.conf" > "$W/k.log" 2>&1 &
   sleep 1; dig @127.0.0.1 -p $K knot.test SOA +time=1 +tries=3 >/dev/null 2>&1 || { bad "Knot does not start"; tail -5 "$W/k.log"; exit 1; }

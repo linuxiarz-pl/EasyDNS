@@ -64,6 +64,45 @@ pub fn ancestors(name: &Name) -> impl Iterator<Item = Name> + '_ {
     (0..=n).map(move |i| name.trim_to(n - i))
 }
 
+/// Lower-cased wire form of a name and where its labels start. It gives the name and its
+/// ancestors as byte strings without an allocation, for look-ups made on every query.
+pub struct Suffixes {
+    buf: [u8; 256],
+    starts: [u8; 128],
+    labels: usize,
+    len: usize,
+}
+
+impl Suffixes {
+    pub fn new(name: &Name) -> Self {
+        let mut s = Self { buf: [0; 256], starts: [0; 128], labels: 0, len: 0 };
+        for l in name.iter() {
+            let end = s.len + 1 + l.len();
+            if end > 255 || s.labels == s.starts.len() {
+                break; // longer than any valid name
+            }
+            s.starts[s.labels] = s.len as u8;
+            s.labels += 1;
+            s.buf[s.len] = l.len() as u8;
+            for (to, from) in s.buf[s.len + 1..end].iter_mut().zip(l) {
+                *to = from.to_ascii_lowercase();
+            }
+            s.len = end;
+        }
+        s
+    }
+
+    /// The whole name (empty for the root).
+    pub fn full(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    /// The name and its ancestors without the root, most specific first.
+    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        self.starts[..self.labels].iter().map(|&i| &self.buf[usize::from(i)..self.len])
+    }
+}
+
 /// Build the reverse-lookup name for an IP address (in-addr.arpa / ip6.arpa).
 pub fn reverse_name(ip: std::net::IpAddr) -> Name {
     Name::from(ip)
@@ -72,6 +111,19 @@ pub fn reverse_name(ip: std::net::IpAddr) -> Name {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suffixes_are_lower_cased_and_complete() {
+        let s = Suffixes::new(&Name::from_ascii("A.bC.Example.").unwrap());
+        let v: Vec<&[u8]> = s.iter().collect();
+        assert_eq!(v, [&b"\x01a\x02bc\x07example"[..], b"\x02bc\x07example", b"\x07example"]);
+        assert_eq!(s.full(), v[0]);
+        assert_eq!(Suffixes::new(&Name::root()).iter().count(), 0);
+        // the longest name: 127 labels, 255 bytes with the root
+        let long = Name::from_ascii("a.".repeat(127)).unwrap();
+        assert_eq!(Suffixes::new(&long).iter().count(), 127);
+        assert_eq!(Suffixes::new(&long).full().len(), 254);
+    }
 
     #[test]
     fn parse_and_idn() {

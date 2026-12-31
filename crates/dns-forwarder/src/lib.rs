@@ -235,15 +235,17 @@ impl Pool {
             }
             UpstreamProto::Tls | UpstreamProto::Https | UpstreamProto::Quic | UpstreamProto::H3 => {
                 let bytes = msg.to_vec().map_err(|e| e.to_string())?;
+                // boxed: they are several times larger than the state of a plain UDP exchange,
+                // and every waiting query would carry room for them
                 let raw = match &u.enc {
-                    Some(Encrypted::Dot(p)) => p.exchange(&bytes, self.timeout).await,
+                    Some(Encrypted::Dot(p)) => Box::pin(p.exchange(&bytes, self.timeout)).await,
                     Some(Encrypted::Doh(c)) => {
-                        c.exchange(&bytes, dns_core::tls::DohMethod::Post, self.timeout).await.and_then(|(st, body)| {
+                        Box::pin(c.exchange(&bytes, dns_core::tls::DohMethod::Post, self.timeout)).await.and_then(|(st, body)| {
                             if st == 200 { Ok(body) } else { Err(dns_core::CoreError::Proto(format!("HTTP status {st}"))) }
                         })
                     }
-                    Some(Encrypted::Doq(c)) => c.exchange(&bytes, self.timeout).await,
-                    Some(Encrypted::Doh3(c)) => c.exchange(&bytes, self.timeout).await,
+                    Some(Encrypted::Doq(c)) => Box::pin(c.exchange(&bytes, self.timeout)).await,
+                    Some(Encrypted::Doh3(c)) => Box::pin(c.exchange(&bytes, self.timeout)).await,
                     None => return Err("TLS not configured".into()),
                 }
                 .map_err(|e| e.to_string())?;

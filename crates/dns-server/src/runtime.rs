@@ -146,9 +146,9 @@ impl Runtime {
     /// view, recursion permission, block-list exemption, client-restricted forward rules
     /// and stream vs UDP transport. Clients with equal profiles get identical answers.
     pub fn client_profile(&self, ip: std::net::IpAddr, stream: bool) -> u64 {
-        use std::hash::{Hash, Hasher};
+        use std::hash::{BuildHasher, Hash, Hasher};
         let ip = dns_policy::canonical_ip(ip);
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = foldhash::quality::FixedState::default().build_hasher();
         self.views.classify(ip).hash(&mut h);
         self.recursion_acl.contains(ip).hash(&mut h);
         self.policy.exempt.contains(ip).hash(&mut h);

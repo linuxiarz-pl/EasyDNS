@@ -453,3 +453,45 @@ async fn dns64() {
         x.shutdown().await;
     }
 }
+
+/// The listener runs a query itself until it has to wait. A query waiting for its upstream must
+/// not hold up others, and must be answered as soon as the upstream does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn waiting_queries_do_not_hold_up_others() {
+    let up = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut waiting = Vec::new();
+        let mut b = [0u8; 1500];
+        // answers nothing until all 40 queries are here
+        while waiting.len() < 40 {
+            let (n, from) = up.recv_from(&mut b).await.unwrap();
+            waiting.push((dns_core::proto::op::Message::from_vec(&b[..n]).unwrap(), from));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        for (q, from) in waiting {
+            let mut m = dns_core::wire::response_for(&q);
+            let a = dns_core::proto::rr::rdata::A::new(192, 0, 2, 7);
+            m.answers.push(dns_core::proto::rr::Record::from_rdata(q.queries[0].name().clone(), 60, dns_core::proto::rr::RData::A(a)));
+            up.send_to(&m.to_vec().unwrap(), from).await.unwrap();
+        }
+    });
+    let dir = tmpdir("waiting");
+    write(&dir, "own.zone", "$TTL 60\n@ IN SOA ns h 1 60 60 60 60\n@ IN NS ns\nns IN A 192.0.2.1\n");
+    let port = free_port();
+    let yaml = format!(
+        "server: {{ listen: ['127.0.0.1:{port}'], data_dir: {d} }}\napi: {{ enabled: false }}\nmetrics: {{ enabled: false }}\n\
+         zones: [ {{ name: own.example, type: primary, file: {d}/own.zone }} ]\n\
+         recursion: {{ allowed_clients: ['127.0.0.1/32'] }}\nresolution: {{ default: forward }}\nupstreams: {{ servers: ['{up_addr}'] }}\n",
+        d = dir.display()
+    );
+    let _s = start(&dir, &yaml).await;
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let slow: Vec<_> = (0..40).map(|i| tokio::spawn(async move { q(addr, &format!("n{i}.away.bench."), RecordType::A).await })).collect();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(answers(&q(addr, "ns.own.example.", RecordType::A).await).len(), 1);
+    assert!(slow.iter().all(|t| !t.is_finished()), "the upstream has not answered yet");
+    for t in slow {
+        assert_eq!(answers(&t.await.unwrap()).len(), 1);
+    }
+}

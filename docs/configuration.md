@@ -192,7 +192,7 @@ resolution: { default: refuse|recursive|forward|forwardthenrecursive,
               views: [ { name, clients, recursion, resolution, upstreams, forward_zones } ] }   # per-view policy: hybrid.md
 dns64: [ { clients: [], prefix: 64:ff9b::/96, exclude: ["::ffff:0:0/96"], exclude_ipv4: [], break_dnssec: false } ]   # default: no rule (dns64.md)
 cache: { enabled: true, max_entries: 100000, min_ttl: 0, max_ttl: 86400, max_negative_ttl: 3600, serve_stale: false, stale_ttl: 30,
-         answer_entries: 20000,   # encoded-answer (packet) cache; 0 = off
+         answer_entries: 100000,  # encoded-answer (packet) cache; 0 = off
          answer_max_age: 30s,     # max reuse of local-zone answers (zone changes invalidate at once)
          prefetch: true,          # refresh popular resolver entries before they expire
          persist: false,          # keep the cache across restarts (<data_dir>/cache.snapshot)
@@ -229,7 +229,11 @@ hits are answered directly in the receive loop (batched with `sendmmsg` on Linux
 * Zone changes (file reload, API, DDNS, re-signing, secondary transfer or expiry), a
   configuration reload and `easydns cache clear` invalidate it immediately.
 * In 0.1.9, query logging does **not** disable the packet cache or the authoritative fast path. Logging depends on the selected categories (`logging.resolver_query.include`) and `sample_every`; when only blocked/errors are selected, successful cached resolver answers are not written. Authoritative responses use the independent `logging.zone_query` stream.
-* Memory: about 0.3-1 KiB per entry (20 000 entries ~ 6-20 MB at most).
+* Once it is one eighth full, a new answer is taken when its query comes for the second time, so names asked only
+  once need no memory and do not push out the popular ones. Raise `answer_entries` when `..._inserts_total` keeps
+  growing under steady load.
+* Memory: about 0.3-1 KiB per entry in use (100 000 entries: 30-100 MB at most; the default was 20 000 before 0.1.16).
+  It is taken as the cache fills, so a small server does not need it. Lower the value on a device with little memory.
 * Metrics: `dns_answer_cache_hits_total`, `..._misses_total`, `..._inserts_total`, `dns_answer_cache_entries`.
 
 ### Block list scheduler (`policy.update_interval`)

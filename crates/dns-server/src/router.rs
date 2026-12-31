@@ -1,4 +1,5 @@
 //! Resolution routing for names that are not served from local zones.
+use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -201,7 +202,9 @@ async fn forward_fetch(
                     a.security = dns_core::answer::Security::Secure;
                 }
                 a.ede = f.ede;
-                a.note = Some(format!("upstream {} ({}, {} ms)", f.upstream, f.reason, f.elapsed.as_millis()));
+                let mut note = String::with_capacity(96);
+                let _ = write!(note, "upstream {} ({}, {} ms)", f.upstream, f.reason, f.elapsed.as_millis());
+                a.note = Some(note);
                 cache.insert_answer(key, &a);
                 a
             }
