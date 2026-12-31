@@ -1,0 +1,8 @@
+$TTL 300
+@   IN SOA localhost. hostmaster.localhost. ( 1 3600 600 86400 60 )
+@   IN NS  localhost.
+; every domain on these name servers does not exist (NXDOMAIN)
+*.throwaway-dns.example.rpz-nsdname     CNAME .
+32.53.100.51.198.rpz-nsip               CNAME .
+; one of them is wanted all the same
+good.example                            CNAME rpz-passthru.

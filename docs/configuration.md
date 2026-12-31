@@ -109,6 +109,7 @@ CLI: `easydns run --listen 127.0.0.1:5353 --log-level debug --data-dir /tmp/x`.
 TSIG secrets and API tokens are **references**: `env:VAR`, `file:/path` or (discouraged,
 warned) `base64:...`; API tokens may also be `sha256:<hex>` (`easydns hash-token`).
 TSIG keys can also come from BIND key files in `keys.d/` (see above); `allow_md5` can only be set in YAML.
+Keys made through the API are in `<data_dir>/tsig-keys/` ([primary.md](primary.md#keys-and-rules-through-the-api)).
 The secret of DNS Cookies (`server.cookies.secret`) is a reference too.
 Secrets are never logged (`TsigKey` redacts itself in debug output).
 
@@ -158,6 +159,7 @@ recursion:
   dnssec_validation: false
   trust_anchors: null     # DS/DNSKEY file; built-in root KSKs when unset
   rfc5011: true           # automated trust anchor updates (dnssec.md)
+  negative_trust_anchors: []   # domains that are not validated (dnssec.md); timed ones: easydns dnssec nta
   aggressive_nsec: true   # answer from validated NSEC/NSEC3 gaps, RFC 8198 (dnssec.md)
   max_depth: 30
   max_queries: 100
@@ -187,6 +189,7 @@ forward_zones: [ { domain, upstreams, strategy, clients, fallback_recursion } ]
 upstreams: { strategy: failover, servers: [], timeout: 2s, health_check_interval: 30s, tls_ca_file: null }
 resolution: { default: refuse|recursive|forward|forwardthenrecursive,
               views: [ { name, clients, recursion, resolution, upstreams, forward_zones } ] }   # per-view policy: hybrid.md
+dns64: [ { clients: [], prefix: 64:ff9b::/96, exclude: ["::ffff:0:0/96"], exclude_ipv4: [], break_dnssec: false } ]   # default: no rule (dns64.md)
 cache: { enabled: true, max_entries: 100000, min_ttl: 0, max_ttl: 86400, max_negative_ttl: 3600, serve_stale: false, stale_ttl: 30,
          answer_entries: 20000,   # encoded-answer (packet) cache; 0 = off
          answer_max_age: 30s,     # max reuse of local-zone answers (zone changes invalidate at once)
@@ -203,6 +206,7 @@ hosts: { files: [], ttl: 0, domain: null, reload_interval: 5s }   # /etc/hosts-f
 rate_limit: { enabled: true, per_client_qps: 200, burst: 400, global_qps: 0, slip: 2, exempt_clients: [loopback],  # global_qps 0 = no server-wide cap
               responses: { enabled: false, responses_per_second: 10, window: 15, slip: 2 } }  # response RRL, see policy.md
 tls: { cert_file, key_file, dot_listen: [], doh_listen: [], doh_plaintext_behind_proxy: false,
+       doh_trusted_proxies: [], doh_client_header: x-forwarded-for,   # or x-real-ip (secure-dns.md)
        doq_listen: [], doh3_listen: [] }   # DoQ/DoH3 are UDP; certificate files re-read within 60 s of a change
 api: { enabled: true, socket: control.sock, tcp: true, listen: 127.0.0.1:9953, auth_required: true, local_token: true, tokens: [], allowed_clients: [loopback], requests_per_minute: 600 }
 metrics: { enabled: true, listen: 127.0.0.1:9090 }

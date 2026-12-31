@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use dns_config::DnssecZoneConfig;
-use dns_core::dnssec::{ZoneKey, is_dnssec_type, key_file_contents, nsec_record, parse_key_file, rrsig_info};
+use dns_core::dnssec::{KeyAlgorithm, ZoneKey, is_dnssec_type, key_file_contents, nsec_record, parse_key_file, rrsig_info};
 use dns_core::proto::rr::{LowerName, Name, RData, Record, RecordType};
 
 use crate::keymgr::{Role, Timing};
@@ -143,7 +143,7 @@ impl ZoneSigner {
             let now = now_unix();
             for role in roles {
                 let t = Timing { created: now, published: now, active: Some(now), ..Default::default() };
-                let (key, m) = Self::new_key(cfg, keys_dir, &prefix, *role, t)?;
+                let (key, m) = Self::new_key(cfg.algorithm, keys_dir, &prefix, *role, t)?;
                 if role.is_ksk() {
                     if let Ok(ds) = key.ds_record(zone, 3600) {
                         tracing::warn!(zone = %zone, key_tag = key.tag, ds = %ds.data, "generated new DNSSEC key: publish this DS record in the parent zone");
@@ -168,13 +168,13 @@ impl ZoneSigner {
     }
 
     /// Generate and store a key with a timeline (state file written).
-    fn new_key(cfg: &DnssecZoneConfig, keys_dir: &Path, prefix: &str, role: Role, t: Timing) -> Result<(ZoneKey, KeyMeta), String> {
-        let (pk, key) = ZoneKey::generate(cfg.algorithm, role.is_ksk()).map_err(|e| e.to_string())?;
+    fn new_key(algorithm: KeyAlgorithm, keys_dir: &Path, prefix: &str, role: Role, t: Timing) -> Result<(ZoneKey, KeyMeta), String> {
+        let (pk, key) = ZoneKey::generate(algorithm, role.is_ksk()).map_err(|e| e.to_string())?;
         let path = keys_dir.join(format!("{prefix}{}.{}.key", key.tag, role.as_str()));
         if path.exists() {
             return Err(format!("{}: key tag collision, try again", path.display()));
         }
-        dns_core::zonefile::atomic_write(&path, key_file_contents(cfg.algorithm, role.is_ksk(), &pk).as_bytes())
+        dns_core::zonefile::atomic_write(&path, key_file_contents(algorithm, role.is_ksk(), &pk).as_bytes())
             .map_err(|e| e.to_string())?;
         private(&path)?;
         crate::keymgr::save_timing(&path, &t)?;
@@ -188,23 +188,34 @@ impl ZoneSigner {
 
     /// KSKs/CSKs signing the DNSKEY RRset at `now`.
     fn dnskey_signers(&self, now: u64) -> Vec<&ZoneKey> {
-        self.keys.iter().zip(&self.meta).filter(|(k, m)| k.ksk && m.timing.is_active(now)).map(|(k, _)| k).collect()
+        self.keys.iter().zip(&self.meta).filter(|(k, m)| k.ksk && m.timing.is_active(now) && m.timing.is_published(now)).map(|(k, _)| k).collect()
     }
 
-    /// Keys signing zone data at `now`: active ZSKs, else the newest active CSK(s).
+    /// Keys signing zone data at `now`, for each algorithm (RFC 6840 section 5.11 wants a
+    /// signature by every algorithm in the DNSKEY RRset): active ZSKs, else the newest
+    /// active CSK(s).
     fn data_signers(&self, now: u64) -> Vec<&ZoneKey> {
         let active: Vec<(&ZoneKey, &KeyMeta)> = self.keys.iter().zip(&self.meta).filter(|(_, m)| m.timing.is_active(now)).collect();
-        let zsk: Vec<&ZoneKey> = active.iter().filter(|(k, _)| !k.ksk).map(|(k, _)| *k).collect();
-        if !zsk.is_empty() {
-            return zsk;
+        let mut out: Vec<&ZoneKey> = Vec::new();
+        for (first, _) in &active {
+            let algorithm = first.dnskey.algorithm();
+            if out.iter().any(|k| k.dnskey.algorithm() == algorithm) {
+                continue;
+            }
+            let same = || active.iter().filter(|(k, _)| k.dnskey.algorithm() == algorithm);
+            if same().any(|(k, _)| !k.ksk) {
+                out.extend(same().filter(|(k, _)| !k.ksk).map(|(k, _)| *k));
+            } else {
+                let newest = same().filter_map(|(_, m)| m.timing.active).max();
+                out.extend(same().filter(|(_, m)| m.timing.active == newest).map(|(k, _)| *k));
+            }
         }
-        let newest = active.iter().filter_map(|(_, m)| m.timing.active).max();
-        active.iter().filter(|(_, m)| m.timing.active == newest).map(|(k, _)| *k).collect()
+        out
     }
 
     /// KSKs the parent should have a DS for at `now`: the newest active one(s).
     fn parent_keys(&self, now: u64) -> Vec<&ZoneKey> {
-        let ksks: Vec<(&ZoneKey, &KeyMeta)> = self.keys.iter().zip(&self.meta).filter(|(k, m)| k.ksk && m.timing.is_active(now)).collect();
+        let ksks: Vec<(&ZoneKey, &KeyMeta)> = self.keys.iter().zip(&self.meta).filter(|(k, m)| k.ksk && m.timing.wants_ds(now)).collect();
         let newest = ksks.iter().filter_map(|(_, m)| m.timing.active).max();
         ksks.iter().filter(|(_, m)| m.timing.active == newest).map(|(k, _)| *k).collect()
     }
@@ -213,7 +224,7 @@ impl ZoneSigner {
     /// removed take effect at the next signing (see [`ZoneSigner::keys_match`]).
     pub fn rollover_step(&mut self, zone: &Name, dnskey_ttl: u32, max_zone_ttl: u32, now: u64) -> Result<Vec<String>, String> {
         let c = &self.cfg;
-        if c.zsk_lifetime.is_zero() && c.ksk_lifetime.is_zero() {
+        if c.zsk_lifetime.is_zero() && c.ksk_lifetime.is_zero() && !c.algorithm_rollover {
             return Ok(Vec::new());
         }
         // ds_seen may have been written by `easydns dnssec ds-seen` meanwhile
@@ -229,7 +240,7 @@ impl ZoneSigner {
                 m.managed = true;
             }
         }
-        let policy = crate::keymgr::Policy {
+        let mut policy = crate::keymgr::Policy {
             zsk_lifetime: c.zsk_lifetime.as_secs(),
             ksk_lifetime: c.ksk_lifetime.as_secs(),
             propagation: c.propagation_delay.as_secs(),
@@ -237,15 +248,22 @@ impl ZoneSigner {
             dnskey_ttl: u64::from(dnskey_ttl),
             max_zone_ttl: u64::from(max_zone_ttl),
         };
+        let mut log = Vec::new();
+        let prefix = zone_prefix(zone);
+        self.algorithm_step(&policy, &prefix, now, &mut log)?;
+        if crate::keymgr::algorithm_change_active(&self.key_plan()) {
+            // one change at a time: no new keys of either algorithm now
+            (policy.zsk_lifetime, policy.ksk_lifetime) = (0, 0);
+        }
         let triples: Vec<(u16, Role, Timing)> = self.keys.iter().zip(&self.meta).map(|(k, m)| (k.tag, m.role, m.timing.clone())).collect();
         let actions = crate::keymgr::plan_with_tags(&triples, &policy, now);
-        let mut log = Vec::new();
         let mut removals = Vec::new();
-        let prefix = zone_prefix(zone);
         for a in actions {
             match a {
                 crate::keymgr::Action::Successor { of, role, timing } => {
-                    let (key, meta) = Self::new_key(&self.cfg, &self.keys_dir, &prefix, role, timing)?;
+                    // never another algorithm than the key it replaces: that is a different procedure
+                    let algorithm = self.keys[of].algorithm();
+                    let (key, meta) = Self::new_key(algorithm, &self.keys_dir, &prefix, role, timing)?;
                     log.push(format!(
                         "{} {} published as successor of {}, active from {}",
                         role.as_str(),
@@ -295,12 +313,84 @@ impl ZoneSigner {
         Ok(log)
     }
 
+    fn key_plan(&self) -> Vec<(u16, u8, Role, Timing)> {
+        self.keys.iter().zip(&self.meta).map(|(k, m)| (k.tag, u8::from(k.dnskey.algorithm()), m.role, m.timing.clone())).collect()
+    }
+
+    /// Start or finish a change of the algorithm (`algorithm_rollover`).
+    fn algorithm_step(&mut self, p: &crate::keymgr::Policy, prefix: &str, now: u64, log: &mut Vec<String>) -> Result<(), String> {
+        use crate::keymgr::AlgorithmStep;
+        // one that was started is finished even if the option is switched off
+        if !self.cfg.algorithm_rollover && !crate::keymgr::algorithm_change_active(&self.key_plan()) {
+            return Ok(());
+        }
+        let target = if self.cfg.algorithm_rollover { Some(self.cfg.algorithm) } else { None };
+        let number = match target {
+            Some(a) => u8::from(a.dnssec()),
+            None => 0,
+        };
+        match (crate::keymgr::plan_algorithm(&self.key_plan(), number, p, now), target) {
+            (AlgorithmStep::Start(new), Some(algorithm)) => {
+                let old = self.keys.len();
+                let mut created = Vec::new();
+                for (role, timing) in new {
+                    match Self::new_key(algorithm, &self.keys_dir, prefix, role, timing) {
+                        Ok(k) => created.push(k),
+                        Err(e) => {
+                            // half a set of keys must not be taken for a manual change
+                            for (_, m) in created {
+                                for f in [crate::keymgr::state_path(&m.path), m.path] {
+                                    if let Err(e) = std::fs::remove_file(&f) {
+                                        tracing::error!(file = %f.display(), error = %e, "cannot remove an unused DNSSEC key");
+                                    }
+                                }
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                for (key, meta) in created {
+                    log.push(format!(
+                        "{} {} created to change the algorithm to {:?}: signs now, published at {}",
+                        meta.role.as_str(),
+                        key.tag,
+                        algorithm,
+                        meta.timing.published
+                    ));
+                    for i in 0..old {
+                        if self.meta[i].role == meta.role {
+                            self.meta[i].timing.successor = Some(key.tag);
+                            crate::keymgr::save_timing(&self.meta[i].path, &self.meta[i].timing)?;
+                        }
+                    }
+                    self.keys.push(key);
+                    self.meta.push(meta);
+                }
+            }
+            (AlgorithmStep::Finish(old), _) => {
+                for (i, timing) in old {
+                    crate::keymgr::save_timing(&self.meta[i].path, &timing)?;
+                    log.push(format!(
+                        "{} {} leaves the DNSKEY RRset at {:?} and stops signing at {:?} (algorithm change)",
+                        self.meta[i].role.as_str(),
+                        self.keys[i].tag,
+                        timing.withdrawn,
+                        timing.retired
+                    ));
+                    self.meta[i].timing = timing;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// KSK/CSK successors waiting for their DS at the parent: (tag, expected DS record).
     pub fn pending_ds(&self, zone: &Name, now: u64) -> Vec<(u16, Record)> {
         self.keys
             .iter()
             .zip(&self.meta)
-            .filter(|(k, m)| k.ksk && m.managed && m.timing.ds_seen.is_none() && m.timing.is_active(now))
+            .filter(|(k, m)| k.ksk && m.managed && m.timing.ds_seen.is_none() && m.timing.wants_ds(now))
             .filter(|(k, _)| self.meta.iter().any(|o| o.timing.successor == Some(k.tag)))
             .filter_map(|(k, _)| k.ds_record(zone, 3600).ok().map(|r| (k.tag, r)))
             .collect()
@@ -325,7 +415,11 @@ impl ZoneSigner {
             .zip(&self.meta)
             .map(|(k, m)| {
                 let state = if !m.timing.is_published(now) {
-                    if m.timing.published > now { "pending" } else { "removed" }
+                    match m.timing.is_active(now) {
+                        true => "signing", // not in the DNSKEY RRset (yet, or any more)
+                        false if m.timing.published > now => "pending",
+                        false => "removed",
+                    }
                 } else if m.timing.is_active(now) {
                     "active"
                 } else if m.timing.active.is_some_and(|a| a > now) {
@@ -1070,6 +1164,110 @@ ns.secure IN A 192.0.2.54
         assert_eq!(s2.keys.len(), s.keys.len());
         assert!(s2.keys_match(&z, t6 as u32));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Every RRset must validate with the keys of each algorithm in the DNSKEY RRset alone.
+    fn algorithms_of(z: &Zone, origin: &Name, now: u32) -> BTreeSet<u8> {
+        let all = z.all_records();
+        let keys: Vec<_> = all.iter().filter_map(|r| dns_core::dnssec::dnskey_of(r).cloned()).collect();
+        let sigs: Vec<Record> = all.iter().filter(|r| r.record_type() == RecordType::RRSIG).cloned().collect();
+        let mut sets: BTreeMap<(Name, RecordType), Vec<Record>> = BTreeMap::new();
+        for r in all.iter().filter(|r| r.record_type() != RecordType::RRSIG) {
+            sets.entry((r.name.clone(), r.record_type())).or_default().push(r.clone());
+        }
+        let algs: BTreeSet<u8> = keys.iter().map(|k| u8::from(k.algorithm())).collect();
+        for a in &algs {
+            let only: Vec<_> = keys.iter().filter(|k| u8::from(k.algorithm()) == *a).cloned().collect();
+            for ((n, t), set) in &sets {
+                dns_core::dnssec::verify_rrset(n, set, &sigs, &only, origin, now).unwrap_or_else(|e| panic!("algorithm {a}, {n} {t}: {e}"));
+            }
+        }
+        algs
+    }
+
+    #[test]
+    fn automated_algorithm_rollover() {
+        const DAY: u64 = 86_400;
+        let origin = Name::from_ascii("alg.example.").unwrap();
+        let text = "$TTL 3600\n@ IN SOA ns hm 1 3600 600 86400 300\n@ IN NS ns\nns IN A 192.0.2.1\nwww 86400 IN A 192.0.2.2\n";
+        let src = Zone::from_records(&origin, parse_str(text, &origin, None).unwrap()).unwrap();
+        for split_keys in [false, true] {
+            let dir = std::env::temp_dir().join(format!("edns-alg-{}", rand::random::<u32>()));
+            let mut cfg = DnssecZoneConfig { split_keys, algorithm: KeyAlgorithm::Ecdsap256, ..Default::default() };
+            let mut s = ZoneSigner::load(&cfg, &dir, &origin).unwrap();
+            let per_algorithm = s.keys.len();
+            let mut t = s.meta[0].timing.created + 10;
+            // without the option a different `algorithm` changes nothing
+            cfg.algorithm = KeyAlgorithm::Ed25519;
+            s.cfg = cfg.clone();
+            assert!(s.rollover_step(&origin, 3600, 86_400, t).unwrap().is_empty());
+            cfg.algorithm_rollover = true;
+            for (from, to) in [(13, KeyAlgorithm::Ed25519), (15, KeyAlgorithm::Ecdsap384)] {
+                let to_number = u8::from(to.dnssec());
+                cfg.algorithm = to;
+                s.cfg = cfg.clone();
+                assert_eq!(s.rollover_step(&origin, 3600, 86_400, t).unwrap().len(), per_algorithm);
+                assert_eq!(s.keys.len(), 2 * per_algorithm);
+                let sigs = |s: &ZoneSigner, t: u64| s.sign(&src, t as u32).unwrap();
+                let signed_by = |z: &Zone| -> BTreeSet<u16> {
+                    z.all_records().iter().filter(|r| r.name.to_string() == "www.alg.example.").filter_map(rrsig_info).map(|(_, _, t)| t).collect()
+                };
+                // 1. signatures first, the key itself is not shown and no DS is asked for
+                let z = sigs(&s, t);
+                assert_eq!(algorithms_of(&z, &origin, t as u32), BTreeSet::from([from]));
+                assert_eq!(signed_by(&z).len(), 2);
+                assert!(s.keys_match(&z, t as u32) && s.pending_ds(&origin, t).is_empty());
+                // the plan survives a restart, and nothing new is started meanwhile
+                s = ZoneSigner::load(&cfg, &dir, &origin).unwrap();
+                assert!(s.rollover_step(&origin, 3600, 86_400, t + 60).unwrap().is_empty());
+                // 2. both algorithms complete
+                let t2 = t + DAY + 3600;
+                assert!(!s.keys_match(&z, t2 as u32));
+                let z = sigs(&s, t2);
+                assert_eq!(algorithms_of(&z, &origin, t2 as u32), BTreeSet::from([from, to_number]));
+                assert!(s.pending_ds(&origin, t2).is_empty(), "not everybody knows the new DNSKEY yet");
+                // 3. now the parent may change the DS
+                let t3 = t2 + 7200;
+                assert!(!s.keys_match(&z, t3 as u32), "CDS has to change");
+                let pending = s.pending_ds(&origin, t3);
+                assert_eq!(pending.len(), 1);
+                let new_tag = pending[0].0;
+                assert_eq!(validate_all(&sigs(&s, t3), &origin, t3 as u32).2, BTreeSet::from([new_tag]));
+                assert!(s.rollover_step(&origin, 3600, 86_400, t3 + 300 * DAY).unwrap().is_empty(), "waits for the DS");
+                assert!(s.mark_ds_seen(new_tag, t3 + DAY).unwrap());
+                assert_eq!(s.rollover_step(&origin, 3600, 86_400, t3 + DAY).unwrap().len(), per_algorithm);
+                assert_eq!(algorithms_of(&sigs(&s, t3 + DAY), &origin, (t3 + DAY) as u32).len(), 2);
+                // 4. the old key leaves, its signatures stay for those who still know it
+                let t4 = t3 + 2 * DAY + 3600;
+                let z = sigs(&s, t4);
+                assert_eq!(algorithms_of(&z, &origin, t4 as u32), BTreeSet::from([to_number]));
+                assert_eq!(signed_by(&z).len(), 2);
+                // 5. done
+                let t5 = t4 + 7200;
+                assert_eq!(s.rollover_step(&origin, 3600, 86_400, t5).unwrap().len(), per_algorithm);
+                let z = sigs(&s, t5);
+                assert_eq!(algorithms_of(&z, &origin, t5 as u32), BTreeSet::from([to_number]));
+                assert_eq!(signed_by(&z).len(), 1);
+                assert_eq!(s.keys.len(), per_algorithm);
+                assert!(s.rollover_step(&origin, 3600, 86_400, t5 + DAY).unwrap().is_empty());
+                t = t5 + 2 * DAY;
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_replacement_key_keeps_the_algorithm() {
+        let origin = Name::from_ascii("keep.example.").unwrap();
+        let dir = std::env::temp_dir().join(format!("edns-keep-{}", rand::random::<u32>()));
+        let mut cfg = DnssecZoneConfig { algorithm: KeyAlgorithm::Ecdsap256, ..Default::default() };
+        ZoneSigner::load(&cfg, &dir, &origin).unwrap();
+        cfg.algorithm = KeyAlgorithm::Ed25519;
+        cfg.ksk_lifetime = std::time::Duration::from_secs(86_400);
+        let mut s = ZoneSigner::load(&cfg, &dir, &origin).unwrap();
+        s.rollover_step(&origin, 3600, 3600, now_unix() + 86_400).unwrap();
+        assert_eq!(s.keys.iter().map(|k| k.algorithm()).collect::<Vec<_>>(), [KeyAlgorithm::Ecdsap256; 2]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

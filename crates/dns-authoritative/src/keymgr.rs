@@ -17,6 +17,13 @@
 //!   is kept until the new DS is seen at the parent (`parental_agents` are queried, or
 //!   `easydns dnssec ds-seen` is run) plus the parent's DS TTL and propagation delay.
 //!
+//! * **Algorithm change** (`algorithm_rollover: true`, RFC 6781 section 4.1.4, the
+//!   conservative way that every validator accepts). Keys of the new algorithm first only
+//!   sign; when no answer without their signatures can be cached any more, they enter the
+//!   DNSKEY RRset; when that is known everywhere, CDS/CDNSKEY point to the new KSK. After
+//!   its DS is seen at the parent (and the old DS has expired) the old keys leave the DNSKEY
+//!   RRset, and only when that is known everywhere do they stop signing.
+//!
 //! Removed keys are moved to `<keys_dir>/removed/`.
 use std::path::{Path, PathBuf};
 
@@ -73,18 +80,32 @@ pub struct Timing {
     pub ds_seen: Option<u64>,
     /// Tag of the key that replaces this one.
     pub successor: Option<u16>,
+    /// The key was created to change the algorithm of the zone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_algorithm: bool,
+    /// The parent should have a DS for this key only from this time (algorithm change).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ds_from: Option<u64>,
+    /// Leaves the DNSKEY RRset at this time but goes on signing until `retired`
+    /// (algorithm change).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<u64>,
 }
 
 impl Timing {
     pub fn is_published(&self, now: u64) -> bool {
-        self.published <= now && self.removed.is_none_or(|r| now < r)
+        self.published <= now && self.removed.is_none_or(|r| now < r) && self.withdrawn.is_none_or(|w| now < w)
+    }
+    /// The parent may be asked for a DS of this key.
+    pub fn wants_ds(&self, now: u64) -> bool {
+        self.is_active(now) && self.is_published(now) && self.ds_from.is_none_or(|d| d <= now)
     }
     pub fn is_active(&self, now: u64) -> bool {
         self.active.is_some_and(|a| a <= now) && self.retired.is_none_or(|r| now < r) && self.removed.is_none_or(|r| now < r)
     }
     /// Next planned change after `now`.
     pub fn next_event(&self, now: u64) -> Option<u64> {
-        [Some(self.published), self.active, self.retired, self.removed].into_iter().flatten().filter(|t| *t > now).min()
+        [Some(self.published), self.active, self.retired, self.removed, self.ds_from, self.withdrawn].into_iter().flatten().filter(|t| *t > now).min()
     }
 }
 
@@ -188,7 +209,11 @@ pub fn plan_with_tags(keys: &[(u16, Role, Timing)], p: &Policy, now: u64) -> Vec
             continue;
         }
         let Some(succ) = t.successor else { continue };
-        let Some(seen) = keys.iter().find(|(tag, _, _)| *tag == succ).and_then(|(_, _, s)| s.ds_seen) else { continue };
+        let Some((_, _, next)) = keys.iter().find(|(tag, _, _)| *tag == succ) else { continue };
+        if next.new_algorithm {
+            continue; // see `plan_algorithm`
+        }
+        let Some(seen) = next.ds_seen else { continue };
         let mut old = t.clone();
         let end = seen + p.ds_ttl + p.propagation;
         old.retired = Some(end);
@@ -196,6 +221,65 @@ pub fn plan_with_tags(keys: &[(u16, Role, Timing)], p: &Policy, now: u64) -> Vec
         out.push(Action::Update { index: i, timing: old });
     }
     out
+}
+
+/// What to do next to bring the zone to `target`, a DNSSEC algorithm number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlgorithmStep {
+    /// Every key has the wanted algorithm, or a rollover is waiting for time or for the DS.
+    Nothing,
+    /// Create these keys (role, timeline) with the wanted algorithm.
+    Start(Vec<(Role, Timing)>),
+    /// The new DS is in place: new timelines for the old keys.
+    Finish(Vec<(usize, Timing)>),
+}
+
+/// Plan a change of the algorithm. `keys`: (tag, algorithm, role, timing).
+pub fn plan_algorithm(keys: &[(u16, u8, Role, Timing)], target: u8, p: &Policy, now: u64) -> AlgorithmStep {
+    let live: Vec<usize> = (0..keys.len()).filter(|&i| keys[i].3.removed.is_none()).collect();
+    let incoming = live.iter().find(|&&i| {
+        let (_, alg, role, t) = &keys[i];
+        role.is_ksk() && t.new_algorithm && t.successor.is_none() && live.iter().any(|&o| keys[o].1 != *alg)
+    });
+    if let Some(&new) = incoming {
+        // finish what was started, also when the target was changed meanwhile
+        let (_, alg, _, t) = &keys[new];
+        let Some(seen) = t.ds_seen else { return AlgorithmStep::Nothing };
+        let withdrawn = seen + p.ds_ttl + p.propagation;
+        let end = withdrawn + p.ipub();
+        let old = live.iter().filter(|&&i| keys[i].1 != *alg).map(|&i| {
+            let t = Timing { withdrawn: Some(withdrawn), retired: Some(end), removed: Some(end), ..keys[i].3.clone() };
+            (i, t)
+        });
+        return AlgorithmStep::Finish(old.collect());
+    }
+    let same = live.iter().all(|&i| keys[i].1 == keys[live[0]].1);
+    let settled = live.iter().all(|&i| keys[i].3.is_active(now) && keys[i].3.is_published(now) && keys[i].3.successor.is_none());
+    // different algorithms without a plan of ours: somebody is changing it by hand
+    if live.is_empty() || !same || keys[live[0]].1 == target || !settled || live.len() != keys.len() {
+        return AlgorithmStep::Nothing;
+    }
+    let published = now + p.max_zone_ttl.max(p.dnskey_ttl) + p.propagation;
+    let timing = Timing {
+        created: now,
+        published,
+        active: Some(now),
+        new_algorithm: true,
+        ds_from: Some(published + p.ipub()),
+        ..Default::default()
+    };
+    let mut roles: Vec<Role> = Vec::new();
+    for &i in &live {
+        if !roles.contains(&keys[i].2) {
+            roles.push(keys[i].2);
+        }
+    }
+    AlgorithmStep::Start(roles.into_iter().map(|r| (r, timing.clone())).collect())
+}
+
+/// Is a change of the algorithm under way?
+pub fn algorithm_change_active(keys: &[(u16, u8, Role, Timing)]) -> bool {
+    keys.iter().any(|(_, alg, _, t)| t.new_algorithm && keys.iter().any(|(_, other, _, _)| other != alg))
 }
 
 #[cfg(test)]

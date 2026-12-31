@@ -44,12 +44,53 @@ recursion:
   resolver.
 * Behind a reverse proxy that terminates TLS (nginx, HAProxy, Caddy), use
   `doh_plaintext_behind_proxy: true` and `doh_listen: ["127.0.0.1:8053"]`; HTTP/1.1 and
-  HTTP/2 cleartext (h2c, prior knowledge) are accepted. Note that ACLs then see the
-  proxy's address.
+  HTTP/2 cleartext (h2c, prior knowledge) are accepted. Tell EasyDNS which proxies to believe
+  about the client's address: [Clients behind a reverse proxy](#clients-behind-a-reverse-proxy).
 
 Limits per connection: 100 concurrent HTTP/2 streams, 64 KiB body, 8 KiB headers,
 10 s to receive a request body, `server.tcp_idle_timeout` (minimum 30 s for DoH) for idle
 connections, `server.max_tcp_connections` connections in total.
+
+### Clients behind a reverse proxy
+
+The proxy opens the connection, so without more every DoH client has the address of the proxy: the same
+permissions, the same view, one common rate limit, and one name in the query log. With
+
+```yaml
+tls:
+  doh_listen: ["127.0.0.1:8053"]
+  doh_plaintext_behind_proxy: true
+  doh_trusted_proxies: ["127.0.0.1", "::1"]     # addresses, networks or acl:<name>
+  doh_client_header: x-forwarded-for            # default; or x-real-ip
+```
+
+EasyDNS takes the address from the header the proxy sets, and uses it for `allowed_clients`, views, policies,
+rate limits and logs.
+
+* The header counts only on connections **from** the listed addresses. Anybody else can write what they
+  like into it; it is ignored. `any` or `0.0.0.0/0` is refused as a configuration error.
+* `x-forwarded-for` is read from the right. Addresses of listed proxies are skipped, and the first other one is the
+  client. What a client put there itself stands to the left and has no effect. With two proxies in a row list both.
+* `x-real-ip` holds one address, and the proxy must overwrite what the client sent. Use it only if the proxy sets it always.
+* If the header is missing or cannot be read, the address of the proxy counts.
+* The same works for DoH listeners with their own certificate and for DoH3. DoT and DoQ have no header; the
+  PROXY protocol is not supported.
+* A change takes effect with `easydns reload`.
+
+nginx:
+
+```
+location /dns-query {
+    proxy_pass http://127.0.0.1:8053;
+    proxy_http_version 1.1;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+}
+```
+
+HAProxy: `option forwardfor` in the backend. Caddy: `reverse_proxy /dns-query 127.0.0.1:8053` sets the header by itself.
+
+Check it: `recursion.allowed_clients` without `127.0.0.1` must refuse a client that is not listed and serve one that is;
+the query log shows the client's network.
 
 ### Client configuration
 

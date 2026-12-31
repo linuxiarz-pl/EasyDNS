@@ -315,6 +315,27 @@ impl ZoneEntry {
         })
     }
 
+    /// Do the TSIG keys of this zone still have the same secrets?
+    fn keys_unchanged(&self, ring: &KeyRing) -> bool {
+        let c = &self.config;
+        let one = |have: &Option<TsigKey>, name: &Option<String>| have.as_ref() == name.as_deref().and_then(|n| ring.get_str(n));
+        one(&self.transfer_key, &c.transfer_tsig_key)
+            && one(&self.notify_key, &c.notify_tsig_key)
+            && one(&self.client_key, &c.transfer.tsig_key)
+            && self.update_keys.iter().zip(&c.update_keys).all(|(k, n)| Some(k) == ring.get_str(n))
+    }
+
+    /// Signing was switched on or off: start from what `old` published, so that the serial
+    /// goes on and secondaries get the difference. (With other changes the file is simply
+    /// read anew.)
+    fn continue_from(&self, old: &ZoneEntry) {
+        if self.kind == ZoneKind::Primary && old.kind == ZoneKind::Primary && self.is_signed() != old.is_signed() && self.file == old.file {
+            *self.data.write().unwrap_or_else(|e| e.into_inner()) = old.snapshot_any();
+            let source = lock(&old.source).clone();
+            *lock(&self.source) = source;
+        }
+    }
+
     /// Current snapshot, or `None` if not loaded / expired.
     pub fn current(&self) -> Option<ZoneRef> {
         if self.expired.load(Ordering::Acquire) {
@@ -742,7 +763,8 @@ impl ZoneEntry {
         let keep = |r: &Record| !(signed && dns_core::dnssec::is_dnssec_type(r.record_type()));
         let new = Zone::from_file(&self.file, &self.name, usize::MAX, &keep).map_err(|e| format!("{}: {e}", self.file.display()))?;
         // Without ANAME left, the serial in the file may still be behind the published one.
-        if signed || new.has_aname() || self.alias_file.is_file() {
+        let signing_ended = !new.is_signed() && self.snapshot_any().is_some_and(|z| z.is_signed());
+        if signed || new.has_aname() || self.alias_file.is_file() || signing_ended {
             let changed = self.load_derived(new)?;
             self.loaded_from_file();
             return Ok(changed);
@@ -804,7 +826,8 @@ impl ZoneEntry {
         let previous = match self.snapshot_any() {
             Some(cur) => {
                 let unchanged = lock(&self.source).as_ref().is_some_and(|s| same(s, &src));
-                if unchanged && signatures_ok(&cur) && !dns_core::serial::is_newer(src.serial(), cur.serial()) {
+                let ended = signer.is_none() && cur.is_signed() != src.is_signed();
+                if unchanged && !ended && signatures_ok(&cur) && !dns_core::serial::is_newer(src.serial(), cur.serial()) {
                     return Ok(false);
                 }
                 Some(cur.serial())
@@ -967,7 +990,8 @@ impl ZoneStore {
         for zc in &cfg.zones {
             let reuse =
                 previous.and_then(|p| p.zones.iter().find(|e| serde_json::to_string(&e.config).ok() == serde_json::to_string(zc).ok()));
-            match reuse {
+            // a key that was replaced under the same name needs a new entry too
+            match reuse.filter(|e| e.keys_unchanged(ring)) {
                 Some(e) => {
                     if e.kind == ZoneKind::Primary {
                         match e.load_primary_file() {
@@ -986,6 +1010,7 @@ impl ZoneStore {
                     let mut e = ZoneEntry::new(cfg, zc, ring, Arc::clone(&generation))?;
                     if let Some(old) = previous.and_then(|p| p.zones.iter().find(|z| z.lname == e.lname && z.views == e.views)) {
                         e.queries = Arc::clone(&old.queries);
+                        e.continue_from(old);
                     }
                     let e = Arc::new(e);
                     match e.kind {

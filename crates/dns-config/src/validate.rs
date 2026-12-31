@@ -195,7 +195,7 @@ pub(crate) fn validate(c: &Config) -> Vec<ValidationIssue> {
             } else {
                 v.err(
                     format!("{p}.algorithm"),
-                    "HMAC-MD5 is off; for a client that knows nothing else, define the key under `keys` in YAML with `allow_md5: true`",
+                    "HMAC-MD5 is off; for a client that knows nothing else, define the key under `keys` in YAML, or make it through the API, with `allow_md5: true`",
                 );
             }
         } else if let Err(e) = dns_core::tsig::parse_algorithm(&k.algorithm) {
@@ -541,6 +541,32 @@ pub(crate) fn validate(c: &Config) -> Vec<ValidationIssue> {
         v.err("rate_limit.exempt_clients", e);
     }
 
+    for (i, d) in c.dns64.iter().enumerate() {
+        let p = format!("dns64[{i}]");
+        if !matches!(d.prefix.prefix_len(), 32 | 40 | 48 | 56 | 64 | 96) {
+            v.err(format!("{p}.prefix"), "the length must be 32, 40, 48, 56, 64 or 96 (RFC 6052)");
+        } else if d.prefix.trunc() != d.prefix {
+            v.err(format!("{p}.prefix"), format!("bits outside the prefix are set; did you mean {}?", d.prefix.trunc()));
+        } else if d.prefix.addr().octets()[8] != 0 {
+            v.err(format!("{p}.prefix"), "bits 64 to 71 must be zero (RFC 6052)");
+        }
+        match c.expand_acl(&d.clients) {
+            Err(e) => v.err(format!("{p}.clients"), e),
+            Ok(n) if n.is_empty() => v.warn(format!("{p}.clients"), "empty: nobody gets these addresses"),
+            Ok(_) => {}
+        }
+    }
+    for (i, n) in c.recursion.negative_trust_anchors.iter().enumerate() {
+        match dns_core::names::parse_name(n) {
+            Err(e) => v.err(format!("recursion.negative_trust_anchors[{i}]"), e.to_string()),
+            Ok(n) if n.is_root() => v.err(
+                format!("recursion.negative_trust_anchors[{i}]"),
+                "the root means no validation at all; use dnssec_validation: false",
+            ),
+            Ok(_) => {}
+        }
+    }
+
     // TLS
     let needs_tls = !c.tls.dot_listen.is_empty()
         || (!c.tls.doh_listen.is_empty() && !c.tls.doh_plaintext_behind_proxy)
@@ -555,7 +581,18 @@ pub(crate) fn validate(c: &Config) -> Vec<ValidationIssue> {
             }
         }
     }
+    match c.expand_acl(&c.tls.doh_trusted_proxies) {
+        Err(e) => v.err("tls.doh_trusted_proxies", e),
+        Ok(n) if is_open(&n) => v.err("tls.doh_trusted_proxies", "anybody could claim any address; list the proxies"),
+        Ok(_) => {}
+    }
     if c.tls.doh_plaintext_behind_proxy {
+        if !c.tls.doh_listen.is_empty() && c.tls.doh_trusted_proxies.is_empty() {
+            v.warn(
+                "tls.doh_trusted_proxies",
+                "empty: every DoH client has the address of the proxy, and with it the proxy's permissions and rate limit",
+            );
+        }
         for a in &c.tls.doh_listen {
             if !a.ip().is_loopback() {
                 v.warn("tls.doh_listen", format!("{a}: plaintext DoH on a non-loopback address"));

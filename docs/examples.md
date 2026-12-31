@@ -22,6 +22,7 @@ All addresses are documentation ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113
 | 09 | [09-hidden-primary-bind](../config/examples/09-hidden-primary-bind/) | hidden primary with BIND secondaries, zones from `named.conf` included unchanged, UPDATE forwarding |
 | 10 | [10-small-office](../config/examples/10-small-office/) | hybrid box: local zone + reverse, `/etc/hosts`, Active Directory forwarding, DoT upstreams, block list, API only on the control socket |
 | 11 | [11-alias-and-tls-transfers](../config/examples/11-alias-and-tls-transfers/) | ANAME at the zone apex, transfers only over TLS (primary and secondary), DNS Cookies with a common secret, one record updated by a MikroTik with HMAC-MD5 |
+| 12 | [12-ipv6-only-network](../config/examples/12-ipv6-only-network/) | DNS64 for a network without IPv4, DoH behind nginx with the real client addresses, a DNSSEC exception, RPZ rules by name server |
 
 ## Using an example
 

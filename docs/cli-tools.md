@@ -19,7 +19,9 @@ easydns upstreams list
 easydns blocklists update [--force] | blocklists status        easydns root-hints update
 easydns backup create [-o FILE] [--no-keys] | verify FILE | restore FILE [--dry-run|--to DIR|--yes] | list
 easydns dnssec keygen --zone Z --dir D [--role csk|ksk|zsk] [--algorithm ed25519]
-easydns dnssec ds --zone Z --dir D
+easydns dnssec ds --zone Z --dir D | dnssec ds-seen --zone Z --dir D --tag N
+easydns dnssec nta list | nta add DOMAIN [--minutes 1440] [--reason TEXT] | nta remove DOMAIN
+easydns keys list | create NAME [--algorithm hmac-sha256] [--allow-md5] | rotate NAME | delete NAME
 easydns hash-token TOKEN         easydns tools
 easydns completions bash|zsh|fish|elvish|powershell      easydns man
 ```
@@ -35,6 +37,10 @@ group) decide, and every change is audited with your UID. So after installation
 `sudo`. Without the socket (older server, `api.socket: null`, or `--api URL` given) the CLI
 uses the TCP API on `127.0.0.1:9953` with the local control token
 (`<data_dir>/control.token`) or `--token`, as before.
+
+`easydns keys` makes and renews TSIG keys ([primary.md](primary.md#keys-and-rules-through-the-api)); the secret is
+printed once. `easydns dnssec nta` lists the domains whose DNSSEC the resolver does not check
+([dnssec.md](dnssec.md#negative-trust-anchors-domains-that-are-not-checked)). Both work on the running server, without a reload.
 
 ### Creating a zone
 

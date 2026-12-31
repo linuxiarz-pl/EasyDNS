@@ -1,5 +1,9 @@
 # DNSSEC
 
+Everything below is done in files and on the command line. For a zone without a `dnssec:` block the
+same can be done through the REST API and in EasyDNS Web, see
+[Signing through the API](#signing-through-the-api-and-the-panel).
+
 ## Step by step: signing your domain and registering it with the registrar
 
 Example: zone `example.com` served by EasyDNS as primary (`ns1.example.com`) with one
@@ -138,8 +142,9 @@ unsigned).
 5. Remove the **old** DS at the registrar; wait the DS TTL again.
 6. Delete the old key file from the key directory, `easydns reload`.
 
-Changing the algorithm (e.g. 15 -> 13) works the same way, with the new key generated with
-the new `--algorithm` and `dnssec.algorithm` changed in step 1.
+**Another algorithm** (e.g. 15 -> 13) is not done this way: a new key may not appear in the DNSKEY RRset
+before all signatures made with it are known everywhere. Let the server do it, see
+[Changing the algorithm](#changing-the-algorithm).
 
 ### 9. Turning DNSSEC off safely
 
@@ -175,6 +180,7 @@ zones:
       nsec3_salt: ""                    #           and no salt
       nsec3_opt_out: false              # true: unsigned delegations get no NSEC3 (large TLD-like zones)
       split_keys: false                 # true: generate KSK + ZSK instead of one CSK
+      algorithm_rollover: false         # true: bring existing keys to `algorithm` when it is changed
       zsk_lifetime: 90d                 # automatic rollovers; 0 = manual
       ksk_lifetime: 365d
       propagation_delay: 1h             # time to reach every secondary
@@ -219,11 +225,68 @@ one are adopted as "active since the file was written".
   and then for `parent_ds_ttl` + `propagation_delay`. Without that confirmation the old KSK
   stays forever: a rollover never breaks the chain of trust on its own.
 * A CSK successor also takes over signing the zone data when it becomes active.
-* State: `GET /api/v1/zones/<zone>` -> `dnssec` (keys with state `pending`, `published`,
-  `active`, `retired`, their timeline, `pending_ds`, `next_key_event`). Rollover steps are
+* State: `GET /api/v1/zones/<zone>` -> `dnssec` (keys with state `pending`, `signing`,
+  `published`, `active`, `retired`, their timeline, `pending_ds`, `next_key_event`). Rollover steps are
   logged at WARN level.
-* Algorithm rollovers are not automated (use the manual procedure).
+* A successor has the algorithm of the key it replaces, whatever `algorithm` says; only
+  `algorithm_rollover` changes it.
 * Secondaries simply transfer the signed zone (signing on secondaries is rejected).
+
+### Changing the algorithm
+
+```yaml
+    dnssec:
+      algorithm: ecdsap256              # was ed25519
+      algorithm_rollover: true          # without it `algorithm` counts only for the first key
+```
+
+Then `easydns reload`. The server replaces the keys by itself in the conservative order of RFC 6781
+section 4.1.4, which every validator accepts. Each step begins when nothing older can be in a
+cache any more:
+
+| Step | What happens | Lasts at least |
+|---|---|---|
+| 1 | new keys are made and sign everything, but are not in the DNSKEY RRset (state `signing`) | largest TTL in the zone + `propagation_delay` |
+| 2 | they enter the DNSKEY RRset | DNSKEY TTL + `propagation_delay` |
+| 3 | CDS/CDNSKEY point to the new key; **the DS at the parent is replaced** by the parent itself or by you | until the new DS is seen |
+| 4 | the old DS runs out | `parent_ds_ttl` + `propagation_delay` |
+| 5 | the old keys leave the DNSKEY RRset but go on signing (state `signing`) | DNSKEY TTL + `propagation_delay` |
+| 6 | the old signatures go; the old key files move to `<keys_dir>/removed/` | |
+
+* Step 3 is the only one that may need you: submit the DS from `easydns dnssec ds`, the API or the panel
+  at the registrar. The server looks for it hourly if `parental_agents` is set; otherwise confirm
+  it with `easydns dnssec ds-seen` or `POST /zones/{zone}/dnssec/ds-seen`. Without it everything stays
+  at step 3, with both algorithms valid.
+* KSK and ZSK, or a CSK, are changed together. No other rollover begins meanwhile.
+* The zone has about twice as many signatures until step 6: answers with DO are larger, and the zone needs more memory.
+* `algorithm` can be changed again only when the change under way is over; until then the new wish waits.
+* A zone signed by keys of an algorithm other than `algorithm` keeps them while `algorithm_rollover` is off.
+
+### Signing through the API and the panel
+
+A primary zone whose definition has no `dnssec:` block, also one defined in a file, can be signed
+through the API. The setting is stored in `<data_dir>/api-overlay.yaml` and the keys in
+`<data_dir>/dnssec-keys/<zone>/`; include that directory in backups (`easydns backup create` does).
+
+```bash
+S="sudo curl -s --unix-socket /etc/easydns/data/control.sock -H Content-Type:application/json"
+$S -X PUT  -d '{}' http://localhost/api/v1/zones/example.com/dnssec            # on: ECDSA P-256, one key, NSEC
+$S         http://localhost/api/v1/zones/example.com/dnssec                    # `parent`: what the registrar asks for
+$S -X PUT  -d '{"algorithm":"ed25519"}' http://localhost/api/v1/zones/example.com/dnssec     # change of the algorithm
+$S -X POST -d '{"tag":56013}' http://localhost/api/v1/zones/example.com/dnssec/ds-seen
+$S -X DELETE "http://localhost/api/v1/zones/example.com/dnssec?ds_removed=true"              # off
+```
+
+* `PUT` takes `algorithm`, `denial` (`nsec`, `nsec3`), `split_keys` (only when switching on), `zsk_lifetime_days`,
+  `ksk_lifetime_days` (0, or 7 to 3650) and `parental_agents`. What is missing stays as it is. Changes
+  of the algorithm are always done as described above.
+* `ds-seen` asks the parent zone first and refuses if the DS is not there; `checked_at_parent: false` in the
+  answer means that it could not be asked and your word was taken.
+* Switching off is refused while the parent zone has a DS, and needs `ds_removed=true` as a confirmation
+  that it has been gone for at least a day. Otherwise the domain fails for everybody who validates.
+  The keys stay on disk: switching on again uses them.
+* The serial goes on when signing is switched on or off, so secondaries follow, by IXFR.
+* `dnssec:` in a file wins: the API shows it and does not change it.
 
 ## Reference: validation
 
@@ -266,3 +329,36 @@ wildcard expansion. `aggressive_nsec: false` turns it off (`ednssec`/`etrace` ne
 Counter: `dns_resolver_aggressive_answers_total`.
 
 Diagnostics: `ednssec example.com A` shows each zone cut's state, key tags and the result.
+
+### Negative trust anchors: domains that are not checked
+
+Now and then the owner of a domain breaks its DNSSEC: signatures have expired, or the DS does not fit
+the keys. A validating resolver then answers SERVFAIL, as it must. When you know that it is a mistake
+and not an attack, an exception (RFC 7646) makes the domain reachable without switching validation off
+for all others:
+
+```bash
+easydns dnssec nta add broken.example --minutes 1440 --reason "expired signatures, owner informed"
+easydns dnssec nta list
+easydns dnssec nta remove broken.example
+```
+
+The same is `PUT`, `GET` and `DELETE /api/v1/dnssec/negative-trust-anchors[/{domain}]`, and the page for
+exceptions in EasyDNS Web. Lasting ones, for example for an internal domain that is unsigned but
+exists signed on the Internet, can stand in the file:
+
+```yaml
+recursion:
+  negative_trust_anchors: [corp.example.com]
+```
+
+* It covers the domain and everything below it. Answers count as unsigned: no AD, no SERVFAIL.
+* `--minutes 0` means until it is removed; the default of the command is a day, the maximum a year. An exception ends by
+  itself, also while nobody is looking, and survives a restart until then.
+* When one begins or ends, what the cache holds for the domain is dropped, so it takes effect at once.
+* A trust anchor of your own (`trust_anchors`) below the domain is stronger and is still checked.
+* Names that are forwarded: the upstream is asked with CD=1 not to check them either. Whether it obeys
+  is up to the upstream.
+* The root cannot be excepted; that would be `dnssec_validation: false`.
+* Look at the reason first: `ednssec broken.example A -v`. If other resolvers can validate the domain and yours cannot, do not
+  make an exception; somebody may be forging answers to you.

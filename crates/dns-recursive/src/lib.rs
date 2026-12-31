@@ -191,6 +191,14 @@ impl Resolver {
         Ok(())
     }
 
+    /// Domains whose DNSSEC is not checked, each with the Unix time when that ends. Call
+    /// after `set_trust_anchors`.
+    pub fn set_negative_trust_anchors(&mut self, list: Vec<(Name, Option<u64>)>) {
+        if let Some(v) = &mut self.validator {
+            v.set_negative(list);
+        }
+    }
+
     /// The DNSSEC validator (when validation is on).
     pub fn validator(&self) -> Option<&validator::Validator> {
         self.validator.as_ref()
@@ -298,6 +306,9 @@ impl Resolver {
         use validator::KeyState;
         Box::pin(async move {
             let Some(v) = &self.validator else { return KeyState::Insecure };
+            if v.is_excluded(&zone) {
+                return KeyState::Insecure; // not kept: it has an end
+            }
             if let Some(s) = v.cached(&zone) {
                 return s;
             }
@@ -441,6 +452,9 @@ impl Resolver {
         // Negative answer: a signed SOA and NSEC/NSEC3 proof from the zone of the last name.
         let soa: Vec<Record> = a.authority.iter().filter(|r| r.record_type() == RecordType::SOA).cloned().collect();
         let inside = if qtype == RecordType::DS && !last.is_root() { last.base_name() } else { last.clone() };
+        if v.is_excluded(&inside) {
+            return (Security::Insecure, None);
+        }
         let (zone, keys) = match soa.first().filter(|s| s.name.zone_of(&inside)) {
             Some(s) => match self.validate_rrset(&s.name, &soa, &a.authority, ctx).await {
                 Ok(Some((z, k))) if z.eq_ignore_root(&s.name) => (z, k),

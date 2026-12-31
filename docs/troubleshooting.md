@@ -10,9 +10,11 @@
 | Secondary SERVFAIL | zone expired: `easydns zones show ZONE` -> `last_error`; check primary reachability |
 | "serial is not newer" on reload | increment the SOA serial of the edited zone file |
 | any SERVFAIL or REFUSED | the line `EDE:` in the output of `ed` or `dig` names the reason ([extended-errors.md](extended-errors.md)) |
+| SERVFAIL for one domain, others work | broken DNSSEC there: `ednssec NAME A -v`; exception: `easydns dnssec nta add DOMAIN` ([dnssec.md](dnssec.md#negative-trust-anchors-domains-that-are-not-checked)) |
+| all DoH clients share one rate limit or view | proxy in front: `tls.doh_trusted_proxies` ([secure-dns.md](secure-dns.md#clients-behind-a-reverse-proxy)) |
 | ANAME gives no address | `aliases` in `GET /zones/ZONE` has the error; an authoritative-only server needs `alias.resolvers` ([aname.md](aname.md)) |
 | transfer over TLS fails | `last_error` of the zone; port 853 in `primaries`, the name in the certificate, `CA:FALSE` in a self-signed one; test with `ed @PRIMARY ZONE AXFR +tls +tls-hostname=NAME` |
-| MikroTik cannot update (NOTAUTH) | `allow_md5: true` on the key, defined in YAML; same base64 secret; NTP on the router ([primary.md](primary.md#clients-that-sign-only-with-hmac-md5-mikrotik-routeros)) |
+| MikroTik cannot update (NOTAUTH) | `allow_md5: true` on the key, in YAML or through the API; same base64 secret; NTP on the router ([primary.md](primary.md#clients-that-sign-only-with-hmac-md5-mikrotik-routeros)) |
 | BADCOOKIE again and again | several servers behind one address without a common `server.cookies.secret` |
 | SERVFAIL with DNSSEC on | `ednssec NAME TYPE` shows the failing link; with `+cd` the data is returned unvalidated |
 | `trust anchors: ...` at startup | the `recursion.trust_anchors` file must contain DS or DNSKEY records |

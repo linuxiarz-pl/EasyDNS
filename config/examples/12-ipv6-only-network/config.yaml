@@ -1,0 +1,36 @@
+# Example 12 - resolver for a network without IPv4
+#
+# * clients in 2001:db8:64::/64 have only IPv6 and reach IPv4 through a NAT64 gateway with the prefix
+#   64:ff9b::/96 (docs/dns64.md); the gateway is not part of EasyDNS
+# * DoH is served by nginx on port 443, which passes the address of the client on
+#   (docs/secure-dns.md, "Clients behind a reverse proxy")
+# * one partner domain with broken DNSSEC is not validated (docs/dnssec.md, "Negative trust anchors")
+# * domains served by known bad name servers are blocked (docs/policy.md)
+#
+# test: ed @2001:db8::53 ipv4only.arpa AAAA     from a client: 64:ff9b::c000:aa, 64:ff9b::c000:ab
+#       ed @2001:db8::53 -x 64:ff9b::c000:221
+server:
+  mode: recursive
+  listen: ["[::]:53", "0.0.0.0:53"]
+  data_dir: /etc/easydns/data
+acls:
+  v6only: ["2001:db8:64::/64"]
+  dual: ["2001:db8:1::/64", "192.0.2.0/24"]
+recursion:
+  enabled: true
+  allowed_clients: ["acl:v6only", "acl:dual", "127.0.0.1/32", "::1/128"]
+  dnssec_validation: true
+  use_ipv6_transport: true
+  negative_trust_anchors: [partner.example]    # for good; for a day: easydns dnssec nta add partner.example
+resolution: { default: recursive }
+dns64:
+  - clients: ["acl:v6only"]
+    exclude_ipv4: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]   # not allowed in 64:ff9b::/96
+tls:
+  doh_listen: ["127.0.0.1:8053"]               # nginx: proxy_pass http://127.0.0.1:8053;
+  doh_plaintext_behind_proxy: true
+  doh_trusted_proxies: ["127.0.0.1"]           # its X-Forwarded-For is believed, nobody else's
+zones:
+  - { name: rpz.local, type: primary, file: zones/primary/rpz.local.zone }
+policy:
+  rpz: [ { zone: rpz.local } ]

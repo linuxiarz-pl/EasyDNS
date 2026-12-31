@@ -52,6 +52,9 @@ pub struct Config {
     pub resolution: ResolutionConfig,
     pub cache: CacheConfig,
     pub policy: PolicyConfig,
+    /// Addresses for clients that have only IPv6 (RFC 6147); first match wins.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dns64: Vec<Dns64Config>,
     /// ANAME (ALIAS) records of primary zones.
     pub alias: AliasConfig,
     /// Names answered from hosts files (`/etc/hosts` format) before anything else, like dnsmasq.
@@ -333,6 +336,9 @@ pub struct KeyConfig {
     /// Set when the key was read from a BIND-format key file (`include: [keys.conf]`).
     #[serde(skip)]
     pub imported_from: Option<String>,
+    /// Created through the API.
+    #[serde(skip)]
+    pub from_api: bool,
 }
 
 impl KeyConfig {
@@ -344,6 +350,11 @@ impl KeyConfig {
             dns_core::tsig::TsigKey::new(&self.name, &self.algorithm, secret)
         }
     }
+}
+
+/// The same DNS name, whatever its case and final dot.
+pub fn same_name(a: &str, b: &str) -> bool {
+    a.trim_end_matches('.').eq_ignore_ascii_case(b.trim_end_matches('.'))
 }
 
 fn default_tsig_alg() -> String {
@@ -391,6 +402,13 @@ pub struct RecursionConfig {
     pub trust_anchors: Option<PathBuf>,
     /// Update DNSKEY trust anchors automatically (RFC 5011); state in `<data_dir>/managed-keys.json`.
     pub rfc5011: bool,
+    /// Domains whose DNSSEC is not checked (RFC 7646), for as long as they stand here; ones
+    /// for a limited time are set through the API or `easydns dnssec nta`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub negative_trust_anchors: Vec<String>,
+    /// The ones set through the API.
+    #[serde(skip)]
+    pub api_negative_trust_anchors: Vec<NegativeTrustAnchor>,
     /// Answer from validated NSEC/NSEC3 records in the cache (RFC 8198); needs validation.
     pub aggressive_nsec: bool,
     pub max_depth: u32,
@@ -417,6 +435,8 @@ impl Default for RecursionConfig {
             dnssec_validation: false,
             trust_anchors: None,
             rfc5011: true,
+            negative_trust_anchors: Vec::new(),
+            api_negative_trust_anchors: Vec::new(),
             aggressive_nsec: true,
             max_depth: 30,
             max_queries: 100,
@@ -428,6 +448,19 @@ impl Default for RecursionConfig {
             use_ipv6_transport: false,
         }
     }
+}
+
+/// A domain whose DNSSEC is not checked, usually until its owner has repaired it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NegativeTrustAnchor {
+    pub domain: String,
+    /// Unix time; `None` = until it is removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub created: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -563,6 +596,39 @@ pub struct ZoneConfig {
     /// Primary zone listed in this producer catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_member: Option<String>,
+    /// `dnssec` was switched on through the API, not in a file.
+    #[serde(skip)]
+    pub api_dnssec: bool,
+    /// How many of the last `update_policy` rules come from the API.
+    #[serde(skip)]
+    pub api_update_rules: usize,
+}
+
+/// What the API adds to a primary zone, also to one that is defined in a file.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ZoneAddition {
+    /// Used when the zone's own definition has no `dnssec`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dnssec: Option<DnssecZoneConfig>,
+    /// `update_policy` rules (BIND syntax), after the zone's own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub update_policy: Vec<String>,
+}
+
+impl ZoneConfig {
+    /// Why `update_policy` rules cannot be added to this zone, if so.
+    pub fn update_rules_conflict(&self) -> Option<&'static str> {
+        if self.zone_type != ZoneType::Primary {
+            Some("the zone is a secondary; changes belong on its primary")
+        } else if !self.update_keys.is_empty() {
+            Some("the zone has update_keys, whose holders may change all of it; replace them by update_policy first")
+        } else if self.update_policy.is_empty() && !self.update_acl.is_empty() {
+            Some("the zone takes unsigned updates by address (update_acl alone); a rule would end that")
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -579,6 +645,10 @@ pub struct DnssecZoneConfig {
     /// Directory with private keys (`<zone>.<tag>.<ksk|zsk|csk>.key`), mode 0700.
     pub keys_dir: PathBuf,
     pub algorithm: dns_core::dnssec::KeyAlgorithm,
+    /// Bring existing keys to `algorithm` automatically when it is changed (RFC 6781
+    /// section 4.1.4). Off = `algorithm` only applies to the first key.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub algorithm_rollover: bool,
     /// Generate a combined signing key (CSK) when the directory holds none.
     pub auto_generate: bool,
     #[serde(with = "duration")]
@@ -628,6 +698,7 @@ impl Default for DnssecZoneConfig {
         Self {
             keys_dir: PathBuf::from("keys"),
             algorithm: dns_core::dnssec::KeyAlgorithm::Ed25519,
+            algorithm_rollover: false,
             auto_generate: true,
             signature_validity: Duration::from_secs(14 * 86_400),
             resign_before: Duration::from_secs(7 * 86_400),
@@ -1080,10 +1151,54 @@ pub struct TlsConfig {
     pub doh_listen: Vec<SocketAddr>,
     /// Serve DoH over plain HTTP (only behind a TLS-terminating reverse proxy!).
     pub doh_plaintext_behind_proxy: bool,
+    /// Reverse proxies (addresses, networks, `acl:<name>`) whose `doh_client_header` is
+    /// believed; empty = the client is whoever is connected.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub doh_trusted_proxies: Vec<String>,
+    /// Header with the address of the client.
+    pub doh_client_header: ClientHeader,
     /// DNS-over-QUIC listeners (RFC 9250, UDP, e.g. `0.0.0.0:853`).
     pub doq_listen: Vec<SocketAddr>,
     /// DNS-over-HTTP/3 listeners (UDP, e.g. `0.0.0.0:443`).
     pub doh3_listen: Vec<SocketAddr>,
+}
+
+/// Where a trusted proxy puts the address of its client.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClientHeader {
+    #[default]
+    XForwardedFor,
+    XRealIp,
+}
+
+/// DNS64: AAAA records made from A records.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Dns64Config {
+    /// The prefix the NAT64 gateway translates: /32, /40, /48, /56, /64 or /96.
+    #[serde(default = "default_dns64_prefix")]
+    pub prefix: ipnet::Ipv6Net,
+    /// Clients that get such addresses.
+    pub clients: Vec<String>,
+    /// Real AAAA records in these networks do not count.
+    #[serde(default = "default_dns64_exclude")]
+    pub exclude: Vec<ipnet::Ipv6Net>,
+    /// IPv4 addresses that are not translated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_ipv4: Vec<ipnet::Ipv4Net>,
+    /// Also for answers proven by DNSSEC to clients that ask for the proof (they will take
+    /// the made-up address for a forgery).
+    #[serde(default)]
+    pub break_dnssec: bool,
+}
+
+fn default_dns64_prefix() -> ipnet::Ipv6Net {
+    ipnet::Ipv6Net::new_assert(std::net::Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0, 0), 96)
+}
+
+fn default_dns64_exclude() -> Vec<ipnet::Ipv6Net> {
+    vec![ipnet::Ipv6Net::new_assert(std::net::Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 96)]
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1180,6 +1295,14 @@ pub struct ApiOverlay {
     pub views: Vec<ViewConfig>,
     /// Optional complete rate-limit override; DELETE restores file configuration.
     pub rate_limit: Option<RateLimitConfig>,
+    /// TSIG keys made through the API; the secrets are in files of their own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<KeyConfig>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub negative_trust_anchors: Vec<NegativeTrustAnchor>,
+    /// By zone name (lower case, with the final dot).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub zone_additions: std::collections::BTreeMap<String, ZoneAddition>,
 }
 
 /// CLI-level overrides (highest precedence).
@@ -1334,6 +1457,34 @@ impl Config {
         for z in o.zones {
             if !self.zones.iter().any(|c| c.name.trim_end_matches('.').eq_ignore_ascii_case(z.name.trim_end_matches('.'))) {
                 self.zones.push(z);
+            }
+        }
+        for mut k in o.keys {
+            if !self.keys.iter().any(|c| same_name(&c.name, &k.name)) {
+                k.from_api = true;
+                self.keys.push(k);
+            }
+        }
+        self.recursion.api_negative_trust_anchors = o.negative_trust_anchors;
+        for (name, add) in o.zone_additions {
+            for z in self.zones.iter_mut().filter(|z| same_name(&z.name, &name) && z.zone_type == ZoneType::Primary) {
+                if z.dnssec.is_none() && add.dnssec.is_some() {
+                    z.dnssec = add.dnssec.clone();
+                    z.api_dnssec = true;
+                }
+                if add.update_policy.is_empty() {
+                    continue;
+                }
+                if let Some(why) = z.update_rules_conflict() {
+                    self.import_warnings.push(format!("zone {name}: update rules set through the API are not used: {why}"));
+                    continue;
+                }
+                for r in &add.update_policy {
+                    let rule = update_policy::UpdateRule::parse(r)
+                        .map_err(|message| ConfigError::Parse { file: "api-overlay.yaml".into(), line: None, message })?;
+                    z.update_policy.push(rule);
+                    z.api_update_rules += 1;
+                }
             }
         }
         for u in o.upstreams {

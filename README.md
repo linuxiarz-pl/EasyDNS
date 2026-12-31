@@ -10,10 +10,14 @@ resolver**, a **Forwarder** and any **Hybrid** combination of them - and comes w
 
 **Separate query logs (0.1.9):** `logging.resolver_query` covers forwarding, recursion and non-zone responses; `logging.zone_query` covers all authoritative-zone responses (also external clients and authoritative cache hits). Routing is always separate even when one logger is disabled. Both streams have independent enable flags, categories and rotation. See [query-logging.md](docs/query-logging.md).
 
-## Project status: 0.1.14
+## Project status: 0.1.15
 
 All DNS roles listed below are implemented. The repository includes unit and loopback
 integration tests for DNS, transfers, DNSSEC and the REST API.
+
+Version **0.1.15** adds an automatic change of the DNSSEC algorithm, exceptions from DNSSEC validation
+(negative trust anchors), DNS64, RPZ rules by name server, the real client address for DoH behind a
+proxy, and TSIG keys, update rules and DNSSEC of zones in the REST API.
 
 Version **0.1.14** adds ANAME/ALIAS records, DNS Cookies, Extended DNS Errors, zone transfers over TLS
 and, for single keys, HMAC-MD5 for old update clients such as MikroTik RouterOS.
@@ -61,7 +65,7 @@ state. Normal client/protocol noise remains at DEBUG.
 * serial strategies: increment, unixtime, date (RFC 1982 arithmetic everywhere)
 * **online DNSSEC signing**: Ed25519 / Ed448 / ECDSA P-256/P-384, KSK/ZSK/CSK, **NSEC or
   NSEC3** (RFC 9276 parameters, opt-out), automatic re-signing, stable signatures across
-  restarts, **automated ZSK/KSK rollover** with parent DS checks, **CDS/CDNSKEY**,
+  restarts, **automated ZSK/KSK and algorithm rollover** with parent DS checks, **CDS/CDNSKEY**,
   `easydns dnssec keygen|ds|ds-seen`
 * **catalog zones** (RFC 9432) as producer
 * BIND `named.conf` `zone`/`acl`/`key`/`masters` statements read directly
@@ -86,6 +90,8 @@ state. Normal client/protocol noise remains at DEBUG.
 * **DNSSEC validation**: chain of trust from the IANA root KSKs (or own anchors),
   NSEC and NSEC3 proofs, secure / insecure / bogus / indeterminate, AD and CD bits,
   algorithms 8/10/13/14/15/16, **RFC 5011** automated trust anchor updates
+* **negative trust anchors** (RFC 7646): domains with broken signatures, for a limited time
+* **DNS64** (RFC 6147) for networks with only IPv6 - [docs/dns64.md](docs/dns64.md)
 * **aggressive use of validated NSEC/NSEC3** (RFC 8198): answers inside proven gaps
   without asking upstream; DNAME chain following
 * optional **persistent cache** across restarts
@@ -101,8 +107,8 @@ state. Normal client/protocol noise remains at DEBUG.
   namespaces; private names never leak to the Internet (RFC 6761/6303 local-only names)
 * split-horizon **views** with their own recursion/forwarding policy, block/allow lists
   (exact, suffix, wildcard, regex, hosts files) downloaded by a **built-in scheduler**
-* **RPZ** (response policy zones; QNAME, client-IP, response-IP triggers, from files or
-  AXFR/IXFR feeds), **per-subnet and per-record-type policies** - [docs/policy.md](docs/policy.md)
+* **RPZ** (response policy zones; QNAME, client-IP, response-IP and name server triggers, from
+  files or AXFR/IXFR feeds), **per-subnet and per-record-type policies** - [docs/policy.md](docs/policy.md)
 * **local names from `/etc/hosts`** (and other hosts-format files) answered first, like
   dnsmasq: A/AAAA/PTR, optional domain for bare names, re-read automatically on change -
   [docs/hosts.md](docs/hosts.md)
@@ -284,10 +290,8 @@ Every item of the previous roadmap except the API and benchmark items below - de
 * the last memory gap for large zones (~10 % above BIND): one allocation per name instead of
   one per RRset; signing large zones in place instead of from a list of records (the first
   signing of 100 000 names peaks at ~260 MB)
-* RPZ `NSDNAME` and `NSIP` triggers (need resolver hooks per delegation)
 * catalog zone properties (`group`, `coo` change of ownership) - members are provisioned
   with one template today
-* automated DNSSEC **algorithm** rollover (key rollover within one algorithm is automated)
 * coalescing of the resolver's internal lookups (NS addresses, DNSKEY/DS)
 * conditional forwarding per record type
 * `ed`: `ixfr=SERIAL`, several queries per invocation, real `+multiline`
@@ -362,7 +366,7 @@ restricted permissions, runs unprivileged with `CAP_NET_BIND_SERVICE`. Details: 
 [architecture](docs/architecture.md) - [configuration](docs/configuration.md) -
 [primary](docs/primary.md) - [secondary](docs/secondary.md) - [recursive](docs/recursive.md) -
 [forwarder](docs/forwarder.md) - [hybrid](docs/hybrid.md) - [dnssec](docs/dnssec.md) -
-[security](docs/security.md) - [ANAME/ALIAS](docs/aname.md) -
+[security](docs/security.md) - [ANAME/ALIAS](docs/aname.md) - [DNS64](docs/dns64.md) -
 [DNS Cookies](docs/dns-cookies.md) - [Extended DNS Errors](docs/extended-errors.md) - [api](docs/api.md) - [cli-tools](docs/cli-tools.md) -
 [monitoring](docs/monitoring.md) - [deployment](docs/deployment.md) -
 [troubleshooting](docs/troubleshooting.md) - [testing](docs/testing.md) -

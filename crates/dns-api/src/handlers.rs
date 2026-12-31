@@ -257,13 +257,13 @@ pub struct NewZone {
 // concurrently change different API-overlay resources.
 static OVERLAY_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-fn overlay_guard() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn overlay_guard() -> std::sync::MutexGuard<'static, ()> {
     OVERLAY_WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// Atomically write the overlay and attempt a hot reload. A rejected config is
 /// reverted on disk as well as in memory (the latter is guaranteed by reload).
-fn commit_overlay(st: &ApiState, cfg: &Config, old: &ApiOverlay, new: &ApiOverlay) -> Result<(), Response> {
+pub(crate) fn commit_overlay(st: &ApiState, cfg: &Config, old: &ApiOverlay, new: &ApiOverlay) -> Result<(), Response> {
     persist_overlay(cfg, new)?;
     if let Err(r) = reload(st) {
         if persist_overlay(cfg, old).is_err() {
@@ -391,6 +391,8 @@ pub async fn zone_create(State(st): St, Extension(c): Extension<Caller>, Json(b)
         dnssec: None,
         catalog: None,
         catalog_member: None,
+        api_dnssec: false,
+        api_update_rules: 0,
     });
     match commit_overlay(&st, &rt.cfg, &old, &o) {
         Ok(_) => {
@@ -660,6 +662,8 @@ pub async fn zone_delete(State(st): St, Extension(c): Extension<Caller>, Path(zo
     if o.zones.len() == before {
         return error(StatusCode::CONFLICT, "zone is defined in the configuration file; remove it there");
     }
+    // a zone made later under this name must not inherit them
+    o.zone_additions.remove(&crate::resources::addition_key(&e.name));
     match commit_overlay(&st, &rt.cfg, &old, &o) {
         Ok(()) => {
             // Archive generated content only after the overlay has been removed
@@ -2101,6 +2105,14 @@ pub async fn openapi() -> Response {
         ("/records/search", &["get"], "Find records in all zones by name or data (?q=, ?type=)"),
         ("/records/replace", &["post"], "Replace an address or host name in all primary zones (dry_run to preview)"),
         ("/stats/top", &["get"], "Most asked names, clients, blocked and failing names of the last hour"),
+        ("/zones/{zone}/dnssec", &["get", "put", "delete"], "DNSSEC of a primary zone: keys and DS / switch on or change / switch off (?ds_removed=true)"),
+        ("/zones/{zone}/dnssec/ds-seen", &["post"], "The parent zone has the DS of a new key; go on with the rollover"),
+        ("/zones/{zone}/update-rules", &["get", "put"], "Which TSIG key may change which records (RFC 2136)"),
+        ("/keys", &["get", "post"], "TSIG keys (never their secrets) / create one; the secret is in this answer only"),
+        ("/keys/{name}", &["delete"], "Delete an API-created TSIG key that no zone uses"),
+        ("/keys/{name}/rotate", &["post"], "Give an API-created TSIG key a new secret"),
+        ("/dnssec/negative-trust-anchors", &["get"], "Domains whose DNSSEC is not checked"),
+        ("/dnssec/negative-trust-anchors/{domain}", &["put", "delete"], "Do not check the DNSSEC of a domain (for some minutes) / check it again"),
         ("/policies/pause", &["post", "delete"], "Do not apply block lists for some minutes / apply them again"),
         ("/zones/{zone}/restore", &["post"], "Bring back the records of an earlier serial from the journal"),
         ("/zones/{zone}/records/{id}", &["get", "put", "delete"], "Read / replace / delete one record (If-Match supported)"),

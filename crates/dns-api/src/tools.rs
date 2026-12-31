@@ -403,11 +403,11 @@ fn has_route(ip: IpAddr) -> bool {
     std::net::UdpSocket::bind((any, 0)).and_then(|s| s.connect((ip, 53))).is_ok()
 }
 
-struct Delegation {
+pub(crate) struct Delegation {
     parent: Name,
     ns: BTreeSet<LowerName>,
     /// `None` when the parent did not tell.
-    ds: Option<Vec<Record>>,
+    pub(crate) ds: Option<Vec<Record>>,
 }
 
 /// DS records as a server of the parent zone gives them. This server's own resolution would
@@ -424,7 +424,7 @@ async fn parent_ds(ip: IpAddr, zone: &Name) -> Option<Vec<Record>> {
 }
 
 /// The delegation as the servers of the parent zone give it.
-async fn delegation(rt: &Runtime, zone: &Name) -> Option<Delegation> {
+pub(crate) async fn delegation(rt: &Runtime, zone: &Name) -> Option<Delegation> {
     let own = LowerName::new(zone);
     let mut parent = zone.base_name();
     for _ in 0..4 {

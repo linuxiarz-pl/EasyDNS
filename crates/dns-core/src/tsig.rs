@@ -36,6 +36,19 @@ pub struct TsigKey {
     signer: Option<TSigner>,
 }
 
+/// A new random secret (256 bits), as base64.
+pub fn generate_secret() -> CoreResult<String> {
+    let mut raw = [0u8; 32];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut raw).map_err(|_| CoreError::Invalid("no randomness".into()))?;
+    Ok(data_encoding::BASE64.encode(&raw))
+}
+
+impl PartialEq for TsigKey {
+    fn eq(&self, o: &Self) -> bool {
+        self.name == o.name && self.algorithm == o.algorithm && self.secret == o.secret
+    }
+}
+
 impl std::fmt::Debug for TsigKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TsigKey")

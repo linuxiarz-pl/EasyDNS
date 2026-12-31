@@ -106,6 +106,9 @@ pub fn answer(rt: &Runtime, p: &Parsed, client: IpAddr, udp_limit: Option<usize>
     let entry = rt.zones.find_for(&LowerName::new(&p.qname), p.qtype, view)?;
     let zone = entry.current()?;
     let dnssec_ok = p.edns.is_some_and(|(_, d)| d);
+    if p.qtype == RecordType::AAAA && rt.dns64.index(client).is_some() {
+        return None; // may have to be made from the A records
+    }
     let (rcode, answers, authority, additional) = match zone.lookup(&p.qname, p.qtype, dnssec_ok) {
         Lookup::Answer { answers, additional, authority, .. } => (ResponseCode::NoError, answers, authority, additional),
         Lookup::NoData { soa, proof } => {

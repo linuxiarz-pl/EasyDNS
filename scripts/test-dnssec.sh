@@ -92,8 +92,8 @@ negative() {
   local name="$1" typ="$2" rcode="$3" result
   result="$(dig @127.0.0.1 -p "$PORT" "$name" "$typ" +dnssec +comments +authority +time=2 +tries=1)"
   grep -q "status: $rcode" <<<"$result" || { printf 'Wrong RCODE for %s/%s:\n%s\n' "$name" "$typ" "$result" >&2; exit 1; }
-  grep -q ' NSEC ' <<<"$result" || { echo "NO NSEC in $name/$typ" >&2; exit 1; }
-  grep -q ' RRSIG ' <<<"$result" || { echo "NO RRSIG in $name/$typ" >&2; exit 1; }
+  grep -q '[[:space:]]NSEC[[:space:]]' <<<"$result" || { echo "NO NSEC in $name/$typ" >&2; exit 1; }
+  grep -q '[[:space:]]RRSIG[[:space:]]' <<<"$result" || { echo "NO RRSIG in $name/$typ" >&2; exit 1; }
   echo "PASS dig $name/$typ ($rcode with proof)"
 }
 
@@ -126,7 +126,7 @@ for pair in \
   if ! delv @127.0.0.1 -p "$PORT" -a "$TMP/anchor.conf" +root=example.test. "$name" "$typ" >"$TMP/delv.log" 2>&1; then
     echo "FAIL delv $pair" >&2; cat "$TMP/delv.log" >&2; exit 1
   fi
-  if grep -Eiq 'broken trust chain|no valid RRSIG|resolution failed|validation failure' "$TMP/delv.log"; then
+  if grep -Eiq 'broken trust chain|no valid RRSIG|validation failure' "$TMP/delv.log" || ! grep -q 'fully validated' "$TMP/delv.log"; then
     echo "FAIL delv $pair" >&2; cat "$TMP/delv.log" >&2; exit 1
   fi
   echo "PASS delv $pair"

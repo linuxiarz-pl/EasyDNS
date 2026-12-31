@@ -293,6 +293,19 @@ impl Server {
                 }
             }));
         }
+        // Negative trust anchors end by themselves.
+        {
+            let shared = Arc::clone(&shared);
+            let mut rx = rx.clone();
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => shared.refresh_unchecked(),
+                        _ = rx.changed() => return,
+                    }
+                }
+            }));
+        }
         // Addresses of ANAME targets.
         tasks.push(tokio::spawn(crate::aliases::run(Arc::clone(&shared), rx.clone())));
         // RFC 5011 trust anchor maintenance.
@@ -433,7 +446,12 @@ impl ServerHandle {
         if cfg.server.udp_sockets != old.cfg.server.udp_sockets || cfg.server.max_inflight != old.cfg.server.max_inflight {
             report.restart_required.push("server.udp_sockets/max_inflight".into());
         }
-        if serde_json::to_string(&cfg.tls).ok() != serde_json::to_string(&old.cfg.tls).ok() {
+        // which proxies are believed is looked up for every request
+        let tls = |c: &Config| {
+            let t = dns_config::TlsConfig { doh_trusted_proxies: Vec::new(), doh_client_header: Default::default(), ..c.tls.clone() };
+            serde_json::to_string(&t).ok()
+        };
+        if tls(&cfg) != tls(&old.cfg) {
             report.restart_required.push("tls".into());
         }
         if cfg.api.listen != old.cfg.api.listen || cfg.metrics.listen != old.cfg.metrics.listen {

@@ -37,6 +37,9 @@ pub struct Runtime {
     pub resolver: Option<Arc<dns_recursive::Resolver>>,
     /// Hosts files (`hosts:`), answered before local zones.
     pub hosts: crate::hosts::HostsStore,
+    pub dns64: crate::dns64::Dns64,
+    /// Proxies whose word about the client's address counts (DoH).
+    pub doh_proxies: Acl,
 }
 
 impl Runtime {
@@ -71,6 +74,7 @@ impl Runtime {
                     crate::trust_anchors::apply(&mut m, v);
                 }
             }
+            r.set_negative_trust_anchors(crate::router::negative_trust_anchors(&cfg)?);
             Some(Arc::new(r))
         } else {
             None
@@ -116,6 +120,8 @@ impl Runtime {
         let rpz = crate::rpz::RpzSet::build(&cfg.policy.rpz, &zones)?;
         let rt = Runtime {
             hosts,
+            dns64: crate::dns64::Dns64::build(&cfg)?,
+            doh_proxies: Acl(cfg.expand_acl(&cfg.tls.doh_trusted_proxies)?),
             recursion_acl,
             views,
             ratelimit,
@@ -153,6 +159,9 @@ impl Runtime {
         for r in self.router.rules.iter().filter(|r| !r.clients.is_empty()) {
             r.clients.contains(ip).hash(&mut h);
         }
+        if !self.dns64.is_empty() {
+            self.dns64.index(ip).hash(&mut h);
+        }
         stream.hash(&mut h);
         h.finish()
     }
@@ -177,6 +186,8 @@ pub struct Shared {
     /// Block lists are not applied until this Unix time; 0 = not paused. Not stored, so
     /// blocking is on again after a restart.
     paused_until: std::sync::atomic::AtomicU64,
+    /// Negative trust anchors in force when last looked at (see `refresh_unchecked`).
+    unchecked: std::sync::Mutex<Vec<dns_core::proto::rr::Name>>,
     /// `Alt-Svc` advertised by DoH (HTTP/1.1, HTTP/2) when a DoH3 listener exists.
     /// Set once the DoH3 listener is bound (its real port).
     pub alt_svc: std::sync::OnceLock<hyper::header::HeaderValue>,
@@ -204,6 +215,7 @@ impl Shared {
             packet_cache,
             top: crate::top::Top::default(),
             paused_until: std::sync::atomic::AtomicU64::new(0),
+            unchecked: std::sync::Mutex::new(unchecked_now(&rt)),
             metrics,
             cache,
             runtime: RwLock::new(Arc::new(rt)),
@@ -232,6 +244,22 @@ impl Shared {
         if !new.logging.top_queries || full(old) && !full(new) {
             self.top.clear();
         }
+    }
+
+    /// When a negative trust anchor came or went (its time may also simply be over), forget
+    /// what was answered for that domain under the other rule.
+    pub fn refresh_unchecked(&self) {
+        let now = unchecked_now(&self.rt());
+        let mut before = self.unchecked.lock().unwrap_or_else(|e| e.into_inner());
+        if *before == now {
+            return;
+        }
+        for n in before.iter().filter(|n| !now.contains(n)).chain(now.iter().filter(|n| !before.contains(n))) {
+            let removed = self.cache.clear_domain(n);
+            tracing::info!(domain = %n, unchecked = now.contains(n), removed, "negative trust anchor changed");
+        }
+        *before = now;
+        self.packet_cache.invalidate();
     }
 
     /// Until when block lists are not applied (Unix time), if they are paused now.
@@ -272,6 +300,7 @@ impl Shared {
         self.forget_top(&g.cfg, &rt.cfg);
         *g = Arc::new(rt);
         drop(g);
+        self.refresh_unchecked();
         self.packet_cache.invalidate();
         true
     }
@@ -281,9 +310,15 @@ impl Shared {
         self.forget_top(&g.cfg, &rt.cfg);
         *g = Arc::new(rt);
         drop(g);
+        self.refresh_unchecked();
         // policies, views, ACLs or forwarders may have changed
         self.packet_cache.invalidate();
     }
+}
+
+fn unchecked_now(rt: &Runtime) -> Vec<dns_core::proto::rr::Name> {
+    let now = unix_now();
+    rt.router.unchecked.iter().filter(|(_, until)| until.is_none_or(|u| now < u)).map(|(n, _)| n.clone()).collect()
 }
 
 fn unix_now() -> u64 {

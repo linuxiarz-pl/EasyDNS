@@ -11,6 +11,7 @@
 mod auth;
 mod changes;
 mod handlers;
+mod resources;
 mod tools;
 
 use std::net::SocketAddr;
@@ -18,7 +19,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use dns_server::ServerHandle;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -46,6 +47,7 @@ pub fn unix_router(state: Arc<ApiState>) -> Router {
 fn routes() -> Router<Arc<ApiState>> {
     use changes::*;
     use handlers::*;
+    use resources::*;
     use tools::*;
     let v1 = Router::new()
         .route("/status", get(status))
@@ -62,6 +64,14 @@ fn routes() -> Router<Arc<ApiState>> {
         .route("/zones/{zone}/check", get(zone_check))
         .route("/records/search", get(records_search))
         .route("/records/replace", post(records_replace))
+        .route("/zones/{zone}/dnssec", get(dnssec_get).put(dnssec_put).delete(dnssec_delete))
+        .route("/zones/{zone}/dnssec/ds-seen", post(dnssec_ds_seen))
+        .route("/zones/{zone}/update-rules", get(update_rules_get).put(update_rules_put))
+        .route("/keys", get(keys_list).post(key_create))
+        .route("/keys/{name}", delete(key_delete))
+        .route("/keys/{name}/rotate", post(key_rotate))
+        .route("/dnssec/negative-trust-anchors", get(nta_list))
+        .route("/dnssec/negative-trust-anchors/{domain}", put(nta_put).delete(nta_delete))
         .route("/stats/top", get(stats_top))
         .route("/zones/{zone}/restore", post(zone_restore))
         .route("/zones/{zone}/records/{id}", get(record_show).put(record_update).delete(record_delete))

@@ -170,6 +170,7 @@ async fn doh3_request(shared: &Shared, req: &http::Request<()>, stream: &mut H3S
     if req.uri().path() != "/dns-query" {
         return reply(404, "text/plain", "not found\n");
     }
+    let peer = crate::tls::doh_client(&shared.rt(), req.headers(), peer);
     let msg = match *req.method() {
         http::Method::GET => match dns_param(req.uri().query()) {
             Ok(b) => b,

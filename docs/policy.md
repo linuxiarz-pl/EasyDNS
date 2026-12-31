@@ -11,7 +11,8 @@ answers from local zones are not filtered):
 1. hosts files, local zones, local-only names,
 2. **response policy zones** (`policy.rpz`, in order; client-IP and QNAME triggers),
 3. **block lists** with the client's policy (`policy.client_policies`) and blocked types,
-4. resolution, then RPZ **response-IP** triggers on the addresses in the answer.
+4. resolution, then RPZ **response-IP** triggers on the addresses in the answer and **name server**
+   triggers on the servers it comes from.
 
 ## Block lists and automatic updates
 
@@ -84,12 +85,32 @@ policy:
 | `32.66.100.51.198.rpz-ip CNAME *.` | answers containing 198.51.100.66 become NODATA |
 | `48.zz.1.db8.2001.rpz-ip CNAME .` | answers in 2001:db8:1::/48 become NXDOMAIN |
 | `24.0.113.0.203.rpz-client-ip CNAME rpz-drop.` | clients in 203.0.113.0/24 get no answers |
+| `ns.bad.example.rpz-nsdname CNAME .` | NXDOMAIN for every domain served by `ns.bad.example` |
+| `*.bad.example.rpz-nsdname CNAME .` | the same for every server below `bad.example` |
+| `32.53.100.51.198.rpz-nsip CNAME .` | NXDOMAIN for every domain with a name server at 198.51.100.53 |
 
 Overrides: `policy: nxdomain | nodata | passthru | drop | tcp-only | cname` (with
 `cname_target`) `| disabled` (log only). Matches are logged (target `rpz`) unless `log: false`.
-NSDNAME/NSIP triggers are not supported (counted as "unsupported" when the zone loads).
 A changed zone (reload, API, IXFR from the feed) is applied within 5 seconds; indexes are
 built in the background, never while answering.
+
+### Rules about name servers (`rpz-nsdname`, `rpz-nsip`)
+
+Whoever registers hundreds of throw-away domains usually runs them on a few name servers. These rules
+stop all of them at once, also those registered tomorrow.
+
+* Looked at are the name servers of the zones the name is in and of those above it, for the asked name and for the
+  end of its CNAME chain. Servers of top-level domains do not count, and at most 16 servers are looked at.
+* The rules need the answer, so the name is resolved first. When several RPZ zones have a matching rule, the first zone in
+  `policy.rpz` wins, as with the other triggers; inside one zone a client-IP or QNAME rule comes first, then
+  response IP, then name server name, then name server address.
+* **Cost.** The names, and for `rpz-nsip` the addresses, of the servers have to be looked up. That
+  happens only while such rules exist, and only for answers that do not come from the answer cache; what
+  is found is cached. If it takes more than 3 s, the answer goes out without these rules and a warning is logged.
+* A forwarder has to ask its upstream for the servers. An upstream that does not answer NS questions makes the
+  rules ineffective.
+* A name server used by many innocent domains as well (a registrar, a large provider) blocks them all. Try a new
+  rule with `policy: disabled` first, which only logs.
 
 ## Response rate limiting (RRL)
 

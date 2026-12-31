@@ -1,5 +1,25 @@
 # Performance: EasyDNS vs BIND 9 (estimates and measurements)
 
+### 0.1.15 compared with 0.1.10 and 0.1.14
+
+0.1.10 is the last version before zone history, zone checks, ANAME, DNS cookies, extended
+errors, DNS64 and the other functions added since. Each server ran alone on **one** core,
+kept full by three load generators on other cores, so CPU time per query is the cost of
+the server itself. Medians of four interleaved runs of 3 seconds; one core of a desktop
+with 14 threads, all three versions built the same way, new functions at their defaults.
+
+| Work | 0.1.10 | 0.1.14 | 0.1.15 |
+|---|---:|---:|---:|
+| Own zone, repeated names | 3.07 us | 3.03 us | 3.03 us |
+| Own zone, every name different (NXDOMAIN) | 4.18 us | 4.09 us | 4.19 us |
+| Forwarded, from the cache | 2.96 us | 3.12 us | 2.97 us |
+| Memory of the process under load (anonymous) | 6.2 MB | 6.3 MB | 5.2 MB |
+
+Runs of the same version differ by up to 8 % (and the first round, on a cool processor,
+was faster for all), so the differences in the table are noise: the functions added since
+0.1.10 cost nothing that can be measured while they are off. `RSS` in `top` can show a
+few MB more for 0.1.15: these are pages of the program file, which the system can drop.
+
 ### 0.1.9 query-log overhead
 
 #### Before the second optimization (user benchmark, 2026-12-02)

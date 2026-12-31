@@ -1,15 +1,11 @@
-# Known issues and limitations (0.1.14)
+# Known issues and limitations (0.1.15)
 
 Items that are **not** implemented are listed explicitly; none of them is faked by a stub.
 
 ## Not implemented
 
-- **RPZ `NSDNAME` / `NSIP` triggers** - zones using them load; those rules are reported and
-  ignored. QNAME, client-IP and response-IP triggers work.
 - **Catalog zone properties** (`group`, `coo`) - producers do not write them, consumers
   ignore them; every member is provisioned with the consumer's template.
-- **DNSSEC algorithm rollover** - key rollover within one algorithm is automated; changing
-  the algorithm is a manual procedure (docs/dnssec.md).
 - **Memory of large zones** - about 10-30 % above BIND 9.18 (1 M records: 350 MB vs 311 MB;
   100 000 signed names: 220 MB vs 172 MB). The first signing of a large zone needs about
   20 % more memory than serving it (100 000 names: ~260 MB while signing).
@@ -18,6 +14,7 @@ Items that are **not** implemented are listed explicitly; none of them is faked 
 - BIND `view` statements in included `named.conf` files - an error; translate views to
   `resolution.views` (docs/migration-from-bind.md).
 - Conditional forwarding per record type.
+- Kerberos (GSS-TSIG), keys in an HSM (PKCS #11), dnstap, views by country: not planned.
 - API token management endpoints, JWT/mTLS, user accounts.
 
 ## Limitations
@@ -48,8 +45,14 @@ Items that are **not** implemented are listed explicitly; none of them is faked 
 - DoQ/DoH3 do not accept 0-RTT data (replay protection); clients fall back to 1-RTT.
 - IP-only dynamic updates (`update_acl` without keys) trust the UDP source address, which
   can be spoofed on networks without ingress filtering - keep such lists to single hosts.
-- DoH behind a TLS-terminating proxy sees the proxy's address (no `X-Forwarded-For`/PROXY
-  protocol support), so ACLs and rate limits apply to the proxy.
+- DoH behind a TLS-terminating proxy sees the proxy's address unless `tls.doh_trusted_proxies` lists it.
+  The PROXY protocol is not supported, so DoT behind a proxy always has the address of the proxy.
+- The automatic change of the DNSSEC algorithm has been tested with a simulated clock and local
+  servers, not yet with a real registry.
+- RPZ rules about name servers look at the servers the resolver is told by the zones, at most 16, and are
+  skipped when finding them takes more than 3 s. Behind a forwarder they depend on its answers for NS.
+- DNS64 has no `suffix`, and does not translate packets; a NAT64 gateway is needed.
+- Going back to 0.1.14 needs `api-overlay.yaml` without `keys`, `negative_trust_anchors` and `zone_additions`.
 - Rate limiting is per client prefix (IPv4 /32, IPv6 /56) and optionally global; response RRL
   (`rate_limit.responses`) is off by default.
 - Query coalescing covers whole client questions; the resolver's internal lookups (NS addresses, DNSKEY/DS) are not de-duplicated.

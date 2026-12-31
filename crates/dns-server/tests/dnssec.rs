@@ -190,6 +190,39 @@ resolution: {{ default: recursive }}
     assert_eq!(m.metadata.response_code, ResponseCode::NoError, "CD=1 returns unvalidated data");
     assert!(!m.metadata.authentic_data);
 
+    // a negative trust anchor (RFC 7646): the domain counts as unsigned, others do not
+    let with_nta = |list: &str, until: Option<u64>| {
+        let text = yaml.replace("dnssec_validation: true", &format!("dnssec_validation: true{list}"));
+        let mut cfg = dns_config::Config::from_str_any(&text, "nta").unwrap();
+        cfg.server.base_dir = Some(rdir.clone());
+        cfg.recursion.api_negative_trust_anchors.extend(until.map(|u| dns_config::NegativeTrustAnchor {
+            domain: "Bogus.ZZ".into(),
+            until: Some(u),
+            reason: None,
+            created: 0,
+        }));
+        cfg
+    };
+    r.reload_with(with_nta(", negative_trust_anchors: [bogus.zz]", None)).unwrap();
+    for _ in 0..2 {
+        let m = q_opts(s, "www.bogus.zz.", RecordType::A, ad.clone()).await;
+        assert_eq!(m.metadata.response_code, ResponseCode::NoError, "{m:?}");
+        assert!(!m.metadata.authentic_data && !m.answers.is_empty());
+        let m = q_opts(s, "nope.bogus.zz.", RecordType::A, ad.clone()).await;
+        assert_eq!(m.metadata.response_code, ResponseCode::NXDomain, "negative answers too");
+    }
+    assert!(q_opts(s, "www.example.zz.", RecordType::A, ad.clone()).await.metadata.authentic_data);
+    // gone: what was answered without checking must not live on in a cache
+    r.reload_with(with_nta("", None)).unwrap();
+    assert_eq!(q_opts(s, "www.bogus.zz.", RecordType::A, ad.clone()).await.metadata.response_code, ResponseCode::ServFail);
+    // one with an end, which comes without anybody doing anything
+    r.reload_with(with_nta("", Some(dns_core::tsig::now() + 3))).unwrap();
+    assert_eq!(q_opts(s, "www.bogus.zz.", RecordType::A, ad.clone()).await.metadata.response_code, ResponseCode::NoError);
+    eventually("the end of the negative trust anchor", || async {
+        q_opts(s, "www.bogus.zz.", RecordType::A, ad.clone()).await.metadata.response_code == ResponseCode::ServFail
+    })
+    .await;
+
     // clients without DO still get validated (AD only when requested)
     let m = q(s, "www.example.zz.", RecordType::A).await;
     assert!(m.answers.iter().all(|r| r.record_type() != RecordType::RRSIG));

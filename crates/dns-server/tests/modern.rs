@@ -297,3 +297,52 @@ async fn md5_updates_only_for_a_marked_key() {
     assert!(r.is_err() || r.unwrap().message.metadata.response_code == ResponseCode::NotAuth);
     h.shutdown().await;
 }
+
+/// The address of a DoH client behind a reverse proxy.
+#[tokio::test(flavor = "multi_thread")]
+async fn doh_client_behind_a_proxy() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tmpdir("doh-proxy");
+    write(&dir, "in.zone", ZONE);
+    write(&dir, "out.zone", &ZONE.replace("192.0.2.80", "198.51.100.80"));
+    let yaml = |tls: &str| {
+        format!(
+            "server: {{ listen: [\"127.0.0.1:0\"], data_dir: data }}\napi: {{ enabled: false }}\ntls: {{ doh_listen: [\"127.0.0.1:0\"], doh_plaintext_behind_proxy: true{tls} }}\nresolution: {{ views: [ {{ name: in, clients: [10.0.0.0/8, 127.0.0.1] }}, {{ name: out, clients: [any] }} ] }}\nzones: [ {{ name: example.test, type: primary, file: in.zone, views: [in] }}, {{ name: example.test, type: primary, file: out.zone, views: [out] }} ]\n"
+        )
+    };
+    async fn ask(doh: std::net::SocketAddr, headers: &str) -> Vec<String> {
+        let q = build_query(&n("www.example.test."), RecordType::A, &opts(false)).to_vec().unwrap();
+        let mut s = tokio::net::TcpStream::connect(doh).await.unwrap();
+        let head = format!("POST /dns-query HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\n{headers}\r\n", q.len());
+        s.write_all(&[head.as_bytes(), &q].concat()).await.unwrap();
+        let mut b = Vec::new();
+        s.read_to_end(&mut b).await.unwrap();
+        let at = b.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        answers(&Message::from_vec(&b[at..]).unwrap())
+    }
+    let (inside, outside) = (["A 192.0.2.80"], ["A 198.51.100.80"]);
+    let h = start(&dir, &yaml("")).await;
+    assert_eq!(ask(h.bound.doh[0], "X-Forwarded-For: 203.0.113.9\r\n").await, inside, "nobody is trusted");
+    h.shutdown().await;
+    let h = start(&dir, &yaml(", doh_trusted_proxies: [127.0.0.1, 192.0.2.1]")).await;
+    let doh = h.bound.doh[0];
+    for (headers, want) in [
+        ("", inside),
+        ("X-Forwarded-For: 203.0.113.9\r\n", outside),
+        ("X-Forwarded-For: 203.0.113.9:4711\r\n", outside),
+        ("X-Forwarded-For: [2001:db8::1]:4711\r\n", outside),
+        ("X-Forwarded-For: 10.1.1.1\r\n", inside),
+        // what the client sent itself stands on the left and does not count
+        ("X-Forwarded-For: 10.1.1.1, 203.0.113.9\r\n", outside),
+        ("X-Forwarded-For: 10.1.1.1\r\nX-Forwarded-For: 203.0.113.9, 192.0.2.1\r\n", outside),
+        // not understood: nothing to the left of it is believed either
+        ("X-Forwarded-For: 203.0.113.9, unknown\r\n", inside),
+        ("X-Real-IP: 203.0.113.9\r\n", inside),
+    ] {
+        assert_eq!(ask(doh, headers).await, want, "{headers}");
+    }
+    h.shutdown().await;
+    let h = start(&dir, &yaml(", doh_trusted_proxies: [127.0.0.1], doh_client_header: x-real-ip")).await;
+    assert_eq!(ask(h.bound.doh[0], "X-Real-IP: 203.0.113.9\r\nX-Forwarded-For: 10.1.1.1\r\n").await, outside);
+    h.shutdown().await;
+}

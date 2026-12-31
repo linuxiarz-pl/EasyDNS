@@ -109,6 +109,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: RootHintsCmd,
     },
+    /// TSIG keys (via API)
+    Keys {
+        #[command(subcommand)]
+        cmd: KeysCmd,
+    },
     /// DNSSEC key management
     Dnssec {
         #[command(subcommand)]
@@ -320,6 +325,44 @@ enum DnssecCmd {
         #[arg(long)]
         tag: u16,
     },
+    /// Domains whose DNSSEC the resolver does not check (via API)
+    Nta {
+        #[command(subcommand)]
+        cmd: NtaCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum NtaCmd {
+    List,
+    /// Do not check a domain and everything below it, e.g. while its owner repairs it
+    Add {
+        domain: String,
+        /// For how long; 0 = until removed
+        #[arg(long, default_value_t = 1440)]
+        minutes: u64,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    Remove { domain: String },
+}
+
+#[derive(Subcommand)]
+enum KeysCmd {
+    /// Names, algorithms and uses (never secrets)
+    List,
+    /// Make a key; the secret is printed once
+    Create {
+        name: String,
+        #[arg(long, default_value = "hmac-sha256")]
+        algorithm: String,
+        /// Needed for hmac-md5, which is only for clients that know nothing better
+        #[arg(long)]
+        allow_md5: bool,
+    },
+    /// New secret for a key made through the API; it is printed once
+    Rotate { name: String },
+    Delete { name: String },
 }
 
 #[derive(Subcommand)]
@@ -1152,7 +1195,8 @@ async fn async_main(cli: Cli) -> ExitCode {
         Cmd::Logging { cmd } => logging_api_cmd(&cli, cmd),
         Cmd::Backup { cmd } => backup_cmd(&cli, cmd),
         Cmd::RootHints { cmd: RootHintsCmd::Update { url } } => update_root_hints(&cli, url).await,
-        Cmd::Dnssec { cmd } => dnssec_cmd(cmd),
+        Cmd::Keys { cmd } => keys_cmd(&cli, cmd),
+        Cmd::Dnssec { cmd } => dnssec_cmd(&cli, cmd),
         Cmd::Tools => {
             for (short, long, what) in TOOLS {
                 println!("{short:<8} {long:<14} {what}");
@@ -1179,6 +1223,23 @@ fn api_print(cli: &Cli, method: &str, path: &str, body: Option<&Value>) -> ExitC
     match api(cli, method, path, body) {
         Ok(result) => { show(cli, &result, |v| println!("{}", serde_json::to_string_pretty(v).unwrap_or_default())); ExitCode::SUCCESS }
         Err(e) => e,
+    }
+}
+
+fn keys_cmd(cli: &Cli, cmd: &KeysCmd) -> ExitCode {
+    let path = |name: &str| (!name.contains(['/', '?', '#', '%', ' '])).then(|| format!("/keys/{name}"));
+    let bad = || {
+        eprintln!("easydns: invalid key name");
+        ExitCode::from(2)
+    };
+    match cmd {
+        KeysCmd::List => api_print(cli, "GET", "/keys", None),
+        KeysCmd::Create { name, algorithm, allow_md5 } => {
+            let body = serde_json::json!({ "name": name, "algorithm": algorithm, "allow_md5": allow_md5 });
+            api_print(cli, "POST", "/keys", Some(&body))
+        }
+        KeysCmd::Rotate { name } => path(name).map_or_else(bad, |p| api_print(cli, "POST", &format!("{p}/rotate"), None)),
+        KeysCmd::Delete { name } => path(name).map_or_else(bad, |p| api_print(cli, "DELETE", &p, None)),
     }
 }
 
@@ -1280,7 +1341,7 @@ fn modify_query_config(cli: &Cli, key: &str, val: Value, zones: bool) -> ExitCod
     api_print(cli, "PUT", if zones { "/logging/zone-query" } else { "/logging/resolver-query" }, Some(&q))
 }
 
-fn dnssec_cmd(cmd: &DnssecCmd) -> ExitCode {
+fn dnssec_cmd(cli: &Cli, cmd: &DnssecCmd) -> ExitCode {
     use dns_core::dnssec::{KeyAlgorithm, ZoneKey, key_file_contents, parse_key_file};
     match cmd {
         DnssecCmd::Keygen { zone, dir, role, algorithm } => {
@@ -1319,6 +1380,18 @@ fn dnssec_cmd(cmd: &DnssecCmd) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        DnssecCmd::Nta { cmd } => match cmd {
+            NtaCmd::List => api_print(cli, "GET", "/dnssec/negative-trust-anchors", None),
+            NtaCmd::Add { domain, .. } | NtaCmd::Remove { domain } if dns_core::names::parse_name(domain).is_err() || domain.contains(['/', '?', '#', '%']) => {
+                eprintln!("easydns: invalid domain name");
+                ExitCode::from(2)
+            }
+            NtaCmd::Add { domain, minutes, reason } => {
+                let body = serde_json::json!({ "minutes": minutes, "reason": reason });
+                api_print(cli, "PUT", &format!("/dnssec/negative-trust-anchors/{domain}"), Some(&body))
+            }
+            NtaCmd::Remove { domain } => api_print(cli, "DELETE", &format!("/dnssec/negative-trust-anchors/{domain}"), None),
+        },
         DnssecCmd::DsSeen { zone, dir, tag } => {
             let Ok(z) = dns_core::names::parse_name(zone) else { return ExitCode::from(2) };
             let prefix = if z.is_root() { "root.".to_string() } else { z.to_ascii().to_ascii_lowercase() };

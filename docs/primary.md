@@ -162,6 +162,30 @@ grant|deny <key name> <rule type> [<name>] [<types> ...]
 * Not supported: Kerberos/GSS identities (`krb5-*`, `ms-*`), `tcp-self`, `6to4-self`,
   `external` - `check-config` reports them as errors instead of ignoring them.
 
+### Keys and rules through the API
+
+A device that keeps its own name up to date needs a key and a rule. Both can be made while the server
+runs, without editing files, also for a zone that is defined in a file:
+
+```bash
+easydns keys create office.example.com                       # prints the secret, once
+S="sudo curl -s --unix-socket /etc/easydns/data/control.sock -H Content-Type:application/json"
+$S -X PUT -d '{"rules":["grant office.example.com name office.example.com. A AAAA"]}' \
+   http://localhost/api/v1/zones/example.com/update-rules
+easydns keys list                                            # names and where they are used
+easydns keys rotate office.example.com                       # new secret; the old one ends at once
+easydns keys delete office.example.com                       # refused while a zone uses it
+```
+
+* The secret is shown in the answer that makes it and never again. It is stored in
+  `<data_dir>/tsig-keys/`, readable by the server's user only. Lost secret: `rotate`.
+* `PUT` replaces the rules made through the API. Rules from the file stay and are looked at first.
+* A rule must name a key that exists and a name inside the zone; `grant *` (every key) is only possible in a file.
+* Refused for a zone with `update_keys`, whose holders may change everything anyway, and for one that takes
+  unsigned updates by address alone: a rule would end these. Write `update_policy` in the file there.
+* Old devices such as MikroTik: `easydns keys create router1 --algorithm hmac-md5 --allow-md5`, see below.
+* If the same key name appears in a file later, the file wins.
+
 ### Clients that sign only with HMAC-MD5 (MikroTik RouterOS)
 
 HMAC-MD5 is refused by default. Some devices know nothing else: RouterOS `/tool dns-update`, old
@@ -179,7 +203,7 @@ zones:
 
 * `allow_md5: true` belongs to the key, there is no switch for the whole server. Without it
   `check-config` reports an error for an MD5 key and the server refuses its signatures.
-* The key must be defined under `keys` in YAML. A key file in BIND format (`keys.d/*.conf`) cannot
+* The key must be defined under `keys` in YAML or be made through the API with `allow_md5: true`. A key file in BIND format (`keys.d/*.conf`) cannot
   allow MD5, so that a copied file does not bring it in unnoticed.
 * `check-config` keeps a warning about each such key. No practical forgery of HMAC-MD5 is known, but
   it is outdated; give the key only the record it needs (`update_policy`), and add `update_acl` when

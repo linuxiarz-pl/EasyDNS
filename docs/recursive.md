@@ -24,5 +24,8 @@ resolution: { default: recursive }
   downloads the IANA file, validates it (13 servers) and replaces it atomically.
 * **Access:** recursion only for `allowed_clients` (default loopback). Other clients get
   REFUSED for non-local names; local zones remain visible to them.
+* **DNSSEC exceptions:** `negative_trust_anchors` and `easydns dnssec nta` for domains whose owner broke
+  the signatures ([dnssec.md](dnssec.md#negative-trust-anchors-domains-that-are-not-checked)).
+* **Clients with only IPv6:** [dns64.md](dns64.md).
 * **Offline testing:** set `authority_port` and point `root_hints` at local test servers
   (this is how the integration tests run a root->TLD->authoritative chain on 127.0.0.x).

@@ -229,6 +229,7 @@ pub(crate) fn parse(text: &str, path: &Path, warnings: &mut Vec<String>) -> Resu
                     secret: format!("base64:{secret}"),
                     allow_md5: false,
                     imported_from: Some(path.display().to_string()),
+                    from_api: false,
                 });
             }
             "acl" => {

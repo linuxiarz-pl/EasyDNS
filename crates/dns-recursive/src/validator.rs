@@ -34,6 +34,8 @@ pub enum Anchor {
 pub struct Validator {
     /// Replaceable at run time (RFC 5011 updates).
     anchors: std::sync::RwLock<Vec<(Name, Anchor)>>,
+    /// Domains not to validate (RFC 7646), with the Unix time when that ends.
+    negative: Vec<(Name, Option<u64>)>,
     cache: Mutex<HashMap<Name, (KeyState, Instant)>>,
 }
 
@@ -47,6 +49,11 @@ fn now32() -> u32 {
     dns_core::tsig::now() as u32
 }
 
+/// The closest negative trust anchor of `name` at `now`.
+pub fn excluded_by<'a>(list: &'a [(Name, Option<u64>)], name: &Name, now: u64) -> Option<&'a Name> {
+    list.iter().filter(|(n, until)| until.is_none_or(|u| now < u) && n.zone_of(name)).map(|(n, _)| n).max_by_key(|n| n.num_labels())
+}
+
 impl Validator {
     /// Built-in IANA root anchors.
     pub fn with_root_anchors() -> Self {
@@ -57,7 +64,7 @@ impl Validator {
             anchors.push((Name::root(), Anchor::Key(DNSKEY::new(true, true, false, pk.clone()))));
             i += 1;
         }
-        Self { anchors: std::sync::RwLock::new(anchors), cache: Mutex::new(HashMap::new()) }
+        Self { anchors: std::sync::RwLock::new(anchors), negative: Vec::new(), cache: Mutex::new(HashMap::new()) }
     }
 
     /// Anchors from a zone-file formatted file with DS and/or DNSKEY records.
@@ -73,11 +80,24 @@ impl Validator {
         if anchors.is_empty() {
             return Err("trust anchor file contains no DS or DNSKEY records".into());
         }
-        Ok(Self { anchors: std::sync::RwLock::new(anchors), cache: Mutex::new(HashMap::new()) })
+        Ok(Self { anchors: std::sync::RwLock::new(anchors), negative: Vec::new(), cache: Mutex::new(HashMap::new()) })
     }
 
     fn anchors(&self) -> std::sync::RwLockReadGuard<'_, Vec<(Name, Anchor)>> {
         self.anchors.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn set_negative(&mut self, list: Vec<(Name, Option<u64>)>) {
+        self.negative = list;
+    }
+
+    /// Is `name` at or below a negative trust anchor? A trust anchor below it wins.
+    pub fn is_excluded(&self, name: &Name) -> bool {
+        if self.negative.is_empty() {
+            return false;
+        }
+        let Some(n) = excluded_by(&self.negative, name, dns_core::tsig::now()) else { return false };
+        self.closest_anchor(name).is_none_or(|a| a.num_labels() <= n.num_labels())
     }
 
     /// Current anchors (for RFC 5011 seeding and status).

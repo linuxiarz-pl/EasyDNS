@@ -43,6 +43,8 @@ pub struct Router {
     pub cache: Arc<Cache>,
     /// Identical concurrent cache misses share one upstream/recursive resolution.
     pub flights: Coalescer,
+    /// Negative trust anchors: upstream resolvers are asked not to check these names either.
+    pub unchecked: Vec<(Name, Option<u64>)>,
 }
 
 /// Cache namespace derived from the route definition (stable across reloads).
@@ -50,6 +52,14 @@ fn ns_for(parts: &[&str]) -> u16 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     parts.hash(&mut h);
     (h.finish() as u16) | 0x8000 // never collides with the recursion namespace 0
+}
+
+/// Domains whose DNSSEC is not checked, from the file and from the API.
+pub fn negative_trust_anchors(cfg: &Config) -> Result<Vec<(Name, Option<u64>)>, String> {
+    let r = &cfg.recursion;
+    let listed = r.negative_trust_anchors.iter().map(|d| (d, None));
+    let timed = r.api_negative_trust_anchors.iter().map(|n| (&n.domain, n.until));
+    listed.chain(timed).map(|(d, u)| Ok((dns_core::names::parse_name(d).map_err(|e| format!("negative trust anchor {d}: {e}"))?, u))).collect()
 }
 
 /// Recursion cache namespace.
@@ -115,6 +125,7 @@ impl Router {
             resolver,
             cache,
             flights: Coalescer::default(),
+            unchecked: negative_trust_anchors(cfg)?,
         })
     }
 
@@ -213,6 +224,7 @@ impl Router {
     pub async fn resolve(&self, name: &Name, qtype: RecordType, client: IpAddr, view: Option<&str>, dnssec_ok: bool, cd: bool) -> Answer {
         let vr = view.and_then(|v| self.views.get(v));
         let l = LowerName::new(name);
+        let cd = cd || !self.unchecked.is_empty() && dns_recursive::validator::excluded_by(&self.unchecked, name, dns_core::tsig::now()).is_some();
         let view_rule =
             vr.and_then(|vr| vr.rules.iter().find(|r| r.suffix.zone_of(&l) && (r.clients.is_empty() || r.clients.contains(client))));
         if let Some(rule) = view_rule.or_else(|| self.rule_for(name, client)) {

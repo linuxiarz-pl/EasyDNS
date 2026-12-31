@@ -1,5 +1,39 @@
 # Changelog
 
+## [0.1.15] - DNSSEC and TSIG keys in the API, DNS64, DNSSEC exceptions
+
+### Added
+
+- **Automatic change of the DNSSEC algorithm** (RFC 6781 section 4.1.4) with `dnssec.algorithm_rollover: true`.
+  See [docs/dnssec.md](docs/dnssec.md#changing-the-algorithm).
+- **Negative trust anchors** (RFC 7646): domains whose DNSSEC is not checked, in the file
+  (`recursion.negative_trust_anchors`) or with an end through `easydns dnssec nta` and the API.
+  See [docs/dnssec.md](docs/dnssec.md#negative-trust-anchors-domains-that-are-not-checked).
+- **DNS64** (RFC 6147, RFC 6052) for clients with only IPv6: `dns64`. See [docs/dns64.md](docs/dns64.md).
+- **RPZ rules about name servers**, `rpz-nsdname` and `rpz-nsip`. See [docs/policy.md](docs/policy.md).
+- **Real client address for DoH behind a reverse proxy**: `tls.doh_trusted_proxies`, `tls.doh_client_header`.
+  See [docs/secure-dns.md](docs/secure-dns.md#clients-behind-a-reverse-proxy).
+- API: **TSIG keys** (`/keys`), **update rules** (`/zones/{zone}/update-rules`) and **DNSSEC of a zone**
+  (`/zones/{zone}/dnssec`), also for zones that are defined in a file; `/dnssec/negative-trust-anchors`.
+  See [docs/api.md](docs/api.md).
+- CLI: `easydns keys list|create|rotate|delete`, `easydns dnssec nta list|add|remove`.
+
+### Fixed
+
+- An automatic key rollover made the successor with the configured algorithm even if the old key had
+  another one. The successor now keeps the algorithm of the key it replaces.
+- A TSIG key whose secret was changed under the same name was used with the old secret by zones
+  until a restart; a reload is enough now.
+- Switching DNSSEC of a zone off, or on, could publish other data under an old serial. The serial goes on now,
+  and secondaries get the difference by IXFR.
+
+### Upgrading
+
+No change of the configuration is needed; all new functions are off until they are set. RPZ zones that
+already contain `rpz-nsdname` or `rpz-nsip` rules, which were ignored so far, begin to apply them. `check-config` warns when
+DoH runs behind a proxy without `tls.doh_trusted_proxies`. Before going back to 0.1.14 remove the new
+settings, and `keys`, `negative_trust_anchors` and `zone_additions` from `<data_dir>/api-overlay.yaml`.
+
 ## [0.1.14] - ANAME, DNS Cookies, Extended DNS Errors, transfers over TLS
 
 ### Added

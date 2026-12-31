@@ -28,7 +28,7 @@ Status: **missing** - not implemented; **partial** - implemented with the limits
 | Protocol | Extended DNS Errors (RFC 8914) | done | 17 codes, see [extended-errors.md](extended-errors.md) |
 | Primary | HMAC-MD5 for old clients | done | per key, `allow_md5: true` |
 | Primary | DNSSEC signing | done | NSEC or NSEC3 (opt-out), Ed25519/Ed448/ECDSA, automated ZSK (pre-publication) and KSK (double-KSK) rollover, CDS/CDNSKEY |
-| Primary | DNSSEC algorithm rollover | missing | changing the algorithm is a manual procedure ([dnssec.md](dnssec.md)) |
+| Primary | DNSSEC algorithm rollover | done | `algorithm_rollover`, conservative order of RFC 6781 ([dnssec.md](dnssec.md#changing-the-algorithm)); not yet done with a real registry |
 | Primary | catalog zones (producer) | done | RFC 9432 schema 2; properties (`group`, `coo`) not generated |
 | Secondary | forwarding UPDATE to the primary | done | `allow_update_forwarding`, over TCP, TSIG passed through |
 | Secondary | catalog zones (consumer) | partial | members added/removed at run time; properties (`group`, `coo`) ignored |
@@ -44,7 +44,12 @@ Status: **missing** - not implemented; **partial** - implemented with the limits
 | Policy | rules by record type | done | `policy.block_types`, per-list and per-client `types` |
 | Policy | per-client/per-subnet policies | done | `policy.client_policies`, per-view recursion/forwarding |
 | Local data | hosts files (`/etc/hosts`, dnsmasq style) | done | A/AAAA/PTR from hosts-format files before zones and resolution, auto-reload on change; no DHCP-lease names - see [hosts.md](hosts.md) |
-| Policy | RPZ | partial | QNAME, client-IP and response-IP triggers, all common actions, feeds over AXFR/IXFR; no `NSDNAME`/`NSIP` triggers |
+| Policy | RPZ | done | QNAME, client-IP, response-IP, NSDNAME and NSIP triggers, all common actions, feeds over AXFR/IXFR |
+| Resolver | negative trust anchors (RFC 7646) | done | in the file, or with an end through API and CLI |
+| Resolver | DNS64 (RFC 6147) | done | several prefixes, reverse names; no `suffix` ([dns64.md](dns64.md)) |
+| Transports | client address behind a DoH proxy | done | `X-Forwarded-For` or `X-Real-IP` from listed proxies; no PROXY protocol |
+| API | TSIG keys, update rules, DNSSEC of zones | done | also for zones defined in files |
+| All | Kerberos (GSS-TSIG), keys in an HSM (PKCS #11), dnstap, views by country | not planned | |
 | Policy | response rate limiting (RRL) | done | per client prefix and response class with slip (`rate_limit.responses`) |
 | Transports | DoH over HTTP/2 | done | server: HTTP/2 + HTTP/1.1 (ALPN), h2c behind a proxy |
 | Transports | DoQ / DoH3 | done | server and upstreams; 0-RTT disabled |

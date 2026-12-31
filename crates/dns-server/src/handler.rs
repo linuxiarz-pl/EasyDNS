@@ -546,7 +546,25 @@ async fn handle_query(ctx: &Ctx<'_>, req: &Message, mut resp: Message) -> Reply 
                 }
             }
         }
+        if q.query_type == RecordType::AAAA && resp.metadata.response_code == ResponseCode::NoError {
+            let signed = zone.is_signed();
+            dns64_fill(ctx, req, &qname, &mut resp.answers, &mut resp.authorities, signed, view).await;
+        }
         return ctx.finish(req, resp, Source::Authoritative, None);
+    }
+    // The reverse name of an address made by DNS64 leads to that of the IPv4 address.
+    if q.query_type == RecordType::PTR
+        && let Some(v4) = rt.dns64.reverse(ip, &qname)
+    {
+        let target = Name::from(v4);
+        resp.add_answer(Record::from_rdata(qname, 600, RData::CNAME(dns_core::proto::rr::rdata::CNAME(target.clone()))));
+        ctx.slot.resolved.store(true, std::sync::atomic::Ordering::Relaxed);
+        if may_resolve && req.metadata.recursion_desired {
+            let a = resolve_target(ctx, &target, RecordType::PTR, ip, false, req.metadata.checking_disabled, view).await;
+            resp.answers.extend(a.answers);
+            resp.metadata.response_code = a.rcode;
+        }
+        return ctx.finish(req, resp, Source::Local, Some("dns64"));
     }
 
     // 2. Resolution is only for permitted clients.
@@ -589,10 +607,21 @@ async fn handle_query(ctx: &Ctx<'_>, req: &Message, mut resp: Message) -> Reply 
         return ctx.finish(req, resp, Source::Blocked, Some(&note));
     }
     // 5. Forwarding / recursion.
-    let a = rt.router.resolve(&qname, q.query_type, ip, view, dnssec_ok, req.metadata.checking_disabled).await;
+    let mut a = rt.router.resolve(&qname, q.query_type, ip, view, dnssec_ok, req.metadata.checking_disabled).await;
+    if q.query_type == RecordType::AAAA
+        && matches!(a.rcode, ResponseCode::NoError | ResponseCode::ServFail)
+        && a.security != dns_core::answer::Security::Bogus
+    {
+        let secure = a.security == dns_core::answer::Security::Secure;
+        if dns64_fill(ctx, req, &qname, &mut a.answers, &mut a.authority, secure, view).await {
+            a.rcode = ResponseCode::NoError;
+            a.security = dns_core::answer::Security::Insecure;
+            a.ede = None;
+        }
+    }
     if !passthru
         && !rt.rpz.is_empty()
-        && let Some(hit) = rt.rpz.check_answer(&a.answers)
+        && let Some(hit) = rpz_after(ctx, &a, &qname, view).await
         && let Some(reply) = apply_rpz(ctx, req, &resp, &hit, &qname, q.query_type, dnssec_ok, view).await
     {
         return reply;
@@ -685,6 +714,131 @@ async fn resolve_target(
         out.ede = Some(Ede::dnssec(a.note.as_deref().unwrap_or("DNSSEC validation failed")));
     }
     out
+}
+
+/// DNS64: when there is no usable AAAA record, put ones made from the A records into
+/// `answers`. True if that was done.
+async fn dns64_fill(
+    ctx: &Ctx<'_>,
+    req: &Message,
+    qname: &Name,
+    answers: &mut Vec<Record>,
+    authority: &mut Vec<Record>,
+    secure: bool,
+    view: Option<&str>,
+) -> bool {
+    let Some(rule) = ctx.rt.dns64.rule(ctx.ip()) else { return false };
+    if answers.iter().any(|r| rule.usable(r)) {
+        return false;
+    }
+    let dnssec_ok = req.edns.as_ref().is_some_and(|e| e.flags().dnssec_ok);
+    let cd = req.metadata.checking_disabled;
+    if dnssec_ok && (secure || cd) && !rule.cfg.break_dnssec {
+        return false; // a client that checks for itself would refuse the made-up record
+    }
+    let mut last = qname.clone();
+    for _ in 0..answers.len() {
+        let next = answers.iter().find_map(|r| match &r.data {
+            RData::CNAME(c) if r.name.eq_ignore_root(&last) => Some(c.0.clone()),
+            _ => None,
+        });
+        match next {
+            Some(n) => last = n,
+            None => break,
+        }
+    }
+    ctx.slot.resolved.store(true, std::sync::atomic::Ordering::Relaxed);
+    let a = resolve_target(ctx, &last, RecordType::A, ctx.ip(), false, cd, view).await;
+    if a.rcode != ResponseCode::NoError
+        || ctx.rt.rpz.check_answer(&a.answers).is_some_and(|(_, h)| !matches!(h.action, crate::rpz::Action::Passthru | crate::rpz::Action::Log))
+    {
+        return false;
+    }
+    let made = rule.synthesize(&a.answers, authority);
+    if made.is_empty() {
+        return false;
+    }
+    answers.retain(|r| matches!(r.record_type(), RecordType::CNAME | RecordType::DNAME));
+    answers.extend(made);
+    authority.clear();
+    true
+}
+
+/// RPZ triggers that need the answer: its addresses, and the name servers behind it. The
+/// zone that comes first in the configuration decides.
+async fn rpz_after(ctx: &Ctx<'_>, a: &Answer, qname: &Name, view: Option<&str>) -> Option<crate::rpz::Hit> {
+    let rpz = &ctx.rt.rpz;
+    let by_address = rpz.check_answer(&a.answers);
+    let end = by_address.as_ref().map_or(usize::MAX, |(i, _)| *i);
+    let (by_name, by_ip) = rpz.ns_rules(end);
+    if by_name || by_ip {
+        // servers that do not answer must not hold up the client for long
+        let look = servers_behind(ctx, a, qname, by_ip, view);
+        match tokio::time::timeout(Duration::from_secs(3), look).await {
+            Ok((names, addresses)) => {
+                if let Some(hit) = rpz.check_servers(&names, &addresses, end) {
+                    return Some(hit);
+                }
+            }
+            Err(_) => tracing::warn!(target: "rpz", qname = %qname, "name servers not found in time; rules about them not applied"),
+        }
+    }
+    by_address.map(|(_, h)| h)
+}
+
+/// Name servers of the zones that `qname` and the last name of its CNAME chain are in, and
+/// of the zones above, but not of top-level domains; with their addresses if asked for.
+async fn servers_behind(ctx: &Ctx<'_>, a: &Answer, qname: &Name, addresses: bool, view: Option<&str>) -> (Vec<Name>, Vec<IpAddr>) {
+    const LEVELS: usize = 6;
+    const SERVERS: usize = 16;
+    let ip = ctx.ip();
+    let mut starts = vec![qname.clone()];
+    if let Some(r) = a.answers.iter().rev().find(|r| r.record_type() != RecordType::RRSIG) {
+        starts.push(match &r.data {
+            RData::CNAME(c) => c.0.clone(),
+            _ => r.name.clone(),
+        });
+    }
+    let mut zones: Vec<Name> = Vec::new();
+    for s in starts {
+        let mut n = s.to_lowercase();
+        while n.num_labels() > LEVELS as u8 {
+            n = n.base_name();
+        }
+        while n.num_labels() >= 2 {
+            if !zones.contains(&n) {
+                zones.push(n.clone());
+            }
+            n = n.base_name();
+        }
+    }
+    let mut names: Vec<Name> = Vec::new();
+    for z in &zones {
+        let r = ctx.rt.router.resolve(z, RecordType::NS, ip, view, false, true).await;
+        for r in &r.answers {
+            if let RData::NS(n) = &r.data
+                && names.len() < SERVERS
+                && !names.iter().any(|x| x.eq_ignore_root(&n.0))
+            {
+                names.push(n.0.clone());
+            }
+        }
+    }
+    let mut found = Vec::new();
+    if addresses {
+        for n in &names {
+            let (v4, v6) = tokio::join!(
+                ctx.rt.router.resolve(n, RecordType::A, ip, view, false, true),
+                ctx.rt.router.resolve(n, RecordType::AAAA, ip, view, false, true)
+            );
+            found.extend(v4.answers.iter().chain(&v6.answers).filter_map(|r| match &r.data {
+                RData::A(a) => Some(IpAddr::V4(a.0)),
+                RData::AAAA(a) => Some(IpAddr::V6(a.0)),
+                _ => None,
+            }));
+        }
+    }
+    (names, found)
 }
 
 /// Carry out an RPZ action; `None` = continue normally (passthru, log-only).

@@ -55,7 +55,12 @@ without auth (error), inline secrets, plaintext DoH on non-loopback addresses.
   ([primary.md](primary.md#clients-that-sign-only-with-hmac-md5-mikrotik-routeros)); constant-time MAC check, fudge window,
   every message of a transfer verified (RFC 8945 section 5.3.1 unsigned intermediate rule).
 * Secrets: references (`env:`, `file:`), redacted in `Debug`, never logged. Key files are
-  created with mode 0600 in 0700 directories.
+  created with mode 0600 in 0700 directories. The API returns the secret of a TSIG key once, when it
+  is made or renewed; no endpoint reads it back.
+* `X-Forwarded-For` / `X-Real-IP` count only on connections from `tls.doh_trusted_proxies`, and only the part that a
+  trusted proxy wrote ([secure-dns.md](secure-dns.md#clients-behind-a-reverse-proxy)).
+* DNSSEC exceptions (negative trust anchors) switch a protection off for a domain. They are in the audit log with
+  their reason, and can have an end.
 * DNS Cookies (RFC 7873, on by default) show which UDP clients have a real address, and make forged
   answers to the resolver harder ([dns-cookies.md](dns-cookies.md)).
 * Zone transfers can require TLS 1.3 with a checked certificate or a pinned key; there is no fallback

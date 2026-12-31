@@ -194,7 +194,7 @@ views and include the zone statements without them.
   `name`, `subdomain`, `wildcard`, `zonesub`, `self`, `selfsub`; Kerberos identities are not
   supported).
 * Keys: copy `keys.conf` from BIND into `/etc/easydns/keys.d/` unchanged. Exception: a key with
-  `algorithm hmac-md5` must be written under `keys` in YAML with `allow_md5: true`
+  `algorithm hmac-md5` must be written under `keys` in YAML, or made through the API, with `allow_md5: true`
   ([primary.md](primary.md#clients-that-sign-only-with-hmac-md5-mikrotik-routeros)).
 
 `nsupdate`, DHCP servers and ACME clients (certbot `dns-rfc2136`, acme.sh, lego) work
@@ -206,12 +206,18 @@ Every update is in `<data_dir>/audit.log`.
 RPZ zones are supported: keep the zone (file or secondary feed) and list it in
 `policy.rpz` - `response-policy { zone "rpz.local"; };` becomes
 `policy: { rpz: [ { zone: rpz.local } ] }`, `policy nxdomain` etc. become `policy: nxdomain`.
-QNAME, client-IP and response-IP triggers work; NSDNAME/NSIP triggers do not. Details:
+All triggers work: QNAME, client-IP, response-IP, NSDNAME and NSIP. Details:
 [policy.md](policy.md). Plain block lists (`policy.blocklists`, hosts or domain lists) are
 an alternative; feeds (`url:`) are refreshed by the built-in scheduler
 (`policy.update_interval`) or by `easydns blocklists update`.
 
-## 9. Final checklist
+## 9. DNSSEC exceptions and DNS64
+
+* `validate-except { "corp.example"; };` becomes `recursion: { negative_trust_anchors: [corp.example] }`;
+  `rndc nta -lifetime 1d broken.example` becomes `easydns dnssec nta add broken.example --minutes 1440`.
+* `dns64 <prefix> { ... };` becomes `dns64:`, option by option in [dns64.md](dns64.md#from-bind).
+
+## 10. Final checklist
 
 - [ ] `easyconf check` clean, every zone passes `easyzone check`
 - [ ] `easydiff`/AXFR comparison done for every zone

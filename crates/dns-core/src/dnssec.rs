@@ -33,6 +33,10 @@ impl KeyAlgorithm {
             KeyAlgorithm::Ed448 => crate::ed448::algorithm(),
         }
     }
+
+    pub fn from_dnssec(a: Algorithm) -> Option<Self> {
+        [Self::Ed25519, Self::Ecdsap256, Self::Ecdsap384, Self::Ed448].into_iter().find(|k| k.dnssec() == a)
+    }
 }
 
 /// A private key with its public DNSKEY.
@@ -60,6 +64,11 @@ fn signer(alg: KeyAlgorithm, pkcs8: &[u8]) -> CoreResult<Box<dyn SigningKey>> {
 }
 
 impl ZoneKey {
+    pub fn algorithm(&self) -> KeyAlgorithm {
+        // keys are only ever made from a `KeyAlgorithm`
+        KeyAlgorithm::from_dnssec(self.dnskey.algorithm()).unwrap_or_default()
+    }
+
     /// Generate a new key; returns the PKCS#8 private key bytes and the key.
     pub fn generate(alg: KeyAlgorithm, ksk: bool) -> CoreResult<(Vec<u8>, Self)> {
         if alg == KeyAlgorithm::Ed448 {

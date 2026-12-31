@@ -196,11 +196,51 @@ fn min_ttl(b: &[u8]) -> u32 {
         .unwrap_or(0)
 }
 
+/// Who asks: the peer, or what a trusted proxy says about its client.
+///
+/// `X-Forwarded-For` is read from the right, where our own proxies add; whatever a client
+/// sent itself stands to the left of the first address that is not one of them.
+pub(crate) fn doh_client(rt: &crate::Runtime, headers: &hyper::HeaderMap, peer: SocketAddr) -> SocketAddr {
+    use dns_config::ClientHeader;
+    let proxies = &rt.doh_proxies;
+    if proxies.is_empty() || !proxies.contains(dns_policy::canonical_ip(peer.ip())) {
+        return peer;
+    }
+    let parse = |s: &str| -> Option<std::net::IpAddr> {
+        let s = s.trim();
+        let ip = s.parse().ok().or_else(|| s.parse::<SocketAddr>().ok().map(|a| a.ip()));
+        ip.or_else(|| s.strip_prefix('[')?.strip_suffix(']')?.parse().ok()).map(dns_policy::canonical_ip)
+    };
+    let mut client = peer.ip();
+    match rt.cfg.tls.doh_client_header {
+        ClientHeader::XRealIp => {
+            let mut all = headers.get_all("x-real-ip").iter();
+            if let (Some(v), None) = (all.next(), all.next())
+                && let Some(ip) = v.to_str().ok().and_then(parse)
+            {
+                client = ip;
+            }
+        }
+        ClientHeader::XForwardedFor => {
+            let lines: Vec<&str> = headers.get_all("x-forwarded-for").iter().map(|v| v.to_str().unwrap_or("?")).collect();
+            for entry in lines.iter().rev().flat_map(|l| l.rsplit(',')) {
+                let Some(ip) = parse(entry) else { break };
+                client = ip;
+                if !proxies.contains(ip) {
+                    break;
+                }
+            }
+        }
+    }
+    SocketAddr::new(client, peer.port())
+}
+
 /// One DoH request (RFC 8484): GET `?dns=` or POST `application/dns-message`.
 async fn doh_request(shared: &Shared, req: hyper::Request<hyper::body::Incoming>, peer: SocketAddr) -> DohResponse {
     if req.uri().path() != "/dns-query" {
         return reply(404, "text/plain", "not found\n");
     }
+    let peer = doh_client(&shared.rt(), req.headers(), peer);
     let msg: Vec<u8> = match *req.method() {
         hyper::Method::GET => match dns_param(req.uri().query()) {
             Ok(b) => b,

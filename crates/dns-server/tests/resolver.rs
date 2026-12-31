@@ -377,3 +377,79 @@ resolution:
         x.shutdown().await;
     }
 }
+
+/// RPZ rules about the name servers behind an answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpz_name_server_triggers() {
+    let f = fixture().await;
+    let dir = tmpdir("rpz-ns");
+    let zone = |serial: u32, rules: &str| write(&dir, "rpz.zone", &format!("$TTL 60\n@ SOA ns hm {serial} 3600 600 86400 60\n@ NS ns\nns A 127.0.0.1\n{rules}"));
+    let yaml = resolver_yaml(&dir, f.port, "zones: [ { name: rpz.local, type: primary, file: rpz.zone } ]\npolicy: { rpz: [ { zone: rpz.local } ] }");
+    zone(1, "ns1.example.zz.rpz-nsdname CNAME .\n");
+    let h = start(&dir, &yaml).await;
+    let s = h.bound.dns[0];
+    let rc = |name: &'static str| async move { q(s, name, RecordType::A).await.metadata.response_code };
+    assert_eq!(rc("www.example.zz.").await, ResponseCode::NXDomain);
+    assert_eq!(rc("www.other.zz.").await, ResponseCode::NXDomain, "another zone on the same server");
+    assert_eq!(rc("host.nogl.zz.").await, ResponseCode::NoError, "its server has another name");
+    // the way there does not count, only where the name is: the TLD's server is not looked at
+    zone(2, "ns.zz.rpz-nsdname CNAME .\n");
+    h.reload().unwrap();
+    assert_eq!(rc("host.nogl.zz.").await, ResponseCode::NoError);
+    // by address: every zone here is on 127.0.0.4; a passthru for one name comes first
+    zone(3, "32.4.0.0.127.rpz-nsip CNAME *.\nwww.other.zz CNAME rpz-passthru.\n");
+    h.reload().unwrap();
+    let m = q(s, "host.nogl.zz.", RecordType::A).await;
+    assert_eq!((m.metadata.response_code, m.answers.len()), (ResponseCode::NoError, 0), "{m:?}");
+    assert_eq!(answers(&q(s, "www.other.zz.", RecordType::A).await), ["A 192.0.2.2"]);
+    h.shutdown().await;
+    for x in f.servers {
+        x.shutdown().await;
+    }
+}
+
+/// DNS64 for resolved names, local zones, aliases and reverse names.
+#[tokio::test(flavor = "multi_thread")]
+async fn dns64() {
+    let f = fixture().await;
+    let dir = tmpdir("dns64");
+    write(
+        &dir,
+        "home.zone",
+        "$TTL 60\n@ IN SOA ns hm 1 3600 600 86400 30\n@ IN NS ns\nns IN A 127.0.0.1\nv4 IN A 192.0.2.33\nboth IN A 192.0.2.34\nboth IN AAAA 2001:db8::1\nmapped IN A 192.0.2.35\nmapped IN AAAA ::ffff:192.0.2.35\nprivate IN A 10.0.0.1\nal IN CNAME v4\nout IN CNAME www.example.zz.\ntxt IN TXT x\n",
+    );
+    write(&dir, "rev.zone", "$TTL 60\n@ IN SOA ns.home.test. hm.home.test. 1 3600 600 86400 30\n@ IN NS ns.home.test.\n33 IN PTR v4.home.test.\n");
+    let zones = "zones: [ { name: home.test, type: primary, file: home.zone }, { name: 2.0.192.in-addr.arpa, type: primary, file: rev.zone } ]";
+    let yaml = |clients: &str| resolver_yaml(&dir, f.port, &format!("{zones}\ndns64: [ {{ clients: [{clients}], exclude_ipv4: [10.0.0.0/8] }} ]"));
+    let h = start(&dir, &yaml("\"127.0.0.1\"")).await;
+    let s = h.bound.dns[0];
+    let aaaa = |name: &'static str| async move { answers(&q(s, name, RecordType::AAAA).await) };
+    for _ in 0..2 {
+        assert_eq!(aaaa("www.example.zz.").await, ["AAAA 64:ff9b::c000:201"], "resolved");
+        assert_eq!(aaaa("v4.home.test.").await, ["AAAA 64:ff9b::c000:221"], "local zone");
+        assert_eq!(aaaa("both.home.test.").await, ["AAAA 2001:db8::1"], "a real address wins");
+        assert_eq!(aaaa("mapped.home.test.").await, ["AAAA 64:ff9b::c000:223"], "excluded real address");
+        assert!(aaaa("private.home.test.").await.is_empty() && aaaa("txt.home.test.").await.is_empty());
+        assert_eq!(aaaa("al.home.test.").await, ["AAAA 64:ff9b::c000:221", "CNAME v4.home.test."]);
+        assert_eq!(aaaa("out.home.test.").await, ["AAAA 64:ff9b::c000:201", "CNAME www.example.zz."]);
+        assert_eq!(aaaa("alias.example.zz.").await, ["AAAA 64:ff9b::c000:202", "CNAME www.other.zz."]);
+    }
+    let m = q(s, "v4.home.test.", RecordType::AAAA).await;
+    assert_eq!(m.answers[0].ttl, 30, "no longer than the empty answer would have been kept");
+    assert!(m.authorities.is_empty());
+    assert_eq!(answers(&q(s, "v4.home.test.", RecordType::A).await), ["A 192.0.2.33"]);
+    assert_eq!(q(s, "nope.home.test.", RecordType::AAAA).await.metadata.response_code, ResponseCode::NXDomain);
+    let ptr = "1.2.2.0.0.0.0.c.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.b.9.f.f.4.6.0.0.ip6.arpa.";
+    assert_eq!(answers(&q(s, ptr, RecordType::PTR).await), ["CNAME 33.2.0.192.in-addr.arpa.", "PTR v4.home.test."]);
+    // a client that checks signatures itself (DO and CD) gets the truth
+    let own = dns_core::client::QueryOptions { dnssec_ok: true, checking_disabled: true, ..Default::default() };
+    assert!(q_opts(s, "v4.home.test.", RecordType::AAAA, own).await.answers.is_empty());
+    h.shutdown().await;
+    // other clients see nothing of it
+    let h = start(&dir, &yaml("192.0.2.0/24")).await;
+    assert!(answers(&q(h.bound.dns[0], "v4.home.test.", RecordType::AAAA).await).is_empty());
+    h.shutdown().await;
+    for x in f.servers {
+        x.shutdown().await;
+    }
+}

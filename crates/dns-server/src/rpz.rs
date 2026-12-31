@@ -5,12 +5,18 @@
 //!
 //! * **client IP** - `<prefix>.<reversed address>.rpz-client-ip.<zone>`,
 //! * **QNAME** - `<name>.<zone>` and `*.<name>.<zone>` (subdomains),
-//! * **response IP** - `<prefix>.<reversed address>.rpz-ip.<zone>` (A/AAAA in the answer).
+//! * **response IP** - `<prefix>.<reversed address>.rpz-ip.<zone>` (A/AAAA in the answer),
+//! * **name server name** - `<name>.rpz-nsdname.<zone>`, `*.<name>.rpz-nsdname.<zone>`,
+//! * **name server IP** - `<prefix>.<reversed address>.rpz-nsip.<zone>`.
+//!
+//! The last two look at the name servers of the zone the name is in and of the zones above
+//! it (not of top-level domains). Finding them costs extra queries, cached like any other,
+//! and only happens when such rules exist.
 //!
 //! Actions (the RDATA of the rule): `CNAME .` NXDOMAIN, `CNAME *.` NODATA,
 //! `CNAME rpz-passthru.` allow, `CNAME rpz-drop.` no answer, `CNAME rpz-tcp-only.` TC=1 over
 //! UDP, any other records are returned instead of the real data ("local data"; `CNAME
-//! *.target.` puts the query name in front of `target`). NSDNAME/NSIP triggers are ignored.
+//! *.target.` puts the query name in front of `target`).
 //!
 //! Zones are checked in configuration order; the first match wins. Indexes are rebuilt in
 //! the background when a zone's serial changes, never in the query path.
@@ -47,14 +53,56 @@ pub struct Hit {
     pub log: bool,
 }
 
+/// Rules for names and for everything below names.
+#[derive(Debug, Default)]
+struct Names {
+    exact: HashMap<LowerName, Action>,
+    wildcard: HashMap<LowerName, Action>,
+}
+
+impl Names {
+    /// Add the rule written as `labels`; false if that is not a name.
+    fn add(&mut self, labels: &[String], action: Action) -> bool {
+        let Ok(mut name) = Name::from_labels(labels.iter().map(String::as_bytes)) else { return false };
+        name.set_fqdn(true);
+        if labels.first().is_some_and(|l| l == "*") {
+            self.wildcard.insert(LowerName::new(&name.base_name()), action);
+        } else {
+            self.exact.insert(LowerName::new(&name), action);
+        }
+        true
+    }
+
+    fn len(&self) -> usize {
+        self.exact.len() + self.wildcard.len()
+    }
+
+    fn find(&self, name: &Name) -> Option<(&Action, String)> {
+        let l = LowerName::new(name);
+        if let Some(a) = self.exact.get(&l) {
+            return Some((a, l.to_string()));
+        }
+        let mut cur = name.base_name();
+        while cur.num_labels() > 0 {
+            if let Some(a) = self.wildcard.get(&LowerName::new(&cur)) {
+                return Some((a, format!("*.{cur}")));
+            }
+            cur = cur.base_name();
+        }
+        // `*.` at the zone apex would be `*` alone: matches everything
+        self.wildcard.get(&LowerName::new(&Name::root())).map(|a| (a, "*".into()))
+    }
+}
+
 #[derive(Debug, Default)]
 struct Index {
     serial: Option<u32>,
-    qname: HashMap<LowerName, Action>,
-    wildcard: HashMap<LowerName, Action>,
+    qname: Names,
+    nsdname: Names,
     /// Longest prefix first.
     client_ip: Vec<(IpNet, Action)>,
     resp_ip: Vec<(IpNet, Action)>,
+    ns_ip: Vec<(IpNet, Action)>,
     skipped: usize,
 }
 
@@ -135,46 +183,26 @@ impl Index {
                     Some(n) => ix.client_ip.push((n, action)),
                     None => ix.skipped += 1,
                 },
-                Some("rpz-nsdname" | "rpz-nsip") => ix.skipped += 1,
-                _ => {
-                    let Ok(name) = Name::from_labels(rel.iter().map(String::as_bytes)) else {
+                Some("rpz-nsip") => match parse_ip_trigger(&rel[..rel.len() - 1]) {
+                    Some(n) => ix.ns_ip.push((n, action)),
+                    None => ix.skipped += 1,
+                },
+                Some("rpz-nsdname") => {
+                    if rel.len() < 2 || !ix.nsdname.add(&rel[..rel.len() - 1], action) {
                         ix.skipped += 1;
-                        continue;
-                    };
-                    let mut name = name;
-                    name.set_fqdn(true);
-                    if rel.first().is_some_and(|l| l == "*") {
-                        ix.wildcard.insert(LowerName::new(&name.base_name()), action);
-                    } else {
-                        ix.qname.insert(LowerName::new(&name), action);
+                    }
+                }
+                _ => {
+                    if !ix.qname.add(rel, action) {
+                        ix.skipped += 1;
                     }
                 }
             }
         }
         ix.client_ip.sort_by_key(|(n, _)| std::cmp::Reverse(n.prefix_len()));
         ix.resp_ip.sort_by_key(|(n, _)| std::cmp::Reverse(n.prefix_len()));
+        ix.ns_ip.sort_by_key(|(n, _)| std::cmp::Reverse(n.prefix_len()));
         ix
-    }
-
-    fn qname(&self, name: &Name) -> Option<(&Action, String)> {
-        let l = LowerName::new(name);
-        if let Some(a) = self.qname.get(&l) {
-            return Some((a, l.to_string()));
-        }
-        let mut cur = name.base_name();
-        while cur.num_labels() > 0 {
-            if let Some(a) = self.wildcard.get(&LowerName::new(&cur)) {
-                return Some((a, format!("*.{cur}")));
-            }
-            cur = cur.base_name();
-        }
-        if !self.wildcard.is_empty() {
-            // `*.` at the zone apex would be `*` alone: matches everything
-            if let Some(a) = self.wildcard.get(&LowerName::new(&Name::root())) {
-                return Some((a, "*".into()));
-            }
-        }
-        None
     }
 }
 
@@ -231,7 +259,7 @@ impl RpzSet {
                 continue;
             }
             let ix = Index::build(z.origin(), &z.all_records(), z.serial());
-            tracing::info!(rpz = %e.cfg.zone, serial = z.serial(), qname = ix.qname.len() + ix.wildcard.len(),
+            tracing::info!(rpz = %e.cfg.zone, serial = z.serial(), qname = ix.qname.len(), ns = ix.nsdname.len() + ix.ns_ip.len(),
                 ip = ix.resp_ip.len(), client_ip = ix.client_ip.len(), unsupported = ix.skipped, "response policy zone loaded");
             *e.index.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(ix);
             changed = true;
@@ -267,16 +295,16 @@ impl RpzSet {
             if let Some((a, t)) = ip_match(&ix.client_ip, client) {
                 return Some(Self::hit(e, a, format!("client-ip {t}")));
             }
-            if let Some((a, t)) = ix.qname(qname) {
+            if let Some((a, t)) = ix.qname.find(qname) {
                 return Some(Self::hit(e, a, format!("qname {t}")));
             }
         }
         None
     }
 
-    /// Response-IP triggers for the addresses in an answer.
-    pub fn check_answer(&self, answers: &[Record]) -> Option<Hit> {
-        for e in &self.zones {
+    /// Response-IP triggers for the addresses in an answer, with the position of the zone.
+    pub fn check_answer(&self, answers: &[Record]) -> Option<(usize, Hit)> {
+        for (i, e) in self.zones.iter().enumerate() {
             let ix = Self::index(e);
             if ix.resp_ip.is_empty() {
                 continue;
@@ -288,8 +316,28 @@ impl RpzSet {
                     _ => continue,
                 };
                 if let Some((a, t)) = ip_match(&ix.resp_ip, ip) {
-                    return Some(Self::hit(e, a, format!("ip {t}")));
+                    return Some((i, Self::hit(e, a, format!("ip {t}"))));
                 }
+            }
+        }
+        None
+    }
+
+    /// Which rules about name servers exist in the zones before position `end`: (by name,
+    /// by address).
+    pub fn ns_rules(&self, end: usize) -> (bool, bool) {
+        self.zones.iter().take(end).map(Self::index).fold((false, false), |(n, i), ix| (n || ix.nsdname.len() > 0, i || !ix.ns_ip.is_empty()))
+    }
+
+    /// Name-server triggers, in the zones before position `end`.
+    pub fn check_servers(&self, names: &[Name], addresses: &[IpAddr], end: usize) -> Option<Hit> {
+        for e in self.zones.iter().take(end) {
+            let ix = Self::index(e);
+            if let Some((a, t)) = names.iter().find_map(|n| ix.nsdname.find(n)) {
+                return Some(Self::hit(e, a, format!("nsdname {t}")));
+            }
+            if let Some((a, t)) = addresses.iter().find_map(|ip| ip_match(&ix.ns_ip, *ip)) {
+                return Some(Self::hit(e, a, format!("nsip {t}")));
             }
         }
         None
@@ -353,28 +401,33 @@ mod tests {
                     ok.bad.example CNAME rpz-passthru.\nrel.example CNAME rpz-drop\ntcp.example CNAME rpz-tcp-only.\n\
                     walled.example A 192.0.2.66\nwalled.example TXT \"blocked\"\nredir.example CNAME *.garden.example.net.\n\
                     32.66.2.0.192.rpz-ip CNAME .\n24.0.113.0.203.rpz-client-ip CNAME rpz-drop.\n48.zz.1.db8.2001.rpz-ip CNAME *.\n\
-                    x.rpz-nsdname CNAME .\n";
+                    ns.bad.example.rpz-nsdname CNAME .\n*.evil.example.rpz-nsdname CNAME *.\n\
+                    24.0.100.51.198.rpz-nsip CNAME rpz-drop.\nx.rpz-nsip CNAME .\n";
         let recs = dns_core::zonefile::parse_str(text, &origin, None).unwrap();
         let ix = Index::build(&origin, &recs, 1);
-        assert_eq!(ix.qname(&n("bad.example.")).unwrap().0, &Action::NxDomain);
-        assert_eq!(ix.qname(&n("deep.x.bad.example.")).unwrap().0, &Action::NxDomain);
-        assert_eq!(ix.qname(&n("ok.bad.example.")).unwrap().0, &Action::Passthru);
-        assert_eq!(ix.qname(&n("empty.example.")).unwrap().0, &Action::NoData);
-        assert_eq!(ix.qname(&n("rel.example.")).unwrap().0, &Action::Drop);
-        assert_eq!(ix.qname(&n("tcp.example.")).unwrap().0, &Action::TcpOnly);
-        assert!(ix.qname(&n("good.example.")).is_none());
-        let Action::Local(l) = ix.qname(&n("WALLED.example.")).unwrap().0 else { panic!() };
+        assert_eq!(ix.qname.find(&n("bad.example.")).unwrap().0, &Action::NxDomain);
+        assert_eq!(ix.qname.find(&n("deep.x.bad.example.")).unwrap().0, &Action::NxDomain);
+        assert_eq!(ix.qname.find(&n("ok.bad.example.")).unwrap().0, &Action::Passthru);
+        assert_eq!(ix.qname.find(&n("empty.example.")).unwrap().0, &Action::NoData);
+        assert_eq!(ix.qname.find(&n("rel.example.")).unwrap().0, &Action::Drop);
+        assert_eq!(ix.qname.find(&n("tcp.example.")).unwrap().0, &Action::TcpOnly);
+        assert!(ix.qname.find(&n("good.example.")).is_none());
+        let Action::Local(l) = ix.qname.find(&n("WALLED.example.")).unwrap().0 else { panic!() };
         let (a, _) = local_answer(l, &n("walled.example."), RecordType::A);
         assert_eq!(a.len(), 1);
         assert_eq!(a[0].name, n("walled.example."));
         assert!(local_answer(l, &n("walled.example."), RecordType::MX).0.is_empty());
-        let Action::Local(l) = ix.qname(&n("redir.example.")).unwrap().0 else { panic!() };
+        let Action::Local(l) = ix.qname.find(&n("redir.example.")).unwrap().0 else { panic!() };
         assert_eq!(local_answer(l, &n("redir.example."), RecordType::A).1.unwrap(), n("redir.example.garden.example.net."));
         assert!(ip_match(&ix.resp_ip, "192.0.2.66".parse().unwrap()).is_some());
         assert!(ip_match(&ix.resp_ip, "192.0.2.67".parse().unwrap()).is_none());
         assert!(ip_match(&ix.resp_ip, "2001:db8:1::5".parse().unwrap()).is_some());
         assert!(ip_match(&ix.client_ip, "203.0.113.77".parse().unwrap()).is_some());
         assert!(ip_match(&ix.client_ip, "::ffff:203.0.113.77".parse().unwrap()).is_some(), "mapped IPv4");
+        assert_eq!(ix.nsdname.find(&n("NS.bad.example.")).unwrap().0, &Action::NxDomain);
+        assert_eq!(ix.nsdname.find(&n("a.b.evil.example.")).unwrap().0, &Action::NoData);
+        assert!(ix.nsdname.find(&n("evil.example.")).is_none() && ix.qname.find(&n("ns.bad.example.rpz-nsdname.")).is_none());
+        assert_eq!(ip_match(&ix.ns_ip, "198.51.100.7".parse().unwrap()).unwrap().0, &Action::Drop);
         assert_eq!(ix.skipped, 1);
     }
 }

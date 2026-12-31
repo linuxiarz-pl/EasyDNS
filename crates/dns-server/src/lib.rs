@@ -19,6 +19,7 @@ pub mod blocklists;
 pub mod catalog;
 pub mod check;
 pub mod coalesce;
+pub mod dns64;
 pub mod cookies;
 pub mod fastpath;
 pub mod handler;

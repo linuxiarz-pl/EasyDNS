@@ -447,3 +447,137 @@ async fn transfer_settings_keep_tls_unless_told() {
     let (st, _) = api.call("PUT", "/zones/sec.test/settings", Some(json!({ "transfer": transfer(Value::Null) })), None).await;
     assert_eq!((st, current().await), (200, Value::Null));
 }
+
+fn update(a: &Api, key: &str, secret: &str, name: &str) -> impl Future<Output = bool> {
+    use dns_core::proto::rr::{RData, Record, rdata::A};
+    let rec = Record::from_rdata(dns_core::names::parse_name(name).unwrap(), 60, RData::A(A::new(203, 0, 113, 7)));
+    let m = dns_authoritative::update::build_update(&dns_core::names::parse_name("example.test.").unwrap(), vec![], vec![rec]);
+    let key = dns_core::tsig::TsigKey::new(key, "hmac-sha256", secret).unwrap();
+    let (s, o) = (a.server.bound.dns[0], dns_core::client::QueryOptions { tsig: Some(key), ..Default::default() });
+    async move { dns_core::client::exchange(s, m, &o).await.is_ok_and(|x| x.message.metadata.response_code == dns_core::proto::op::ResponseCode::NoError) }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keys_and_update_rules_for_a_zone_from_a_file() {
+    let a = Api::start("keys", "").await;
+    let (s, v) = a.call("POST", "/keys", Some(json!({ "name": "Router.example.test." })), None).await;
+    assert_eq!((s, v["name"].as_str(), v["algorithm"].as_str()), (201, Some("router.example.test"), Some("hmac-sha256")), "{v}");
+    let secret = v["secret"].as_str().unwrap().to_string();
+    assert_eq!(a.call("POST", "/keys", Some(json!({ "name": "router.example.test" })), None).await.0, 409);
+    assert_eq!(a.call("POST", "/keys", Some(json!({ "name": "old", "algorithm": "hmac-md5" })), None).await.0, 400);
+    assert_eq!(a.call("POST", "/keys", Some(json!({ "name": "old", "algorithm": "hmac-md5", "allow_md5": true })), None).await.0, 201);
+    assert_eq!(a.call("POST", "/keys", Some(json!({ "name": "x", "secret": "not base64!" })), None).await.0, 400);
+    // the secret is shown once and stands in a file of its own
+    let (_, v) = a.call("GET", "/keys", None, None).await;
+    assert_eq!(v["items"].as_array().unwrap().len(), 2);
+    assert!(!v.to_string().contains(&secret) && !v.to_string().contains("file:"), "{v}");
+    let dir = a.dir.join("data/tsig-keys");
+    let files = || std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect::<Vec<_>>();
+    assert_eq!(files().len(), 2);
+    #[cfg(unix)]
+    for f in files() {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(f).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert!(!std::fs::read_to_string(a.dir.join("data/api-overlay.yaml")).unwrap().contains(&secret));
+
+    // rules
+    let rules = "/zones/example.test/update-rules";
+    for wrong in ["grant * name www.example.test A", "grant router.example.test name www.other.test A", "grant nobody name www.example.test A", "x"] {
+        assert_eq!(a.call("PUT", rules, Some(json!({ "rules": [wrong] })), None).await.0, 400, "{wrong}");
+    }
+    let (s, v) = a.call("PUT", rules, Some(json!({ "rules": ["grant router.example.test. name www.example.test. a"] })), None).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["items"][0]["source"], "api");
+    assert!(update(&a, "router.example.test", &secret, "www.example.test.").await);
+    assert!(!update(&a, "router.example.test", &secret, "old.example.test.").await);
+    assert_eq!(a.call("DELETE", "/keys/router.example.test", None, None).await.0, 409, "in use");
+    let (_, v) = a.call("GET", "/keys", None, None).await;
+    assert_eq!(v["items"][0]["used_by"], json!([{ "zone": "example.test", "use": "update-rules" }]));
+    // a new secret counts at once, the old one no more
+    let (s, v) = a.call("POST", "/keys/router.example.test/rotate", None, None).await;
+    assert_eq!(s, 200, "{v}");
+    let fresh = v["secret"].as_str().unwrap().to_string();
+    assert_ne!(fresh, secret);
+    assert!(!update(&a, "router.example.test", &secret, "www.example.test.").await);
+    assert!(update(&a, "router.example.test", &fresh, "www.example.test.").await);
+    assert_eq!(files().len(), 2);
+    assert_eq!(a.call("PUT", rules, Some(json!({ "rules": [] })), None).await.0, 200);
+    assert_eq!(a.call("DELETE", "/keys/router.example.test", None, None).await.0, 204);
+    assert_eq!(a.call("DELETE", "/keys/router.example.test", None, None).await.0, 404);
+    assert_eq!(files().len(), 1);
+    a.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dnssec_on_change_and_off() {
+    let a = Api::start("dnssec", "").await;
+    let path = "/zones/example.test/dnssec";
+    let ask = |t| {
+        let s = a.server.bound.dns[0];
+        async move { dns_core::client::query(s, &dns_core::names::parse_name("example.test.").unwrap(), t, &Default::default()).await.unwrap().message }
+    };
+    use dns_core::proto::rr::{RData, RecordType};
+    let serial = |m: dns_core::proto::op::Message| m.answers.iter().find_map(|r| if let RData::SOA(s) = &r.data { Some(s.serial) } else { None }).unwrap();
+    let (_, v) = a.call("GET", path, None, None).await;
+    assert_eq!((v["enabled"].as_bool(), v["available"].as_bool()), (Some(false), Some(true)));
+    assert_eq!(serial(ask(RecordType::SOA).await), 1);
+    let (s, v) = a.call("PUT", path, Some(json!({ "ksk_lifetime_days": 1 })), None).await;
+    assert_eq!(s, 400, "{v}");
+    let (s, v) = a.call("PUT", path, Some(json!({})), None).await;
+    assert_eq!((s, v["source"].as_str(), v["settings"]["algorithm"].as_str()), (200, Some("api"), Some("ecdsap256")), "{v}");
+    assert_eq!((v["parent"][0]["algorithm"].as_u64(), v["parent"][0]["digest_type"].as_u64()), (Some(13), Some(2)));
+    assert!(v["parent"][0]["public_key"].is_string() && v["parent"][0]["digest"].as_str().unwrap().len() == 64);
+    assert_eq!(ask(RecordType::DNSKEY).await.answers.len(), 1);
+    // secondaries have to notice, and get the difference
+    assert_eq!(serial(ask(RecordType::SOA).await), 2);
+    let entry = || a.server.shared.rt().zones.all()[0].clone();
+    let (diff, incremental) = {
+        let e = entry();
+        let j = e.journal.lock().unwrap();
+        dns_authoritative::xfr::ixfr_records(&e.current().unwrap(), &j, 1)
+    };
+    assert!(incremental && diff.iter().any(|r| r.record_type() == RecordType::DNSKEY));
+    // records can still be edited
+    let (s, v) = a.call("POST", "/zones/example.test/records", Some(json!({ "name": "new", "type": "A", "ttl": 60, "data": "192.0.2.9" })), None).await;
+    assert!(s < 300, "{v}");
+    assert_eq!(serial(ask(RecordType::SOA).await), 3);
+    // another algorithm: the new key signs at once and is not shown yet
+    let (s, v) = a.call("PUT", path, Some(json!({ "algorithm": "ed25519" })), None).await;
+    let keys = v["status"]["keys"].as_array().unwrap().clone();
+    assert_eq!((s, keys.len()), (200, 2), "{v}");
+    assert!(keys.iter().any(|k| k["state"] == "signing"), "{v}");
+    assert_eq!((v["parent"][0]["algorithm"].as_u64(), v["waiting_for_ds"].as_array().unwrap().len()), (Some(13), 0));
+    assert_eq!(ask(RecordType::DNSKEY).await.answers.len(), 1);
+    assert_eq!(a.call("POST", "/zones/example.test/dnssec/ds-seen", Some(json!({ "tag": 1 })), None).await.0, 409);
+    // off, with a serial that goes on
+    let before = serial(ask(RecordType::SOA).await);
+    assert_eq!(a.call("DELETE", path, None, None).await.0, 409);
+    let (s, v) = a.call("DELETE", "/zones/example.test/dnssec?ds_removed=true", None, None).await;
+    assert_eq!((s, v["enabled"].as_bool()), (200, Some(false)), "{v}");
+    assert!(ask(RecordType::DNSKEY).await.answers.is_empty());
+    assert!(serial(ask(RecordType::SOA).await) > before);
+    assert!(!entry().current().unwrap().is_signed());
+    assert!(a.records().await.iter().any(|(n, _, _)| n.starts_with("new")));
+    a.call("POST", "/config/reload", None, None).await;
+    assert!(serial(ask(RecordType::SOA).await) > before, "also after a reload");
+    let (s, v) = a.call("POST", "/zones/example.test/records", Some(json!({ "name": "new2", "type": "A", "ttl": 60, "data": "192.0.2.9" })), None).await;
+    assert!(s < 300, "{v}");
+    a.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn negative_trust_anchors() {
+    let a = Api::start("nta", "").await;
+    let list = "/dnssec/negative-trust-anchors";
+    assert_eq!(a.call("PUT", "/dnssec/negative-trust-anchors/.", Some(json!({})), None).await.0, 400);
+    let (s, v) = a.call("PUT", "/dnssec/negative-trust-anchors/Broken.example", Some(json!({ "minutes": 60, "reason": "expired signatures" })), None).await;
+    assert_eq!((s, v["items"][0]["domain"].as_str(), v["validation"].as_bool()), (200, Some("broken.example."), Some(false)), "{v}");
+    assert!(v["items"][0]["until"].as_u64().unwrap() > dns_core::tsig::now() + 3500);
+    let (_, v) = a.call("PUT", "/dnssec/negative-trust-anchors/broken.example", Some(json!({})), None).await;
+    assert_eq!((v["items"].as_array().unwrap().len(), v["items"][0]["until"].is_null()), (1, true), "replaced");
+    assert_eq!(a.call("DELETE", "/dnssec/negative-trust-anchors/broken.example", None, None).await.0, 204);
+    assert_eq!(a.call("DELETE", "/dnssec/negative-trust-anchors/broken.example", None, None).await.0, 404);
+    assert_eq!(a.call("GET", list, None, None).await.1["items"], json!([]));
+    a.server.shutdown().await;
+}
