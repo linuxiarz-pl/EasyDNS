@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 dns-core.workspace = true
 dns-config.workspace = true
+foldhash.workspace = true
 lru.workspace = true
 serde.workspace = true
 

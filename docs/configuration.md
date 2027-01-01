@@ -234,7 +234,7 @@ hits are answered directly in the receive loop (batched with `sendmmsg` on Linux
 * Once it is one eighth full, a new answer is taken when its query comes for the second time, so names asked only
   once need no memory and do not push out the popular ones. Raise `answer_entries` when `..._inserts_total` keeps
   growing under steady load.
-* Memory: about 0.3-1 KiB per entry in use (100 000 entries: 30-100 MB at most; the default was 20 000 before 0.1.16).
+* Memory: about 0.25-1 KiB per entry in use (100 000 entries: 25-100 MB at most; the default was 20 000 before 0.1.16).
   It is taken as the cache fills, so a small server does not need it. Lower the value on a device with little memory.
 * Metrics: `dns_answer_cache_hits_total`, `..._misses_total`, `..._inserts_total`, `dns_answer_cache_entries`.
 

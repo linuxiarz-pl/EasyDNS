@@ -1,6 +1,14 @@
 # Changelog
 
-## [0.1.17] - UDP on all cores
+## [0.1.17] - UDP on all cores and much less memory
+
+### Changed
+
+- Zones need less memory: a name with all its records is one block of memory now. A zone of 1 000 000 names takes about a
+  fifth of what it took in 0.1.16, a large signed zone less than half. Loading leaves no unused memory behind,
+  after a reload either, and large zones answer a little faster.
+- The caches of the resolver need about a third less: answers and their keys are kept in wire form.
+- The files on disk, also the cache snapshot (`cache.persist`), stay the same.
 
 ### Fixed
 

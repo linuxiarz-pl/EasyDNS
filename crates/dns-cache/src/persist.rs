@@ -23,6 +23,7 @@ use dns_core::proto::op::ResponseCode;
 use dns_core::proto::rr::{LowerName, Name, Record, RecordType};
 use dns_core::proto::serialize::binary::{BinDecodable, BinEncodable};
 
+use crate::packed::{Records, StoredKey};
 use crate::{Cache, Entry, Key, Rank};
 
 const MAGIC: &[u8; 10] = b"EDNSCACHE\x01";
@@ -70,7 +71,7 @@ pub struct Restored {
 impl Cache {
     /// Write all live entries. Locks are held only to clone entry handles.
     pub fn save_snapshot(&self, w: &mut impl Write, fingerprint: &str) -> std::io::Result<usize> {
-        let mut live: Vec<(Key, Arc<Entry>)> = Vec::new();
+        let mut live: Vec<(StoredKey, Arc<Entry>)> = Vec::new();
         for s in &*self.shards {
             let c = Self::lock(s);
             live.extend(c.iter().map(|(k, e)| (k.clone(), Arc::clone(e))));
@@ -85,11 +86,12 @@ impl Cache {
         out.extend_from_slice(&0u32.to_be_bytes());
         let mut n = 0u32;
         let mut rec = Vec::new();
-        'entries: for (k, e) in live {
+        'entries: for (stored, e) in live {
+            let k = stored.unpack();
             let age = (e.stored.elapsed().as_secs().min(u64::from(u32::MAX)) as u32).min(e.ttl);
             let left = e.ttl - age;
             let name = k.name.to_string();
-            if left < MIN_TTL_LEFT || name.len() > 255 || e.answers.len() > u16::MAX as usize || e.authority.len() > u16::MAX as usize {
+            if left < MIN_TTL_LEFT || name.len() > 255 {
                 continue;
             }
             rec.clear();
@@ -102,11 +104,13 @@ impl Cache {
             rec.push(sec_u8(e.security));
             rec.push(e.rank as u8);
             rec.extend_from_slice(&left.to_be_bytes());
-            for set in [&e.answers, &e.authority] {
+            let (answers, authority) = e.records.unpack(StoredKey::name(stored.as_slice()), |ttl| ttl.saturating_sub(age).min(left));
+            if (answers.len(), authority.len()) != e.records.len() {
+                continue;
+            }
+            for set in [answers, authority] {
                 rec.extend_from_slice(&(set.len() as u16).to_be_bytes());
                 for r in set.iter() {
-                    let mut r = r.clone();
-                    r.ttl = r.ttl.saturating_sub(age).min(left);
                     let Ok(b) = r.to_bytes() else { continue 'entries };
                     if b.len() > u16::MAX as usize {
                         continue 'entries;
@@ -178,10 +182,12 @@ impl Cache {
         }
         let now = Instant::now();
         for (key, rcode, security, rank, ttl, answers, authority) in items {
+            let packed = key.pack();
+            let key = packed.as_slice();
+            let Some(records) = Records::pack(&answers, &authority, StoredKey::name(key), u32::MAX) else { continue };
             let e = Entry {
                 rcode,
-                answers: answers.into_boxed_slice(),
-                authority: authority.into_boxed_slice(),
+                records,
                 security,
                 rank,
                 stored: now,

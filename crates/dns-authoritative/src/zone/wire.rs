@@ -224,15 +224,15 @@ impl Zone {
             }
         };
         if let Some(node) = data {
-            if let Some(set) = node.rrsets.get(&qtype).filter(|s| s.has_records()) {
-                s.answers = w.records(Owner::At(at(0)), qtype, &set.data, u32::MAX);
+            if let Some(set) = node.rrsets().get(&qtype).filter(|s| s.has_records()) {
+                s.answers = w.records(Owner::At(at(0)), qtype, set.data, u32::MAX);
                 if dnssec {
-                    s.answers += w.records(Owner::At(at(0)), RecordType::RRSIG, &set.sigs, u32::MAX);
+                    s.answers += w.records(Owner::At(at(0)), RecordType::RRSIG, set.sigs, u32::MAX);
                 }
                 s.additional = self.write_glue(&mut w, set);
                 return Some(s);
             }
-            if node.rrsets.get(&RecordType::CNAME).is_some_and(Packed::has_records) {
+            if node.rrsets().get(&RecordType::CNAME).is_some_and(Packed::has_records) {
                 return None;
             }
             if proofs {
@@ -241,9 +241,9 @@ impl Zone {
         }
         // NODATA or NXDOMAIN: SOA, proofs, signature of the SOA
         let zone = at(depth);
-        let soa = self.nodes.get_wire(self.origin_wire.full())?.rrsets.get(&RecordType::SOA)?;
+        let soa = self.nodes.get_wire(self.origin_wire.full())?.rrsets().get(&RecordType::SOA)?;
         let minimum = soa.data.last_chunk::<4>().map(|m| u32::from_be_bytes(*m))?;
-        s.authority = w.records(Owner::At(zone), RecordType::SOA, &soa.data, minimum);
+        s.authority = w.records(Owner::At(zone), RecordType::SOA, soa.data, minimum);
         if let Some(n3) = self.nsec3.as_ref().filter(|_| proofs) {
             for &i in &proof.at[..proof.len] {
                 let mut label = [0u8; 32];
@@ -253,22 +253,22 @@ impl Zone {
                 key[1..33].copy_from_slice(&label);
                 let origin = self.origin_wire.full();
                 key[33..33 + origin.len()].copy_from_slice(origin);
-                let set = self.nodes.get_wire(&key[..33 + origin.len()])?.rrsets.get(&RecordType::NSEC3)?;
+                let set = self.nodes.get_wire(&key[..33 + origin.len()])?.rrsets().get(&RecordType::NSEC3)?;
                 let at = w.out.len();
                 let owner = Owner::Hash(&label, zone);
-                s.authority += w.records(owner, RecordType::NSEC3, &set.data, u32::MAX);
+                s.authority += w.records(owner, RecordType::NSEC3, set.data, u32::MAX);
                 let owner = if at < 0x4000 { Owner::At(at as u16) } else { owner };
-                s.authority += w.records(owner, RecordType::RRSIG, &set.sigs, u32::MAX);
+                s.authority += w.records(owner, RecordType::RRSIG, set.sigs, u32::MAX);
             }
         }
         if dnssec {
-            s.authority += w.records(Owner::At(zone), RecordType::RRSIG, &soa.sigs, minimum); // the TTL of the SOA (RFC 4034 section 3)
+            s.authority += w.records(Owner::At(zone), RecordType::RRSIG, soa.sigs, minimum); // the TTL of the SOA (RFC 4034 section 3)
         }
         Some(s)
     }
 
     /// Addresses of the hosts that `set` (MX, NS, SRV) names, as far as they are in the zone.
-    fn write_glue(&self, w: &mut Writer<'_>, set: &Packed) -> u16 {
+    fn write_glue(&self, w: &mut Writer<'_>, set: Packed<'_>) -> u16 {
         let skip = match set.rtype {
             RecordType::NS => 0,
             RecordType::MX => 2,
@@ -276,7 +276,7 @@ impl Zone {
             _ => return 0,
         };
         let mut n = 0;
-        for (_, rd) in entries(&set.data) {
+        for (_, rd) in entries(set.data) {
             let Some(target) = rd.get(skip..) else { continue };
             let Some((t, _)) = Suffixes::from_wire(target) else { continue };
             let Some(depth) = t.labels().checked_sub(self.origin_wire.labels()) else { continue };
@@ -285,8 +285,8 @@ impl Zone {
             }
             let Some(node) = self.nodes.get_wire(t.full()) else { continue };
             for rtype in [RecordType::A, RecordType::AAAA] {
-                if let Some(set) = node.rrsets.get(&rtype) {
-                    n += w.records(Owner::Name(target), rtype, &set.data, u32::MAX);
+                if let Some(set) = node.rrsets().get(&rtype) {
+                    n += w.records(Owner::Name(target), rtype, set.data, u32::MAX);
                 }
             }
         }

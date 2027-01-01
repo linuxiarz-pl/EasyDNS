@@ -16,34 +16,34 @@ Thousands of queries per second, more is better. The best result of a line, and 
 
 | Work | EasyDNS | without PGO | NSD | Knot DNS | PowerDNS | BIND |
 |---|---:|---:|---:|---:|---:|---:|
-| 10 000 names: 80 % A, 10 % MX, 10 % NXDOMAIN | **295** | **292** | 282 | 267 | 198 | 146 |
-| The same zone signed (ECDSA, NSEC3), DO bit set | **271** | **265** | 243 | 240 | 173 | 123 |
-| 1 000 000 names, 10 % NXDOMAIN | **278** | **271** | 236 | 231 | 84 | 136 |
-| 300 000 names signed (1.8 million records), DO bit set | **248** | **253** | 202 | 207 | 37 | 116 |
-| 1000 small zones: A, MX, TXT, NS | **290** | 281 | 280 | 271 | 201 | 133 |
-| Names that do not exist, each only once | **308** | **301** | 293 | 273 | 64 | 142 |
+| 10 000 names: 80 % A, 10 % MX, 10 % NXDOMAIN | **299** | **292** | 283 | 263 | 197 | 144 |
+| The same zone signed (ECDSA, NSEC3), DO bit set | **281** | **276** | 239 | 237 | 173 | 120 |
+| 1 000 000 names, 10 % NXDOMAIN | **284** | **279** | 239 | 228 | 86 | 133 |
+| 300 000 names signed (1.8 million records), DO bit set | **266** | **259** | 202 | 206 | 37 | 115 |
+| 1000 small zones: A, MX, TXT, NS | **290** | **284** | 276 | 268 | 203 | 134 |
+| Names that do not exist, each only once | **306** | **301** | 292 | 274 | 66 | 145 |
 
 ### Resolver (forwarding to an upstream on the same machine), one core
 
 | Work | EasyDNS | without PGO | Unbound | PowerDNS Recursor | dnsmasq | BIND | AdGuard Home |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Warm cache, 100 000 names by popularity | **277** | 266 | 241 | 92 | 180 | 121 | 22 |
-| The same with a block list of 100 000 domains, 20 % blocked | **266** | 249 | 225 | 113 | 179 | 106 | 19 |
-| Every name new (cache miss) | 44 | 37 | 39 | 18 | **50** | 30 | 12 |
+| Warm cache, 100 000 names by popularity | **274** | 265 | 239 | 100 | 180 | 120 | 22 |
+| The same with a block list of 100 000 domains, 20 % blocked | **267** | 255 | 224 | 108 | 178 | 104 | 18 |
+| Every name new (cache miss) | 43 | 38 | 39 | 18 | **50** | 29 | 12 |
 
 ### Two cores
 
 | Work | EasyDNS | without PGO | NSD | Knot DNS | PowerDNS | BIND |
 |---|---:|---:|---:|---:|---:|---:|
-| 10 000 names: 80 % A, 10 % MX, 10 % NXDOMAIN | **617** | **601** | 581 | 556 | 396 | 289 |
-| The same zone signed (ECDSA, NSEC3), DO bit set | **563** | **546** | 502 | 500 | 390 | 245 |
-| 1 000 000 names, 10 % NXDOMAIN | **571** | **560** | 481 | 477 | 156 | 278 |
-| 300 000 names signed (1.8 million records), DO bit set | **522** | 485 | 415 | 433 | 73 | 234 |
+| 10 000 names: 80 % A, 10 % MX, 10 % NXDOMAIN | **619** | **610** | 575 | 553 | 395 | 288 |
+| The same zone signed (ECDSA, NSEC3), DO bit set | **587** | **573** | 502 | 499 | 389 | 246 |
+| 1 000 000 names, 10 % NXDOMAIN | **576** | **563** | 483 | 474 | 158 | 270 |
+| 300 000 names signed (1.8 million records), DO bit set | **535** | **527** | 403 | 429 | 76 | 235 |
 
 | Work | EasyDNS | without PGO | Unbound | PowerDNS Recursor | dnsmasq | BIND | AdGuard Home |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Warm cache, 100 000 names by popularity | **585** | **573** | 479 | 427 | 183 | 284 | 49 |
-| The same with a block list of 100 000 domains, 20 % blocked | **557** | **541** | 451 | 418 | 177 | 229 | 40 |
+| Warm cache, 100 000 names by popularity | **582** | **579** | 479 | 427 | 177 | 288 | 51 |
+| The same with a block list of 100 000 domains, 20 % blocked | **557** | **541** | 448 | 419 | 180 | 238 | 36 |
 
 dnsmasq has one thread and cannot use the second core. Three generators were enough to fill two cores, but not more, so
 three and more cores were not measured.
@@ -52,59 +52,60 @@ three and more cores were not measured.
 
 | Work | EasyDNS | without PGO | NSD | Knot DNS | PowerDNS | BIND |
 |---|---:|---:|---:|---:|---:|---:|
-| 10 000 names: 80 % A, 10 % MX, 10 % NXDOMAIN | **3.4** | **3.4** | 3.6 | 3.7 | 5.0 | 6.9 |
-| The same zone signed (ECDSA, NSEC3), DO bit set | **3.7** | **3.8** | 4.1 | 4.2 | 5.8 | 8.1 |
-| 1 000 000 names, 10 % NXDOMAIN | **3.6** | **3.7** | 4.3 | 4.3 | 12.1 | 7.4 |
-| 300 000 names signed (1.8 million records), DO bit set | **4.1** | **3.9** | 5.0 | 4.8 | 27.3 | 8.6 |
-| 1000 small zones: A, MX, TXT, NS | **3.4** | 3.5 | 3.6 | 3.7 | 5.0 | 7.5 |
-| Names that do not exist, each only once | **3.3** | **3.3** | 3.4 | 3.7 | 15.8 | 7.1 |
+| 10 000 names: 80 % A, 10 % MX, 10 % NXDOMAIN | **3.3** | **3.4** | 3.6 | 3.8 | 5.1 | 6.9 |
+| The same zone signed (ECDSA, NSEC3), DO bit set | **3.6** | **3.6** | 4.2 | 4.2 | 5.8 | 8.3 |
+| 1 000 000 names, 10 % NXDOMAIN | **3.6** | **3.6** | 4.2 | 4.4 | 11.7 | 7.6 |
+| 300 000 names signed (1.8 million records), DO bit set | **3.8** | **3.9** | 5.0 | 4.9 | 27.3 | 8.7 |
+| 1000 small zones: A, MX, TXT, NS | **3.5** | **3.5** | 3.6 | 3.7 | 4.9 | 7.5 |
+| Names that do not exist, each only once | **3.3** | **3.3** | 3.4 | 3.7 | 15.3 | 6.9 |
 
 | Work | EasyDNS | without PGO | Unbound | PowerDNS Recursor | dnsmasq | BIND | AdGuard Home |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Warm cache, 100 000 names by popularity | **3.6** | 3.8 | 4.2 | 10.8 | 5.5 | 8.2 | 45.9 |
-| The same with a block list of 100 000 domains, 20 % blocked | **3.8** | 4.0 | 4.5 | 8.7 | 5.6 | 9.4 | 53.7 |
-| Every name new (cache miss) | 22.1 | 26.0 | 24.8 | 55.4 | **19.8** | 32.1 | 78.5 |
+| Warm cache, 100 000 names by popularity | **3.6** | 3.8 | 4.2 | 9.7 | 5.6 | 8.3 | 44.8 |
+| The same with a block list of 100 000 domains, 20 % blocked | **3.7** | 3.9 | 4.5 | 9.2 | 5.6 | 9.6 | 56.3 |
+| Every name new (cache miss) | 22.1 | 25.3 | 25.0 | 54.7 | **19.2** | 32.6 | 82.0 |
 
 ### Memory (MB, less is better)
 
 | Work | EasyDNS | without PGO | NSD | Knot DNS | PowerDNS | BIND |
 |---|---:|---:|---:|---:|---:|---:|
-| 10 000 names: 80 % A, 10 % MX, 10 % NXDOMAIN | **8** | **8** | 44 | 9 | 76 | 23 |
-| The same zone signed (ECDSA, NSEC3), DO bit set | 20 | 20 | 60 | **18** | 105 | 30 |
-| 1 000 000 names, 10 % NXDOMAIN | 422 | 422 | **288** | **287** | 467 | 330 |
-| 300 000 names signed (1.8 million records), DO bit set | **338** | **336** | 602 | 352 | 632 | 379 |
-| 1000 small zones: A, MX, TXT, NS | 11 | 11 | 46 | **10** | 66 | 31 |
+| 10 000 names: 80 % A, 10 % MX, 10 % NXDOMAIN | **5** | **5** | 44 | 9 | 76 | 23 |
+| The same zone signed (ECDSA, NSEC3), DO bit set | **10** | **10** | 60 | 20 | 105 | 30 |
+| 1 000 000 names, 10 % NXDOMAIN | **84** | **84** | 288 | 287 | 470 | 330 |
+| 300 000 names signed (1.8 million records), DO bit set | **142** | **143** | 605 | 352 | 633 | 380 |
+| 1000 small zones: A, MX, TXT, NS | 11 | **10** | 46 | 12 | 66 | 32 |
 
 | Work | EasyDNS | without PGO | Unbound | PowerDNS Recursor | dnsmasq | BIND | AdGuard Home |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Warm cache, 100 000 names by popularity | 70 | 70 | 55 | 84 | **20** | 45 | 72 |
-| The same with a block list of 100 000 domains, 20 % blocked | 80 | 79 | 80 | 120 | **27** | 135 | 357 |
+| Warm cache, 100 000 names by popularity | 44 | 44 | 53 | 84 | **20** | 45 | 72 |
+| The same with a block list of 100 000 domains, 20 % blocked | 60 | 59 | 80 | 120 | **27** | 137 | 347 |
 
 ### Response time at 5000 queries/s (median in microseconds, less is better)
 
 | Work | EasyDNS | without PGO | NSD | Knot DNS | PowerDNS | BIND |
 |---|---:|---:|---:|---:|---:|---:|
-| 10 000 names: 80 % A, 10 % MX, 10 % NXDOMAIN | **27** | **26** | **26** | **26** | **26** | 42 |
-| The same zone signed (ECDSA, NSEC3), DO bit set | **26** | **26** | **27** | **27** | **26** | 42 |
+| 10 000 names: 80 % A, 10 % MX, 10 % NXDOMAIN | **26** | **26** | **26** | **27** | **26** | 41 |
+| The same zone signed (ECDSA, NSEC3), DO bit set | **27** | **27** | **26** | **27** | **26** | 41 |
 
 | Work | EasyDNS | without PGO | Unbound | PowerDNS Recursor | dnsmasq | BIND | AdGuard Home |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Warm cache, 100 000 names by popularity | **27** | **26** | **26** | **26** | **26** | 41 | 57 |
-| Every name new (cache miss) | 79 | 90 | 85 | 107 | **70** | 129 | 140 |
+| Warm cache, 100 000 names by popularity | **27** | **26** | **27** | **26** | **26** | 41 | 57 |
+| Every name new (cache miss) | 79 | 87 | 81 | 109 | **65** | 129 | 136 |
 
 ### How to read it
 
-* **Own zones**: EasyDNS was the fastest in all six kinds of work. Before NSD, the next best in most of them, it is 3 to 5 % with
-  small zones and names that do not exist, 11 % with a small signed zone, 18 % with a million names and 20 % before Knot DNS with a
+* **Own zones**: EasyDNS was the fastest in all six kinds of work. Before NSD, the next best in most of them, it is 5 to 6 % with
+  small zones and names that do not exist, 17 % with a small signed zone, 19 % with a million names and 29 % before Knot DNS with a
   large signed zone. BIND answers about half as many queries.
-* **Resolver**: 15 % before Unbound with a warm cache, 18 % with a block list, 12 % at cache misses; more than twice as fast as BIND
-  from the cache, and 12 to 14 times as fast as AdGuard Home.
-* **Where EasyDNS loses**: dnsmasq answers 15 % more cache misses per core, with 10 % less CPU time each, and drops about 1 % of them.
+* **Resolver**: 15 % before Unbound with a warm cache, 19 % with a block list, 11 % at cache misses; more than twice as fast as BIND
+  from the cache, and 12 to 15 times as fast as AdGuard Home.
+* **Memory**: EasyDNS needs the least for every kind of zone. A million names take less than a third of what NSD, Knot DNS and BIND
+  need, a large signed zone 40 % of what Knot DNS, the next best, needs. As a resolver it needs less than Unbound.
+* **Where EasyDNS loses**: dnsmasq answers 17 % more cache misses per core, with 13 % less CPU time each, and drops about 1 % of them.
   EasyDNS opens a new socket with a random port for every question to an upstream, as protection against forged answers.
-  NSD and Knot DNS need a third less memory for a very large unsigned zone, BIND 22 % less. dnsmasq, BIND and Unbound need
-  less memory with a warm cache.
+  dnsmasq also needs less than half the memory as a resolver.
 * **At a usual load** nobody notices a difference: all but BIND and AdGuard Home take 26-27 us from zones and from the cache.
-* **PGO** saves up to 15 % of the CPU time per query, most at cache misses, and nothing with the large signed zone on one core.
+* **PGO** saves 1 to 5 % of the CPU time per query, and 13 % at cache misses.
 * PowerDNS Recursor runs several threads, which get in each other's way on a single core; look at its result with two.
 * **Settings**: one thread per core, minimal answers, no query log, no rate limit and no DNSSEC validation; caches large enough
   for all names. The block list was a local zone list in Unbound, an RPZ zone in BIND and PowerDNS Recursor, `address=` lines in
@@ -380,8 +381,8 @@ What changed:
   persisted signed zone with the source RRset by RRset in wire form, and periodic checks scan
   the zone without copying it.
 
-Remaining gap: 10-30 % more memory than BIND for large zones (one allocation per RRset,
-hash map per name), and signing a large zone needs ~20 % more memory than serving it.
+Remaining gap in 0.1.4: 10-30 % more memory than BIND for large zones (one allocation per RRset,
+hash map per name; gone in 0.1.17), and signing a large zone needs ~20 % more memory than serving it.
 
 ## Measured: EasyDNS 0.1.3 vs BIND 9.18 on the same machine
 
@@ -602,10 +603,9 @@ Done: SO_REUSEPORT socket group, sharded cache and rate limiter, query coalescin
 (round 1); encoded-answer cache with UDP fast path, batched UDP on Linux, resolver
 prefetch (round 2); cache-miss fast path, chunked zone loading, RFC 8198 (round 3).
 
-1. The rest of the memory gap for large zones (0.1.4: 10-30 % above BIND).
-2. Measure on 8-32 cores with `scripts/bench-vs-bind.sh` and update the tables above.
-3. Fuzz the fast path (`fuzz/`) as part of the 0.1.4 campaign.
-4. Resolver: coalescing of internal lookups (NS addresses, DNSKEY/DS).
+1. Measure on 8-32 cores with `scripts/bench-vs-bind.sh` and update the tables above.
+2. Fuzz the fast path (`fuzz/`) as part of the 0.1.4 campaign.
+3. Resolver: coalescing of internal lookups (NS addresses, DNSKEY/DS).
 
 ## How to measure
 

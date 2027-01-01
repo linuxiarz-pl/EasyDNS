@@ -52,9 +52,11 @@ pub enum Kind {
 
 #[derive(Debug)]
 struct Entry {
-    bytes: Box<[u8]>,
-    /// Offsets of the 32-bit TTL fields of all non-OPT records.
-    ttl_offsets: Box<[u16]>,
+    /// The key, the response and the offsets of the 32-bit TTL fields of all non-OPT records
+    /// (native-endian `u16`), one after the other: a single block of memory per entry.
+    data: Box<[u8]>,
+    /// Where the response starts and ends in `data`.
+    response: (u16, u16),
     /// End of the question section (the part copied from the query on a hit).
     question_end: u16,
     stored: Instant,
@@ -66,9 +68,43 @@ struct Entry {
     zone: Option<Arc<AtomicU64>>,
 }
 
+impl Entry {
+    fn response(&self) -> &[u8] {
+        &self.data[usize::from(self.response.0)..usize::from(self.response.1)]
+    }
+    fn ttl_offsets(&self) -> impl Iterator<Item = usize> {
+        self.data[usize::from(self.response.1)..].as_chunks::<2>().0.iter().map(|b| usize::from(u16::from_ne_bytes(*b)))
+    }
+}
+
+/// An entry in the map, found by its key.
+struct Item(Arc<Entry>);
+
+impl Item {
+    fn key(&self) -> &[u8] {
+        &self.0.data[..usize::from(self.0.response.0)]
+    }
+}
+impl std::borrow::Borrow<[u8]> for Item {
+    fn borrow(&self) -> &[u8] {
+        self.key()
+    }
+}
+impl std::hash::Hash for Item {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.key().hash(h);
+    }
+}
+impl PartialEq for Item {
+    fn eq(&self, o: &Self) -> bool {
+        self.key() == o.key()
+    }
+}
+impl Eq for Item {}
+
 struct Shard {
     /// Grows with use up to `cap`: a bounded `LruCache` would take the memory for its table at once.
-    entries: LruCache<Box<[u8]>, Arc<Entry>>,
+    entries: LruCache<Item, ()>,
     cap: usize,
     /// Hashes of queries turned away, each in the slot it points to.
     seen: Box<[u32]>,
@@ -282,12 +318,6 @@ impl PacketCache {
         k[18..shape.question_end + 6].make_ascii_lowercase();
     }
 
-    fn key(raw: &[u8], shape: &QueryShape, profile: u64) -> Box<[u8]> {
-        let mut k = vec![0; raw.len() + 6];
-        Self::write_key(&mut k, raw, shape, profile);
-        k.into_boxed_slice()
-    }
-
     fn shard(&self, hash: u64) -> std::sync::MutexGuard<'_, Shard> {
         let i = (hash as usize) & (self.shards.len() - 1);
         self.shards[i].lock().unwrap_or_else(|e| e.into_inner())
@@ -317,7 +347,7 @@ impl PacketCache {
         let generation = self.generation();
         let entry = {
             let mut s = self.shard(self.hasher.hash_one(key));
-            match s.entries.get(key) {
+            match s.entries.get_key_value(key).map(|(i, ())| &i.0) {
                 Some(e) if e.generation == generation && now.saturating_duration_since(e.stored).as_secs() < u64::from(e.max_age) => Arc::clone(e),
                 found => {
                     if found.is_some() {
@@ -329,7 +359,7 @@ impl PacketCache {
                 }
             }
         };
-        let mut out = entry.bytes.to_vec();
+        let mut out = entry.response().to_vec();
         out[0] = raw[0];
         out[1] = raw[1];
         // the question as the client sent it (same length; only letter case can differ)
@@ -339,8 +369,7 @@ impl PacketCache {
         }
         if entry.decrement {
             let age = now.saturating_duration_since(entry.stored).as_secs() as u32;
-            for &o in &*entry.ttl_offsets {
-                let o = usize::from(o);
+            for o in entry.ttl_offsets() {
                 let ttl = u32::from_be_bytes([out[o], out[o + 1], out[o + 2], out[o + 3]]);
                 out[o..o + 4].copy_from_slice(&ttl.saturating_sub(age).to_be_bytes());
             }
@@ -374,14 +403,19 @@ impl PacketCache {
         if max_age == 0 {
             return;
         }
-        let key = Self::key(raw, &shape, profile);
-        let hash = self.hasher.hash_one(&*key);
+        let split = raw.len() + 6;
+        let mut data = Vec::with_capacity(split + response.len() + 2 * offsets.len());
+        data.resize(split, 0);
+        Self::write_key(&mut data, raw, &shape, profile);
+        let hash = self.hasher.hash_one(&data[..]);
         if !self.shard(hash).admits(hash) {
             return;
         }
-        let entry = Arc::new(Entry {
-            bytes: response.into(),
-            ttl_offsets: offsets.into_iter().collect(),
+        data.extend_from_slice(response);
+        data.extend(offsets.iter().flat_map(|o| o.to_ne_bytes()));
+        let entry = Item(Arc::new(Entry {
+            data: data.into_boxed_slice(),
+            response: (split as u16, (split + response.len()) as u16), // at most 1030 and 5126
             question_end: shape.question_end as u16,
             stored: Instant::now(),
             max_age,
@@ -390,10 +424,12 @@ impl PacketCache {
             rcode,
             source,
             zone,
-        });
+        }));
         let evicted = {
             let mut s = self.shard(hash);
-            let old = s.entries.push(key, entry);
+            // taken out first: the map would keep the old entry as the key
+            let old = s.entries.pop_entry(entry.key());
+            s.entries.push(entry, ());
             if s.entries.len() > s.cap { s.entries.pop_lru() } else { old }
         };
         drop(evicted); // the lock is free by now

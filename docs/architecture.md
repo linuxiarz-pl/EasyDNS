@@ -65,6 +65,16 @@ new `Zone` and publish it with one pointer swap (`ZoneEntry::install`), therefor
 can never observe a half-applied change. IXFR diffs are computed between snapshots and
 appended to a JSON-lines journal (`<data_dir>/journal/<zone>.jnl`, wire-format records).
 
+In memory a name and all its RRsets are one block: the name in wire form, then for each type
+the lengths and the records and signatures as they go into a response. A set of these blocks,
+searched by name, is the whole zone, so a name with one address takes about 80 bytes and a
+lookup reads one place in memory. While a zone is built only the name at hand is kept in a
+form that can grow; names with more than 4 KiB of data are packed at the end.
+
+The record cache of the resolver (`crates/dns-cache/src/packed.rs`) uses the same idea: key and
+records are wire form, one block each, and `Record` objects are made when an answer is taken
+from it. An entry of the encoded-answer cache is one block with key, response and TTL offsets.
+
 ### Why files and not SQLite?
 
 The spec asks for a durable backend for zones, transfer journals and admin data and to

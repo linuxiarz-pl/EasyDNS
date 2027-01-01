@@ -15,9 +15,10 @@ resolver**, a **Forwarder** and any **Hybrid** combination of them - and comes w
 All DNS roles listed below are implemented. The repository includes unit and loopback
 integration tests for DNS, transfers, DNSSEC and the REST API.
 
-Version **0.1.17** uses all cores for UDP at every start; 0.1.16 made zones, the resolver and block lists faster. On one core of a
-server with Debian 13 it answers 295 000 queries/s from an own zone (NSD 282 000, Knot DNS 267 000, PowerDNS 198 000, BIND 146 000) and
-277 000 from the resolver cache (Unbound 241 000, dnsmasq 180 000, BIND 121 000, AdGuard Home 22 000). All results, also those
+Version **0.1.17** needs much less memory and uses all cores for UDP at every start. On one core of a server with Debian 13 it
+answers 299 000 queries/s from an own zone (NSD 283 000, Knot DNS 263 000, PowerDNS 197 000, BIND 144 000) and 275 000 from the
+resolver cache (Unbound 239 000, dnsmasq 180 000, BIND 120 000, AdGuard Home 22 000). A zone of a million names takes 84 MB
+(Knot DNS 287 MB, NSD 288 MB, BIND 330 MB). All results, also those
 where others are ahead, are in
 [docs/performance.md](docs/performance.md#measured-easydns-0117-vs-eight-other-dns-servers-on-a-server-with-debian-13).
 

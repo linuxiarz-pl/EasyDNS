@@ -6,9 +6,8 @@ Items that are **not** implemented are listed explicitly; none of them is faked 
 
 - **Catalog zone properties** (`group`, `coo`) - producers do not write them, consumers
   ignore them; every member is provisioned with the consumer's template.
-- **Memory of large zones** - a zone of 1 000 000 names takes 422 MB (BIND 9.20: 330 MB, NSD: 288 MB). A large
-  signed zone takes less than in the other servers. The first signing of a large zone needs about
-  20 % more memory than serving it (100 000 names: ~260 MB while signing).
+- **Memory while signing** - the first signing of a large zone needs more memory than serving it
+  (100 000 names: ~260 MB while signing in 0.1.4).
 - `update_policy` rule types for Kerberos/GSS identities (`krb5-*`, `ms-*`), `tcp-self`,
   `6to4-self`, `external` - reported as configuration errors.
 - BIND `view` statements in included `named.conf` files - an error; translate views to
@@ -19,7 +18,7 @@ Items that are **not** implemented are listed explicitly; none of them is faked 
 
 ## Limitations
 
-- A forwarded question that is not in the cache costs more CPU time than in dnsmasq (11 %) and about as much as in Unbound; see
+- A forwarded question that is not in the cache costs more CPU time than in dnsmasq (15 %), but less than in Unbound; see
   [docs/performance.md](docs/performance.md#measured-easydns-0117-vs-eight-other-dns-servers-on-a-server-with-debian-13).
 - ANAME targets are looked up by the server, so a CDN that answers by location sees the server and
   not the visitor. Targets with addresses that change at every query make a new zone version each time.

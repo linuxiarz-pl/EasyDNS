@@ -8,14 +8,16 @@
 //! * TTLs are clamped to `[min_ttl, max_ttl]`, negative TTLs to `max_negative_ttl`
 //!   (RFC 2308) and are never extended, except via explicit `serve_stale` (RFC 8767).
 //! * Ranking (RFC 2181 section 5.4.1): glue/additional data never replaces answer data.
+//! * Entries are kept in wire form (see [`packed`]), which takes a fraction of the memory of
+//!   `Record` objects; records are rebuilt when an answer is taken from here.
 //! * Concurrency: the cache is split into [`SHARDS`] independently locked LRU shards
 //!   (chosen by key hash), and each lock is held only to touch the LRU list and clone
-//!   an `Arc` - records are copied and TTL-adjusted after the lock is released. This
+//!   an `Arc` - records are rebuilt and TTL-adjusted after the lock is released. This
 //!   removes the single global lock that serialised every lookup on many-core hosts.
 //!   LRU order is per shard, i.e. approximately global; total capacity is unchanged.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
-use std::hash::{BuildHasher, RandomState};
+use std::hash::BuildHasher;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -24,9 +26,13 @@ use std::time::{Duration, Instant};
 use dns_core::answer::{Answer, Security, Source};
 use dns_core::proto::op::ResponseCode;
 use dns_core::proto::rr::{LowerName, Name, Record, RecordType};
+use foldhash::quality::RandomState;
 use lru::LruCache;
 
+mod packed;
 pub mod persist;
+
+use packed::{Records, StoredKey};
 
 /// Trust rank of cached data (higher wins).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -51,9 +57,7 @@ pub const SHARDS: usize = 16;
 #[derive(Debug)]
 struct Entry {
     rcode: ResponseCode,
-    // Boxed slices: no spare Vec capacity is kept per cached entry.
-    answers: Box<[Record]>,
-    authority: Box<[Record]>,
+    records: Records,
     security: Security,
     rank: Rank,
     stored: Instant,
@@ -78,7 +82,8 @@ pub struct CacheStats {
     pub prefetches: u64,
 }
 
-type Shard = Mutex<LruCache<Key, Arc<Entry>>>;
+type Map = LruCache<StoredKey, Arc<Entry>>;
+type Shard = Mutex<Map>;
 
 pub struct Cache {
     shards: Box<[Shard]>,
@@ -115,7 +120,7 @@ impl Cache {
             .collect();
         Self {
             shards,
-            hasher: RandomState::new(),
+            hasher: RandomState::default(),
             enabled: cfg.enabled,
             min_ttl: cfg.min_ttl,
             max_ttl: cfg.max_ttl,
@@ -133,13 +138,13 @@ impl Cache {
         }
     }
 
-    fn shard(&self, key: &Key) -> std::sync::MutexGuard<'_, LruCache<Key, Arc<Entry>>> {
+    fn shard(&self, key: &[u8]) -> std::sync::MutexGuard<'_, Map> {
         // shard count is a power of two
         let i = (self.hasher.hash_one(key) as usize) & (self.shards.len() - 1);
         Self::lock(&self.shards[i])
     }
 
-    fn lock(s: &Shard) -> std::sync::MutexGuard<'_, LruCache<Key, Arc<Entry>>> {
+    fn lock(s: &Shard) -> std::sync::MutexGuard<'_, Map> {
         s.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -148,32 +153,23 @@ impl Cache {
         ttl.clamp(self.min_ttl, self.max_ttl.max(self.min_ttl))
     }
 
-    fn with_ttl(records: &[Record], ttl: u32) -> Box<[Record]> {
-        records
-            .iter()
-            .map(|r| {
-                let mut r = r.clone();
-                r.ttl = r.ttl.min(ttl);
-                r
-            })
-            .collect()
-    }
-
     /// Look up a cached answer; TTLs in the returned records are the remaining TTLs.
     pub fn get(&self, key: &Key) -> Option<Answer> {
         if !self.enabled {
             return None;
         }
+        let packed = key.pack();
+        let k = packed.as_slice();
         let e = {
-            let mut c = self.shard(key);
-            let Some(e) = c.get(key) else {
+            let mut c = self.shard(k);
+            let Some(e) = c.get(k) else {
                 drop(c);
                 self.misses.fetch_add(1, Relaxed);
                 return None;
             };
             if e.stored.elapsed().as_secs() >= u64::from(e.ttl) {
                 if !self.serve_stale {
-                    c.pop(key);
+                    c.pop(k);
                 }
                 drop(c);
                 self.expired.fetch_add(1, Relaxed);
@@ -186,17 +182,12 @@ impl Cache {
         let remaining = e.ttl - age;
         self.hits.fetch_add(1, Relaxed);
         e.hits.fetch_add(1, Relaxed);
-        Some(Self::to_answer(&e, remaining, |r| {
-            let mut r = r.clone();
-            r.ttl = r.ttl.saturating_sub(age).min(remaining);
-            r
-        }))
+        Some(Self::to_answer(&e, k, |ttl| ttl.saturating_sub(age).min(remaining)))
     }
 
-    fn to_answer(e: &Entry, _remaining: u32, f: impl Fn(&Record) -> Record) -> Answer {
+    fn to_answer(e: &Entry, key: &[u8], ttl: impl Fn(u32) -> u32) -> Answer {
         let mut a = Answer::new(e.rcode, Source::Cache);
-        a.answers = e.answers.iter().map(&f).collect();
-        a.authority = e.authority.iter().map(&f).collect();
+        (a.answers, a.authority) = e.records.unpack(StoredKey::name(key), ttl);
         a.security = e.security;
         a
     }
@@ -209,7 +200,9 @@ impl Cache {
         if !self.enabled || !self.prefetch {
             return false;
         }
-        let Some(e) = self.shard(key).peek(key).map(Arc::clone) else { return false };
+        let packed = key.pack();
+        let k = packed.as_slice();
+        let Some(e) = self.shard(k).peek(k).map(Arc::clone) else { return false };
         if e.ttl < 20 || e.hits.load(Relaxed) < 2 || e.rcode != ResponseCode::NoError {
             return false;
         }
@@ -231,39 +224,38 @@ impl Cache {
         if !self.enabled || !self.serve_stale {
             return None;
         }
-        let e = Arc::clone(self.shard(key).peek(key)?);
+        let packed = key.pack();
+        let k = packed.as_slice();
+        let e = Arc::clone(self.shard(k).peek(k)?);
         if e.stored.elapsed() > Duration::from_secs(u64::from(e.ttl)) + MAX_STALE {
             return None;
         }
         self.stale_served.fetch_add(1, Relaxed);
         let st = self.stale_ttl;
-        let mut a = Self::to_answer(&e, st, |r| {
-            let mut r = r.clone();
-            r.ttl = st;
-            r
-        });
+        let mut a = Self::to_answer(&e, k, |_| st);
         a.note = Some("stale".into());
         let code = if a.rcode == ResponseCode::NXDomain { dns_core::ede::STALE_NXDOMAIN } else { dns_core::ede::STALE_ANSWER };
         a.ede = Some(dns_core::ede::Ede::new(code, "no server could be reached"));
         Some(a)
     }
 
-    fn put(&self, key: Key, e: Entry) {
+    fn put(&self, key: &[u8], e: Entry) {
         if !self.enabled || e.ttl == 0 {
             return;
         }
-        let mut c = self.shard(&key);
-        if let Some(old) = c.peek(&key) {
+        let mut c = self.shard(key);
+        if let Some(old) = c.peek(key) {
             let fresh = old.stored.elapsed().as_secs() < u64::from(old.ttl);
             if fresh && old.rank > e.rank {
                 return;
             }
         }
-        if c.len() == c.cap().get() && !c.contains(&key) {
+        if c.len() == c.cap().get() && !c.contains(key) {
             self.evictions.fetch_add(1, Relaxed);
         }
-        c.put(key, Arc::new(e));
+        let old = c.push(StoredKey::new(key), Arc::new(e));
         drop(c);
+        drop(old); // freed without the lock
         self.inserts.fetch_add(1, Relaxed);
     }
 
@@ -289,10 +281,15 @@ impl Cache {
             ResponseCode::ServFail => 5,
             _ => 0,
         };
+        if ttl == 0 {
+            return;
+        }
+        let packed = key.pack();
+        let key = packed.as_slice();
+        let Some(records) = Records::pack(&a.answers, &a.authority, StoredKey::name(key), ttl) else { return };
         let e = Entry {
             rcode: a.rcode,
-            answers: Self::with_ttl(&a.answers, ttl),
-            authority: Self::with_ttl(&a.authority, ttl),
+            records,
             security: a.security,
             rank: Rank::Answer,
             stored: Instant::now(),
@@ -308,12 +305,14 @@ impl Cache {
         let Some(first) = records.first() else { return };
         let ttl = self.clamp(records.iter().map(|r| r.ttl).min().unwrap_or(0));
         let key = Key { ns, name: LowerName::new(&first.name), rtype: first.record_type(), dnssec: false };
+        let packed = key.pack();
+        let key = packed.as_slice();
+        let Some(packed) = Records::pack(records, &[], StoredKey::name(key), ttl) else { return };
         self.put(
             key,
             Entry {
                 rcode: ResponseCode::NoError,
-                answers: Self::with_ttl(records, ttl),
-                authority: Box::default(),
+                records: packed,
                 security: Security::Indeterminate,
                 rank,
                 stored: Instant::now(),
@@ -349,9 +348,9 @@ impl Cache {
         let mut removed = 0;
         for s in &*self.shards {
             let mut c = Self::lock(s);
-            let keys: Vec<Key> = c.iter().filter(|(k, _)| l.zone_of(&k.name)).map(|(k, _)| k.clone()).collect();
+            let keys: Vec<Vec<u8>> = c.iter().filter(|(k, _)| l.zone_of(&k.unpack().name)).map(|(k, _)| k.as_slice().to_vec()).collect();
             for k in &keys {
-                c.pop(k);
+                c.pop(&k[..]);
             }
             removed += keys.len();
         }
@@ -497,8 +496,7 @@ mod shard_tests {
         let c = Cache::new(&dns_config::CacheConfig { max_entries: 1000, max_ttl: 100_000, ..Default::default() });
         let mk = |age: u64, ttl: u32| Entry {
             rcode: ResponseCode::NoError,
-            answers: Box::default(),
-            authority: Box::default(),
+            records: Records::pack(&[], &[], &[], 0).unwrap(),
             security: Security::Indeterminate,
             rank: Rank::Answer,
             stored: Instant::now().checked_sub(Duration::from_secs(age)).unwrap(),
@@ -507,25 +505,25 @@ mod shard_tests {
             prefetching: Default::default(),
         };
         // 100 s TTL, 95 s old: inside the last 10 %
-        c.put(key(1), mk(95, 100));
+        c.put(key(1).pack().as_slice(), mk(95, 100));
         assert!(!c.prefetch_due(&key(1)), "not popular yet");
         c.get(&key(1));
         c.get(&key(1));
         assert!(c.prefetch_due(&key(1)), "popular and about to expire");
         assert!(!c.prefetch_due(&key(1)), "only one refresh per entry");
         // young entry or short TTL: no prefetch
-        c.put(key(2), mk(10, 100));
+        c.put(key(2).pack().as_slice(), mk(10, 100));
         c.get(&key(2));
         c.get(&key(2));
         assert!(!c.prefetch_due(&key(2)));
-        c.put(key(3), mk(9, 10));
+        c.put(key(3).pack().as_slice(), mk(9, 10));
         c.get(&key(3));
         c.get(&key(3));
         assert!(!c.prefetch_due(&key(3)));
         assert_eq!(c.stats().prefetches, 1);
         // disabled by configuration
         let off = Cache::new(&dns_config::CacheConfig { prefetch: false, ..Default::default() });
-        off.put(key(1), mk(95, 100));
+        off.put(key(1).pack().as_slice(), mk(95, 100));
         off.get(&key(1));
         off.get(&key(1));
         assert!(!off.prefetch_due(&key(1)));
